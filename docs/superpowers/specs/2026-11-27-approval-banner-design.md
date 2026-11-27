@@ -18,13 +18,15 @@ This also relaxes the #138 spec's "tray is the only `gi` consumer" (2026-11-25 s
 
 X11 session (`Type=x11`, `DISPLAY=:0` in the systemd user env). GTK 3 via system `python3-gi` (apt), not pixi. `gi` imports stay inside functions as in `tray.py`.
 
+Runtime note: banner.py must not import `shell_runner.normalizer` at runtime (it pulls in pydantic/persistence, unavailable to the system python3 the unit uses); the placeholder copy is checked against `normalizer.PATH_PLACEHOLDERS` only in the pixi test env.
+
 ## Architecture
 
 Separate process with its own systemd user unit (crash-isolated from the tray).
 
 ### `src/shell_runner/banner.py` (stdlib only, no GUI)
 
-- **View model:** `Snapshot` → banner state. `Notifier.on_update` delivers a `Snapshot`: `prompts` (read-only mappings of `PendingPromptDetail` rows, sorted by `expires_at`), `status`, `total`, `total_t4`. banner.py re-sorts rows by `created_at` ascending, so the 3 shown rows are oldest first. It reads `row["normalized_template"]`, `row["scope_warning"]` and `snapshot.total` and does no parsing of its own. Up to 3 rows, keyed by `prompt_id`. "+N more" where N = `max(len(rows), total) - 3` (`total` from `/pending`, #140/#143). Per row: command, tier, allowed actions, confirm text (`normalized_template`, target T2, `scope_warning`, "applies in every project" for Glob.).
+- **View model:** `Snapshot` → banner state. `Notifier.on_update` delivers a `Snapshot`: `prompts` (read-only mappings of `PendingPromptDetail` rows, sorted by `expires_at`), `status`, `total`, `total_t4`. banner.py re-sorts rows by `created_at` ascending (parsed with `datetime.fromisoformat`; rows whose `created_at` is None or unparseable sort last), so the 3 shown rows are oldest first. /pending returns the newest 100 rows (ORDER BY created_at DESC LIMIT 100); when total > 100 the 3 rows are the oldest of those 100, not the oldest overall. Accepted. It reads `row["normalized_template"]`, `row["scope_warning"]` and `snapshot.total` and does no other parsing. Up to 3 rows, keyed by `row["id"]` (the /pending row field; sent as `prompt_id` in the approve request). "+N more" where N = `max(len(rows), total) - 3` (`total` from `/pending`, #140/#143); if `snapshot.total` is None (unreachable snapshot or older server), use `len(rows)` instead. Per row: command, tier, allowed actions, confirm text (`normalized_template`, target T2, `scope_warning`, "applies in every project" for Glob.).
 - **Action gating:** reusable grants (Templ./Glob.) are disabled → Once only when `scope_warning` is set. The server's `describe_template_scope` sets `scope_warning` for every path placeholder (`PATH_PLACEHOLDERS`, 9 entries, including `<cwd_path>` and `<home_path>`). As defense in depth, banner.py also checks `normalized_template` against its own copy of the placeholder list; a unit test asserts that copy equals `normalizer.PATH_PLACEHOLDERS` so it cannot drift. Tooltip explains why. Rationale: normalized absolute paths make `approve_template` a blanket rule (approval normalization trap).
 - **Approve client** (urllib, like `notifier.http_fetch`, 5 s timeout): `approve(prompt_id, decision)` → `POST /approve_pending` with:
   - `decision` in `approve_once | approve_template | approve_template_global | deny`
@@ -32,18 +34,20 @@ Separate process with its own systemd user unit (crash-isolated from the tray).
   - `promote_to_tier=2` for template decisions
   - `reason` fixed to `banner:once` / `banner:template` / `banner:global` / `banner:deny`
   - Approve URL: derived from the `--url` flag (full `/pending` URL, default `http://127.0.0.1:4111/pending`) by taking its scheme+host+port and appending `/approve_pending`.
+  - urllib raises `HTTPError` for 4xx/5xx; the client reads the JSON error body from the `HTTPError` to get the 403 detail text (and to classify 404/409).
 - **Outcomes:**
   - `APPLIED`: 200 with `applied=true`; for `approve_template` / `approve_template_global`, also `template_promoted=true`.
   - `DOWNGRADED`: 200 with `applied=true`, decision `approve_template` or `approve_template_global`, and `template_promoted=false`; the row shows the response's top-level `scope_warning` as the note.
   - `GONE`: 404, 409, or 200 with `applied=false` (deny on an unknown/closed prompt returns 200 `applied=false`).
   - `REFUSED`: 403; show the server's detail text (causes include missing/invalid approver and unpinnable script).
-  - `ERROR`: timeout, 400, 422, malformed body.
+  - `ERROR`: anything else — timeout, connection error, 400, 422, any other 4xx/5xx, malformed JSON, or a 200 whose `applied` is not a bool.
   - Never auto-retries.
 - Of the desktop GUI modules (`notifier.py`, `tray.py`, `banner.py`, `banner_ui.py`), `banner.py` is the only one allowed to contain `approve_pending` or `/approve`; `banner_ui.py` calls approve through banner.py's client. Server-side modules (`server.py`, `mcp_wrapper.py`, `persistence.py`, `catalog.py`) legitimately contain `approve_pending` and are outside the guard.
 
 ### `src/shell_runner/banner_ui.py` (GTK 3 + X11)
 
 - `main()`: `Notifier(fetch=http_fetch(url), on_update=...)` on the existing `run_loop` thread (3 s interval, backoff to 60 s). Updates are marshalled to GTK with `GLib.idle_add`. Approve calls run off the GTK thread.
+- **CLI:** own argparse parser (prog `shell-runner-banner`) with `--url` (default `notifier.DEFAULT_PENDING_URL`), `--ui-url` (default `notifier.DEFAULT_UI_URL`) and `--interval` (default the notifier's 3 s); it does not reuse `notifier.parse_args`, which is tray-specific.
 - **Window:** type hint `DOCK`, top edge, full width, height fixed for 3 rows. Strut reserved via `_NET_WM_STRUT_PARTIAL` set through `ctypes` on libX11 (no python-xlib).
   - Risk: unverified that this works on the target WM. Plan Task 1 is a throwaway spike to confirm before building on it.
 - "+N more" opens the Streamlit Pending_Prompts page (same URL the tray's Open item uses, default `:8511/Pending_Prompts`). The tray has no remote-control channel, so the banner cannot open the tray menu.
@@ -55,7 +59,7 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
 ## Data flow and interaction
 
 - Poll → view model → render.
-- Rows keep their slot while pending; new prompts fill free slots, oldest `created_at` first (banner.py re-sorts; `Snapshot.prompts` arrives sorted by `expires_at`). Buttons never shift under the cursor.
+- Rows keep their slot (keyed by `row["id"]`) while pending; new prompts fill free slots, oldest `created_at` first (banner.py re-sorts; `Snapshot.prompts` arrives sorted by `expires_at`). Buttons never shift under the cursor.
 - **Once / Deny:** one click; row buttons disable and show "…".
   - `APPLIED`: brief ✓, row leaves on next poll.
   - `GONE`: "gone", row removed.
@@ -65,7 +69,7 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
   - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for a few seconds.
 - **Long commands:** cut off at row width; hover pans the text; tooltip shows the full command; the dialog always shows it in full.
 - **Empty queue:** banner hides completely and releases the strut; it reappears on the first prompt.
-- **Server unreachable:** single row "shell-runner unreachable — retrying"; strut kept so layout does not jump.
+- **Server unreachable:** if the banner is showing rows, keep the last-known rows greyed out with all action buttons disabled and replace "+N more" with "shell-runner unreachable — retrying"; strut unchanged. If the banner was hidden (no rows), it stays hidden; the tray already reports unreachability. Buttons re-enable on the next good poll.
 
 ## Error handling
 
@@ -74,9 +78,9 @@ Covered per outcome above. Unexpected responses are logged to the journal (stder
 ## Testing
 
 - **Unit (`banner.py`):**
-  - slot stability across polls
-  - +N arithmetic from `total`
-  - oldest-first ordering (`created_at` re-sort of `Snapshot.prompts`)
+  - slot stability across polls (keyed by `row["id"]`)
+  - +N arithmetic from `total`; `total` None falls back to `len(rows)`
+  - oldest-first ordering (`created_at` re-sort of `Snapshot.prompts`, parsed with `datetime.fromisoformat`; None or unparseable `created_at` sorts last)
   - action gating: `scope_warning` disables Templ./Glob.; normalized-template placeholder check; placeholder copy equals `normalizer.PATH_PLACEHOLDERS`
   - approve URL derived from `--url` (scheme+host+port + `/approve_pending`)
   - every client outcome with fake HTTP:
@@ -85,7 +89,7 @@ Covered per outcome above. Unexpected responses are logged to the journal (stder
     - GONE: 404, 409, 200 `applied=false`
     - REFUSED: 403 with the server's detail text
     - ERROR: timeout, 400, 422, malformed body
-- **Guard:** scan `src/shell_runner/notifier.py`, `tray.py` and `banner_ui.py`; fail if any contains `approve_pending` or `/approve`. Only `banner.py` may call `/approve_pending`. AST check: `banner.py` imports no `gi`.
+- **Guard:** a new guard test in a new test file scans `src/shell_runner/notifier.py`, `tray.py` and `banner_ui.py`; fail if any contains `approve_pending` or `/approve`. Only `banner.py` may call `/approve_pending`. It extends, not replaces, the existing per-module checks in `tests/unit/test_tray.py` and `tests/unit/test_notifier.py`. AST check: `banner.py` imports no `gi`; `banner_ui.py` gets the "gi imports only inside functions" check like `tests/unit/test_tray.py:576-586`.
 - **Unit file test** mirroring `tests/unit/test_tray_service_unit.py`.
 - **Manual desktop checklist** (like #141): dock placement at top, strut honoured, maximized windows reflow, hide when empty, confirm dialog, downgrade note.
 
