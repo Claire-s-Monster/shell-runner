@@ -5,7 +5,9 @@
 
 ## Context
 
-The #138 tray (`tray.py`) and notifier (`notifier.py`) give awareness of pending T3/T4 prompts but are read-only by design. The #138 spec (`docs/superpowers/specs/2026-11-25-approval-tray-design.md`) ruled out approving from the panel and popups. This spec partly reverses that for a NEW, separate surface: #138 solved awareness; this solves response, meaning acting on a prompt without leaving the desktop. `tray.py` and `notifier.py` stay read-only, now enforced repo-wide by a guard test.
+The #138 tray (`tray.py`) and notifier (`notifier.py`) give awareness of pending T3/T4 prompts but are read-only by design. The #138 spec (`docs/superpowers/specs/2026-11-25-approval-tray-design.md`) ruled out approving from the panel and popups. This spec partly reverses that for a NEW, separate surface: #138 solved awareness; this solves response, meaning acting on a prompt without leaving the desktop. `tray.py` and `notifier.py` stay read-only, enforced by a guard test over the desktop GUI modules (`notifier.py`, `tray.py`, `banner_ui.py`; see Testing).
+
+This also relaxes the #138 spec's "tray is the only `gi` consumer" (2026-11-25 spec): `banner_ui.py` becomes a second `gi` consumer, with the same in-function import rule as `tray.py`.
 
 ## Goals / non-goals
 
@@ -22,21 +24,22 @@ Separate process with its own systemd user unit (crash-isolated from the tray).
 
 ### `src/shell_runner/banner.py` (stdlib only, no GUI)
 
-- **View model:** `PendingPage` → banner state. Up to 3 rows, oldest first, keyed by `prompt_id`. "+N more" where N = `max(len(rows), total) - 3` (`total` from `/pending`, #140/#143). Per row: command, tier, allowed actions, confirm text (`normalized_template`, target T2, `scope_warning`, "applies in every project" for Glob.).
-- **Action gating:** reusable grants (Templ./Glob.) are disabled → Once only when EITHER `scope_warning` is set OR `normalized_template` contains a path placeholder (`<cwd_path>`, `<home_path>`). Tooltip explains why. Rationale: normalized absolute paths make `approve_template` a blanket rule (approval normalization trap).
+- **View model:** `Snapshot` → banner state. `Notifier.on_update` delivers a `Snapshot`: `prompts` (read-only mappings of `PendingPromptDetail` rows, sorted by `expires_at`), `status`, `total`, `total_t4`. banner.py re-sorts rows by `created_at` ascending, so the 3 shown rows are oldest first. It reads `row["normalized_template"]`, `row["scope_warning"]` and `snapshot.total` and does no parsing of its own. Up to 3 rows, keyed by `prompt_id`. "+N more" where N = `max(len(rows), total) - 3` (`total` from `/pending`, #140/#143). Per row: command, tier, allowed actions, confirm text (`normalized_template`, target T2, `scope_warning`, "applies in every project" for Glob.).
+- **Action gating:** reusable grants (Templ./Glob.) are disabled → Once only when `scope_warning` is set. The server's `describe_template_scope` sets `scope_warning` for every path placeholder (`PATH_PLACEHOLDERS`, 9 entries, including `<cwd_path>` and `<home_path>`). As defense in depth, banner.py also checks `normalized_template` against its own copy of the placeholder list; a unit test asserts that copy equals `normalizer.PATH_PLACEHOLDERS` so it cannot drift. Tooltip explains why. Rationale: normalized absolute paths make `approve_template` a blanket rule (approval normalization trap).
 - **Approve client** (urllib, like `notifier.http_fetch`, 5 s timeout): `approve(prompt_id, decision)` → `POST /approve_pending` with:
   - `decision` in `approve_once | approve_template | approve_template_global | deny`
   - `approver_agent_id="primary"` (self-asserted, issue #29)
   - `promote_to_tier=2` for template decisions
   - `reason` fixed to `banner:once` / `banner:template` / `banner:global` / `banner:deny`
+  - Approve URL: derived from the `--url` flag (full `/pending` URL, default `http://127.0.0.1:4111/pending`) by taking its scheme+host+port and appending `/approve_pending`.
 - **Outcomes:**
-  - `APPLIED`
-  - `DOWNGRADED`: applied, but the reusable grant was downgraded to once; carries a top-level `scope_warning` note
-  - `GONE` (404/409)
-  - `REFUSED` (403)
-  - `ERROR` (timeout, 400, 422, malformed body)
+  - `APPLIED`: 200 with `applied=true`; for `approve_template` / `approve_template_global`, also `template_promoted=true`.
+  - `DOWNGRADED`: 200 with `applied=true`, decision `approve_template` or `approve_template_global`, and `template_promoted=false`; the row shows the response's top-level `scope_warning` as the note.
+  - `GONE`: 404, 409, or 200 with `applied=false` (deny on an unknown/closed prompt returns 200 `applied=false`).
+  - `REFUSED`: 403; show the server's detail text (causes include missing/invalid approver and unpinnable script).
+  - `ERROR`: timeout, 400, 422, malformed body.
   - Never auto-retries.
-- The only module in `src/shell_runner/` allowed to contain `approve_pending` or `/approve`.
+- Of the desktop GUI modules (`notifier.py`, `tray.py`, `banner.py`, `banner_ui.py`), `banner.py` is the only one allowed to contain `approve_pending` or `/approve`; `banner_ui.py` calls approve through banner.py's client. Server-side modules (`server.py`, `mcp_wrapper.py`, `persistence.py`, `catalog.py`) legitimately contain `approve_pending` and are outside the guard.
 
 ### `src/shell_runner/banner_ui.py` (GTK 3 + X11)
 
@@ -52,7 +55,7 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
 ## Data flow and interaction
 
 - Poll → view model → render.
-- Rows keep their slot while pending; new prompts fill free slots in age order. Buttons never shift under the cursor.
+- Rows keep their slot while pending; new prompts fill free slots, oldest `created_at` first (banner.py re-sorts; `Snapshot.prompts` arrives sorted by `expires_at`). Buttons never shift under the cursor.
 - **Once / Deny:** one click; row buttons disable and show "…".
   - `APPLIED`: brief ✓, row leaves on next poll.
   - `GONE`: "gone", row removed.
@@ -66,17 +69,23 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
 
 ## Error handling
 
-Covered per outcome above. Unexpected responses are logged to the journal (stderr). No automatic retry of approve calls.
+Covered per outcome above. Unexpected responses are logged to the journal (stderr). `banner.py` and `banner_ui.py` log with a `shell-runner-banner` prefix so journal lines are distinguishable from the tray's shared `shell-runner-notify` prefix. No automatic retry of approve calls.
 
 ## Testing
 
 - **Unit (`banner.py`):**
   - slot stability across polls
   - +N arithmetic from `total`
-  - oldest-first ordering
-  - action gating (`scope_warning`, path placeholders)
-  - every client outcome (200 applied, 200 downgraded, 403, 404, 409, 400/422, timeout) with fake HTTP
-- **Guard:** scan `src/shell_runner/*.py`; fail if any module other than `banner.py` contains `approve_pending` or `/approve`.
+  - oldest-first ordering (`created_at` re-sort of `Snapshot.prompts`)
+  - action gating: `scope_warning` disables Templ./Glob.; normalized-template placeholder check; placeholder copy equals `normalizer.PATH_PLACEHOLDERS`
+  - approve URL derived from `--url` (scheme+host+port + `/approve_pending`)
+  - every client outcome with fake HTTP:
+    - APPLIED: 200 `applied=true` (once/deny); 200 `applied=true` with `template_promoted=true` (template decisions)
+    - DOWNGRADED: 200 `applied=true`, template decision, `template_promoted=false`; top-level `scope_warning` shown as note
+    - GONE: 404, 409, 200 `applied=false`
+    - REFUSED: 403 with the server's detail text
+    - ERROR: timeout, 400, 422, malformed body
+- **Guard:** scan `src/shell_runner/notifier.py`, `tray.py` and `banner_ui.py`; fail if any contains `approve_pending` or `/approve`. Only `banner.py` may call `/approve_pending`. AST check: `banner.py` imports no `gi`.
 - **Unit file test** mirroring `tests/unit/test_tray_service_unit.py`.
 - **Manual desktop checklist** (like #141): dock placement at top, strut honoured, maximized windows reflow, hide when empty, confirm dialog, downgrade note.
 
