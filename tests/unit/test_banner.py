@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import urllib.error
 from typing import Any, Literal
 
 import pytest
@@ -467,3 +469,114 @@ def test_an_ok_snapshot_that_omits_the_id_makes_the_tracker_forget_it() -> None:
     tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))  # still hidden
     assert slot_ids(tracker.update(snap([at(2, "p2")]))) == [None, "p2", None]  # forgotten here
     assert slot_ids(tracker.update(snap([at(1, "p1"), at(2, "p2")]))) == ["p1", "p2", None]
+
+
+# --- approve URL, request body, transport --------------------------------------------
+
+PENDING_URL = "http://127.0.0.1:4111/pending"
+POST_URL = "http://127.0.0.1:4111/approve_pending"
+
+
+@pytest.mark.parametrize(
+    ("pending", "expected"),
+    [
+        (PENDING_URL, POST_URL),
+        ("https://host.example:8443/some/path?x=1", "https://host.example:8443/approve_pending"),
+        ("http://user:pw@127.0.0.1:4111/pending", POST_URL),
+        ("http://[::1]:4111/pending", "http://[::1]:4111/approve_pending"),
+        ("http://localhost/pending", "http://localhost/approve_pending"),
+    ],
+)
+def test_approve_url_is_scheme_host_port_plus_the_approve_path(pending: str, expected: str) -> None:
+    assert banner.approve_url(pending) == expected
+
+
+def test_once_request_has_no_promotion_tier() -> None:
+    assert banner.build_request("p1", "approve_once") == {
+        "prompt_id": "p1",
+        "decision": "approve_once",
+        "approver_agent_id": "primary",
+        "reason": "banner:once",
+    }
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("approve_template", "banner:template"), ("approve_template_global", "banner:global")],
+)
+def test_template_requests_promote_to_tier_2(decision: str, reason: str) -> None:
+    body = banner.build_request("p1", decision)
+    assert body["promote_to_tier"] == 2
+    assert body["reason"] == reason
+    assert body["approver_agent_id"] == "primary"
+
+
+def test_deny_request_has_no_promotion_tier() -> None:
+    body = banner.build_request("p1", "deny")
+    assert "promote_to_tier" not in body
+    assert body["reason"] == "banner:deny"
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        return self._body if size < 0 else self._body[:size]
+
+
+def test_post_json_posts_json_and_returns_status_and_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
+        seen.update(
+            url=request.full_url,
+            method=request.get_method(),
+            data=request.data,
+            ctype=request.get_header("Content-type"),
+            timeout=timeout,
+        )
+        return _FakeResponse(200, b'{"applied": true}')
+
+    monkeypatch.setattr(banner.urllib.request, "urlopen", fake_urlopen)
+    assert banner.post_json(POST_URL, b'{"a": 1}', 5.0) == (200, b'{"applied": true}')
+    assert seen == {
+        "url": POST_URL,
+        "method": "POST",
+        "data": b'{"a": 1}',
+        "ctype": "application/json",
+        "timeout": 5.0,
+    }
+
+
+def test_post_json_returns_the_error_status_and_body_of_an_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"detail": "no way"}')
+        )
+
+    monkeypatch.setattr(banner.urllib.request, "urlopen", fake_urlopen)
+    assert banner.post_json(POST_URL, b"{}", 5.0) == (403, b'{"detail": "no way"}')
+
+
+def test_post_json_lets_connection_errors_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
+        raise urllib.error.URLError("refused")
+
+    monkeypatch.setattr(banner.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(OSError, match="refused"):
+        banner.post_json(POST_URL, b"{}", 5.0)
+
+
+def test_post_json_rejects_non_http_schemes() -> None:
+    with pytest.raises(ValueError, match="unsupported URL scheme"):
+        banner.post_json("file:///etc/passwd", b"{}", 5.0)

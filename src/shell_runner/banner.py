@@ -10,6 +10,9 @@ the placeholder copy below is compared with the normalizer's list by a test.
 from __future__ import annotations
 
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -214,3 +217,69 @@ class SlotTracker:
         if slot_id is None:
             return None
         return by_id[slot_id] if slot_id in by_id else self._ghosts[slot_id][0]
+
+
+APPROVE_ONCE = "approve_once"
+APPROVE_TEMPLATE = "approve_template"
+APPROVE_GLOBAL = "approve_template_global"
+DENY = "deny"
+TEMPLATE_DECISIONS = frozenset({APPROVE_TEMPLATE, APPROVE_GLOBAL})
+REASONS = {
+    APPROVE_ONCE: "banner:once",
+    APPROVE_TEMPLATE: "banner:template",
+    APPROVE_GLOBAL: "banner:global",
+    DENY: "banner:deny",
+}
+APPROVER = "primary"  # self-asserted, issue #29
+PROMOTE_TIER = 2
+APPROVE_PATH = "/approve_pending"
+SEND_TIMEOUT_S = 5.0
+MAX_BODY_BYTES = 1_048_576
+
+# send(url, json_body, timeout) -> (http_status, response_body); may raise OSError/ValueError.
+Send = Callable[[str, bytes, float], tuple[int, bytes]]
+
+
+def approve_url(pending_url: str) -> str:
+    """Scheme + host + port of the /pending URL (credentials dropped) plus the approve path."""
+    parts = urllib.parse.urlsplit(pending_url)
+    host = parts.netloc.rpartition("@")[2]
+    return f"{parts.scheme}://{host}{APPROVE_PATH}"
+
+
+def build_request(prompt_id: str, decision: str) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "prompt_id": prompt_id,
+        "decision": decision,
+        "approver_agent_id": APPROVER,
+        "reason": REASONS[decision],
+    }
+    if decision in TEMPLATE_DECISIONS:
+        body["promote_to_tier"] = PROMOTE_TIER
+    return body
+
+
+def post_json(url: str, body: bytes, timeout: float) -> tuple[int, bytes]:
+    """POST a JSON body; return (status, body) for any HTTP status, 4xx/5xx included.
+
+    Raises OSError (connection error, timeout) or ValueError (non-http(s) URL).
+    """
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("unsupported URL scheme (only http and https are allowed)")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        # B310 and the Semgrep dynamic-urllib rule are suppressed below: the
+        # scheme was restricted to http/https above, so file:// etc. is rejected.
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
+            return response.status, response.read(MAX_BODY_BYTES)
+    except urllib.error.HTTPError as exc:  # raised for 4xx/5xx; the JSON body carries the detail
+        try:
+            return exc.code, exc.read(MAX_BODY_BYTES)
+        finally:
+            exc.close()
