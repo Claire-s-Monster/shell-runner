@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import urllib.error
+import urllib.request
 from typing import Any, Literal
 
 import pytest
@@ -491,6 +493,21 @@ def test_approve_url_is_scheme_host_port_plus_the_approve_path(pending: str, exp
     assert banner.approve_url(pending) == expected
 
 
+@pytest.mark.parametrize(
+    "pending",
+    ["127.0.0.1:4111/pending", "http:///x", "ftp://h/x", "http://user@/x"],
+)
+def test_approve_url_rejects_non_http_schemes_and_hostless_urls(pending: str) -> None:
+    with pytest.raises(ValueError, match="unsupported URL scheme|URL has no host"):
+        banner.approve_url(pending)
+
+
+def test_approve_url_lowercases_the_scheme() -> None:
+    result = banner.approve_url("HTTP://H:1/pending")
+    assert result == "http://H:1/approve_pending"
+    assert result.startswith("http://")
+
+
 def test_once_request_has_no_promotion_tier() -> None:
     assert banner.build_request("p1", "approve_once") == {
         "prompt_id": "p1",
@@ -518,65 +535,173 @@ def test_deny_request_has_no_promotion_tier() -> None:
 
 
 class _FakeResponse:
-    def __init__(self, status: int, body: bytes) -> None:
+    """Serves `body` through read1; `fail` is raised by read1 instead; records close()."""
+
+    def __init__(self, status: int = 200, body: bytes = b"", fail: Exception | None = None) -> None:
         self.status = status
         self._body = body
+        self._pos = 0
+        self._fail = fail
+        self.closed = False
 
     def __enter__(self) -> _FakeResponse:
         return self
 
     def __exit__(self, *exc: object) -> bool:
+        self.close()
         return False
 
-    def read(self, size: int = -1) -> bytes:
-        return self._body if size < 0 else self._body[:size]
+    def close(self) -> None:
+        self.closed = True
+
+    def read1(self, size: int = -1) -> bytes:
+        if self._fail is not None:
+            raise self._fail
+        end = len(self._body) if size < 0 else self._pos + size
+        chunk = self._body[self._pos : end]
+        self._pos += len(chunk)
+        return chunk
 
 
-def test_post_json_posts_json_and_returns_status_and_body(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, Any] = {}
+class _RecordingBody(io.BytesIO):
+    """An HTTPError body that remembers whether close() was called."""
 
-    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
-        seen.update(
-            url=request.full_url,
-            method=request.get_method(),
-            data=request.data,
-            ctype=request.get_header("Content-type"),
-            timeout=timeout,
-        )
-        return _FakeResponse(200, b'{"applied": true}')
+    def __init__(self, body: bytes) -> None:
+        super().__init__(body)
+        self.close_called = False
 
-    monkeypatch.setattr(banner.urllib.request, "urlopen", fake_urlopen)
-    assert banner.post_json(POST_URL, b'{"a": 1}', 5.0) == (200, b'{"applied": true}')
-    assert seen == {
-        "url": POST_URL,
-        "method": "POST",
-        "data": b'{"a": 1}',
-        "ctype": "application/json",
-        "timeout": 5.0,
-    }
+    def close(self) -> None:
+        self.close_called = True
+        super().close()
 
 
-def test_post_json_returns_the_error_status_and_body_of_an_http_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
-        raise urllib.error.HTTPError(
-            request.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"detail": "no way"}')
-        )
+class _DripResponse:
+    """Yields one byte per read1 and advances the fake clock by one second each time."""
 
-    monkeypatch.setattr(banner.urllib.request, "urlopen", fake_urlopen)
-    assert banner.post_json(POST_URL, b"{}", 5.0) == (403, b'{"detail": "no way"}')
+    def __init__(self, clock: FakeClock) -> None:
+        self.status = 200
+        self.clock = clock
+        self.reads = 0
+
+    def __enter__(self) -> _DripResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def read1(self, size: int = -1) -> bytes:
+        self.reads += 1
+        self.clock.now += 1.0
+        return b"x"
 
 
-def test_post_json_lets_connection_errors_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
-        raise urllib.error.URLError("refused")
+class FakeOpener:
+    """Stands in for the proxy-free opener: records (request, timeout) and returns or raises."""
 
-    monkeypatch.setattr(banner.urllib.request, "urlopen", fake_urlopen)
+    def __init__(self, response: Any = None, raises: Exception | None = None) -> None:
+        self.response = response
+        self.raises = raises
+        self.calls: list[tuple[Any, float]] = []
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        self.calls.append((request, timeout))
+        if self.raises is not None:
+            raise self.raises
+        return self.response
+
+
+def test_post_json_posts_json_and_returns_status_and_body() -> None:
+    opener = FakeOpener(_FakeResponse(200, b'{"applied": true}'))
+    result = banner.post_json(POST_URL, b'{"a": 1}', 5.0, opener=opener, clock=FakeClock())
+    assert result == (200, b'{"applied": true}')
+    [(request, timeout)] = opener.calls
+    assert request.full_url == POST_URL
+    assert request.get_method() == "POST"
+    assert request.data == b'{"a": 1}'
+    assert request.get_header("Content-type") == "application/json"
+    assert timeout == 5.0
+
+
+def test_post_json_closes_the_success_response() -> None:
+    response = _FakeResponse(200, b"ok")
+    banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+    assert response.closed is True
+
+
+def test_post_json_returns_the_error_status_and_body_of_an_http_error() -> None:
+    body = _RecordingBody(b'{"detail": "no way"}')
+    error = urllib.error.HTTPError(POST_URL, 403, "Forbidden", {}, body)
+    opener = FakeOpener(raises=error)
+    result = banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
+    assert result == (403, b'{"detail": "no way"}')
+    assert body.close_called is True
+
+
+def test_post_json_lets_connection_errors_propagate() -> None:
+    opener = FakeOpener(raises=urllib.error.URLError("refused"))
     with pytest.raises(OSError, match="refused"):
-        banner.post_json(POST_URL, b"{}", 5.0)
+        banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
 
 
 def test_post_json_rejects_non_http_schemes() -> None:
     with pytest.raises(ValueError, match="unsupported URL scheme"):
         banner.post_json("file:///etc/passwd", b"{}", 5.0)
+
+
+def test_default_opener_has_no_proxy_handler_so_environment_proxies_are_ignored() -> None:
+    # build_opener drops the environment-reading default ProxyHandler, and an empty
+    # ProxyHandler registers nothing, so no ProxyHandler is left in the opener.
+    handlers = banner._PROXY_FREE_OPENER.handlers
+    assert not any(isinstance(handler, urllib.request.ProxyHandler) for handler in handlers)
+
+
+def test_success_body_over_the_cap_raises_value_error() -> None:
+    oversize = _FakeResponse(200, b"x" * (banner.MAX_BODY_BYTES + 1))
+    with pytest.raises(ValueError, match="response too large"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(oversize), clock=FakeClock())
+
+
+def test_success_body_exactly_at_the_cap_is_accepted() -> None:
+    exact = _FakeResponse(200, b"x" * banner.MAX_BODY_BYTES)
+    status, body = banner.post_json(
+        POST_URL, b"{}", 5.0, opener=FakeOpener(exact), clock=FakeClock()
+    )
+    assert status == 200
+    assert len(body) == banner.MAX_BODY_BYTES
+
+
+def test_http_error_body_over_the_cap_raises_value_error() -> None:
+    body = _RecordingBody(b"x" * (banner.MAX_BODY_BYTES + 1))
+    error = urllib.error.HTTPError(POST_URL, 500, "Internal", {}, body)
+    with pytest.raises(ValueError, match="response too large"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(raises=error), clock=FakeClock())
+    assert body.close_called is True
+
+
+def test_read_failure_still_closes_the_response() -> None:
+    response = _FakeResponse(200, fail=OSError("connection reset"))
+    with pytest.raises(OSError, match="connection reset"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+    assert response.closed is True
+
+
+def test_http_exception_on_open_is_mapped_to_oserror() -> None:
+    opener = FakeOpener(raises=http.client.BadStatusLine("garbage"))
+    with pytest.raises(OSError, match="HTTP protocol error") as info:
+        banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
+    assert isinstance(info.value.__cause__, http.client.HTTPException)
+
+
+def test_http_exception_while_reading_is_mapped_to_oserror() -> None:
+    response = _FakeResponse(200, fail=http.client.IncompleteRead(b"", 10))
+    with pytest.raises(OSError, match="HTTP protocol error") as info:
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+    assert isinstance(info.value.__cause__, http.client.HTTPException)
+
+
+def test_deadline_bounds_a_slow_drip_body() -> None:
+    clock = FakeClock()  # starts at 100.0; the 5 s deadline is 105.0
+    drip = _DripResponse(clock)
+    with pytest.raises(OSError, match="timed out"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(drip), clock=clock)
+    assert drip.reads == 5

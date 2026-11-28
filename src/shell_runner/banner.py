@@ -9,6 +9,7 @@ the placeholder copy below is compared with the normalizer's list by a test.
 
 from __future__ import annotations
 
+import http.client
 import time
 import urllib.error
 import urllib.parse
@@ -235,15 +236,29 @@ PROMOTE_TIER = 2
 APPROVE_PATH = "/approve_pending"
 SEND_TIMEOUT_S = 5.0
 MAX_BODY_BYTES = 1_048_576
+READ_CHUNK_BYTES = 8192
 
 # send(url, json_body, timeout) -> (http_status, response_body); may raise OSError/ValueError.
 Send = Callable[[str, bytes, float], tuple[int, bytes]]
+Clock = Callable[[], float]
+# urlopen-shaped: opener(request, timeout=...) -> response (a context manager).
+Opener = Callable[..., Any]
+# Approvals never go through an environment or system proxy (ProxyHandler({}) disables it).
+_PROXY_FREE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def approve_url(pending_url: str) -> str:
-    """Scheme + host + port of the /pending URL (credentials dropped) plus the approve path."""
+    """Scheme + host + port of the /pending URL (credentials dropped) plus the approve path.
+
+    Raises ValueError unless the scheme is http or https and a host is present.
+    `urlsplit` lowercases the scheme.
+    """
     parts = urllib.parse.urlsplit(pending_url)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("unsupported URL scheme (only http and https are allowed)")
     host = parts.netloc.rpartition("@")[2]
+    if not host:
+        raise ValueError("URL has no host")
     return f"{parts.scheme}://{host}{APPROVE_PATH}"
 
 
@@ -259,10 +274,44 @@ def build_request(prompt_id: str, decision: str) -> dict[str, Any]:
     return body
 
 
-def post_json(url: str, body: bytes, timeout: float) -> tuple[int, bytes]:
+def _read_capped(response: Any, deadline: float, clock: Clock) -> bytes:
+    """Read the body in chunks; fail past MAX_BODY_BYTES or once `deadline` has passed."""
+    chunks: list[bytes] = []
+    total = 0
+    while total <= MAX_BODY_BYTES:
+        chunk = response.read1(min(READ_CHUNK_BYTES, MAX_BODY_BYTES + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if clock() >= deadline:
+            raise OSError("timed out")
+    if total > MAX_BODY_BYTES:
+        raise ValueError("response too large")
+    return b"".join(chunks)
+
+
+def _remaining(deadline: float, clock: Clock) -> float:
+    left = deadline - clock()
+    if left <= 0:
+        raise OSError("timed out")
+    return left
+
+
+def post_json(
+    url: str,
+    body: bytes,
+    timeout: float,
+    *,
+    opener: Opener = _PROXY_FREE_OPENER.open,
+    clock: Clock = time.monotonic,
+) -> tuple[int, bytes]:
     """POST a JSON body; return (status, body) for any HTTP status, 4xx/5xx included.
 
-    Raises OSError (connection error, timeout) or ValueError (non-http(s) URL).
+    `timeout` bounds the whole call (connect, headers and body), not each socket
+    operation. Raises ValueError for a non-http(s) URL or a body over MAX_BODY_BYTES,
+    and OSError for everything else that goes wrong: connection errors, timeouts and
+    http.client.HTTPException (mapped to OSError, the cause kept).
     """
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("unsupported URL scheme (only http and https are allowed)")
@@ -272,14 +321,18 @@ def post_json(url: str, body: bytes, timeout: float) -> tuple[int, bytes]:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    deadline = clock() + timeout
     try:
-        # B310 and the Semgrep dynamic-urllib rule are suppressed below: the
-        # scheme was restricted to http/https above, so file:// etc. is rejected.
-        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
-            return response.status, response.read(MAX_BODY_BYTES)
-    except urllib.error.HTTPError as exc:  # raised for 4xx/5xx; the JSON body carries the detail
         try:
-            return exc.code, exc.read(MAX_BODY_BYTES)
-        finally:
-            exc.close()
+            # B310 and the Semgrep dynamic-urllib rule are suppressed below: the
+            # scheme was restricted to http/https above, so file:// etc. is rejected.
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with opener(request, timeout=_remaining(deadline, clock)) as response:  # nosec B310
+                return response.status, _read_capped(response, deadline, clock)
+        except urllib.error.HTTPError as exc:  # 4xx/5xx; the JSON body carries the detail
+            try:
+                return exc.code, _read_capped(exc, deadline, clock)
+            finally:
+                exc.close()
+    except http.client.HTTPException as exc:
+        raise OSError(f"HTTP protocol error: {exc!r}") from exc
