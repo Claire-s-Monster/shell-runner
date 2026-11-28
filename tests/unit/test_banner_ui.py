@@ -1,13 +1,17 @@
-"""Tests of the banner's non-GTK layer: flags, X11 strut helpers, open_ui, main() exit codes."""
+"""Tests of the banner's non-GTK layer: flags, X11 strut helpers, open_ui, approve wrapper, main()."""
 
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
+import sys
+import types
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from shell_runner import banner_ui, notifier
+from shell_runner import banner, banner_ui, notifier
 
 # --- argparse ----------------------------------------------------------------------
 
@@ -134,6 +138,15 @@ def test_open_ui_runs_xdg_open_with_an_argv_list(monkeypatch: pytest.MonkeyPatch
     assert calls == [["xdg-open", "http://127.0.0.1:8511/Pending_Prompts"]]
 
 
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://h/x", "javascript:1", "", "/x"])
+def test_open_ui_rejects_non_http_urls(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(banner_ui, "open_detached", calls.append)
+    with pytest.raises(ValueError, match="http"):
+        banner_ui.open_ui(url)
+    assert calls == []
+
+
 def test_open_ui_failure_is_logged_not_raised(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -143,3 +156,127 @@ def test_open_ui_failure_is_logged_not_raised(
     monkeypatch.setattr(banner_ui, "open_detached", failing)
     banner_ui.open_ui("http://x/y")
     assert "shell-runner-banner: xdg-open failed" in capsys.readouterr().err
+
+
+# --- libX11 binding ------------------------------------------------------------------
+
+
+@pytest.mark.skipif(ctypes.util.find_library("X11") is None, reason="libX11 not installed")
+def test_real_libx11_binds_the_data_pointer_and_long_is_64_bit() -> None:
+    lib = banner_ui._libx11()
+    assert lib.XChangeProperty.argtypes[6] is ctypes.c_void_p
+    assert ctypes.sizeof(ctypes.c_long) == 8
+
+
+# --- geometry constants --------------------------------------------------------------
+
+
+def test_banner_height_is_only_a_minimum_of_max_rows_rows() -> None:
+    assert banner_ui.ROW_H == 30
+    assert banner_ui.BANNER_H == banner.MAX_ROWS * banner_ui.ROW_H
+
+
+# --- approve catch-all ---------------------------------------------------------------
+
+
+def test_approve_safely_passes_the_result_through() -> None:
+    expected = banner.ApproveResult(banner.Outcome.APPLIED)
+    seen: list[tuple[str, str, str]] = []
+
+    def fake(url: str, prompt_id: str, decision: str) -> banner.ApproveResult:
+        seen.append((url, prompt_id, decision))
+        return expected
+
+    assert banner_ui.approve_safely("http://h/a", "p1", banner.DENY, approve=fake) is expected
+    assert seen == [("http://h/a", "p1", banner.DENY)]
+
+
+def test_approve_safely_turns_any_exception_into_a_logged_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def boom(url: str, prompt_id: str, decision: str) -> banner.ApproveResult:
+        raise RuntimeError("kaput")
+
+    result = banner_ui.approve_safely("http://h/a", "p1", banner.DENY, approve=boom)
+    assert result.outcome is banner.Outcome.ERROR
+    assert result.outcome not in banner.SETTLING_OUTCOMES
+    assert "shell-runner-banner: approve crashed: RuntimeError" in capsys.readouterr().err
+
+
+def test_approve_safely_defaults_to_banner_approve(monkeypatch: pytest.MonkeyPatch) -> None:
+    sentinel = banner.ApproveResult(banner.Outcome.GONE)
+    monkeypatch.setattr(banner, "approve", lambda url, pid, decision: sentinel)
+    assert banner_ui.approve_safely("http://h/a", "p1", banner.DENY) is sentinel
+
+
+# --- main() exit codes with fake/missing gi ----------------------------------------------
+
+
+def test_main_returns_2_without_gi(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(sys.modules, "gi", None)  # makes `import gi` raise ImportError
+    assert banner_ui.main([]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("shell-runner-banner: ")
+    assert "python3-gi" in err
+    assert "gir1.2-gtk-3.0" in err
+    assert err.count("\n") == 1
+
+
+def _install_fake_gi(
+    monkeypatch: pytest.MonkeyPatch, *, display: bool = True, typelib: bool = True
+) -> MagicMock:
+    def require_version(name: str, version: str) -> None:
+        if not typelib:
+            raise ValueError(f"Namespace {name} not available")
+
+    gtk = MagicMock()
+    gtk.init_check.return_value = (display, [])
+    gi = types.ModuleType("gi")
+    gi.require_version = require_version  # type: ignore[attr-defined]
+    repository = types.ModuleType("gi.repository")
+    for name, obj in {
+        "GLib": MagicMock(),
+        "Gtk": gtk,
+        "Gdk": MagicMock(),
+        "GdkX11": MagicMock(),
+        "Pango": MagicMock(),
+    }.items():
+        setattr(repository, name, obj)
+    gi.repository = repository  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gi", gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", repository)
+    return gtk
+
+
+def test_main_returns_2_when_a_typelib_is_missing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_fake_gi(monkeypatch, typelib=False)
+    assert banner_ui.main([]) == 2
+    assert "gir1.2-gtk-3.0" in capsys.readouterr().err
+
+
+def test_main_returns_3_without_a_display(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_fake_gi(monkeypatch, display=False)
+    assert banner_ui.main([]) == 3
+    assert "no display" in capsys.readouterr().err
+
+
+def test_main_runs_the_banner_with_the_parsed_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_gi(monkeypatch)
+    seen: dict[str, Any] = {}
+
+    class StubBanner:
+        def __init__(self, glib: Any, gtk: Any, gdk: Any, pango: Any, args: Any) -> None:
+            seen["args"] = args
+
+        def run(self) -> int:
+            return 0
+
+    monkeypatch.setattr(banner_ui, "_Banner", StubBanner)
+    assert banner_ui.main(["--interval", "9"]) == 0
+    assert seen["args"].interval == 9.0

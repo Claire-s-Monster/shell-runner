@@ -10,18 +10,28 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import signal
+import threading
+from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 from shell_runner import banner
 from shell_runner.notifier import (
     DEFAULT_INTERVAL_S,
     DEFAULT_PENDING_URL,
     DEFAULT_UI_URL,
+    Notifier,
+    Snapshot,
     _http_url,
     _positive_interval,
+    http_fetch,
     open_detached,
+    run_loop,
 )
 
+ROW_H = 30
+BANNER_H = banner.MAX_ROWS * ROW_H  # only the window's minimum size request, never the strut
 XA_CARDINAL = 6
 PROP_MODE_REPLACE = 0
 STRUT_PROPERTY = b"_NET_WM_STRUT_PARTIAL"
@@ -115,8 +125,201 @@ def clear_strut(xid: int) -> bool:
 
 
 def open_ui(ui_url: str) -> None:
-    """Open the Pending Prompts page; argv list, no shell. Failures are logged."""
+    """Open the Pending Prompts page; argv list, no shell. Failures are logged.
+
+    Raises ValueError unless the URL scheme is http or https.
+    """
+    if urlsplit(ui_url).scheme not in ("http", "https"):
+        raise ValueError(f"refusing to open a non-http(s) URL: {ui_url!r}")
     try:
         open_detached(["xdg-open", ui_url])
     except OSError as exc:
         banner.log(f"xdg-open failed: {exc}")
+
+
+def approve_safely(
+    url: str,
+    prompt_id: str,
+    decision: str,
+    approve: Callable[[str, str, str], banner.ApproveResult] | None = None,
+) -> banner.ApproveResult:
+    """Run an approve call for a worker thread; any exception becomes a logged ERROR.
+
+    ERROR is not in banner.SETTLING_OUTCOMES, so a crash leaves the row actionable
+    instead of stuck busy.
+    """
+    call = approve or banner.approve
+    try:
+        return call(url, prompt_id, decision)
+    except Exception as exc:  # a worker must never die with its row marked busy
+        banner.log(f"approve crashed: {type(exc).__name__}: {exc}")
+        return banner.ApproveResult(banner.Outcome.ERROR, "internal error")
+
+
+# --- GTK 3 / X11 layer ----------------------------------------------------------------
+# A thin shim over banner.SlotTracker. CI (no gi) covers it only through main()'s exit
+# codes with fake gi and the AST guards; real GTK behaviour is covered by the manual
+# desktop checklist. Every GLib.idle_add / timeout callback takes positional arguments
+# and returns False.
+
+
+class _Banner:
+    """Owns the dock window, the GLib loop and the poll worker."""
+
+    def __init__(self, glib: Any, gtk: Any, gdk: Any, pango: Any, args: argparse.Namespace) -> None:
+        self.glib = glib
+        self.gtk = gtk
+        self.gdk = gdk
+        self.pango = pango
+        self.args = args
+        self.post_url = banner.approve_url(args.url)
+        self.stop = threading.Event()
+        self.code = 0
+        # Main-thread-only state.
+        self.tracker = banner.SlotTracker()
+        self.snapshot: Snapshot | None = None  # last poll, re-fed to the tracker on ghost expiry
+        self.view: banner.BannerView | None = None
+        self.shown = False
+        self.xid = 0
+        self.strut_height = 0  # allocated window height the strut currently reserves
+        self.geo = (0, 0, 0)  # x, width, y of the monitor the banner is shown on
+        self.loop = glib.MainLoop()
+        self._build_window()
+
+    def _build_window(self) -> None:
+        gtk, gdk = self.gtk, self.gdk
+        css = gtk.CssProvider()
+        css.load_from_data(b".banner-error { color: #c00000; }")
+        gtk.StyleContext.add_provider_for_screen(
+            gdk.Screen.get_default(), css, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        window = gtk.Window(type=gtk.WindowType.TOPLEVEL)
+        window.set_title("shell-runner approvals")
+        window.set_type_hint(gdk.WindowTypeHint.DOCK)
+        window.set_decorated(False)
+        window.set_keep_above(True)
+        window.stick()
+        window.connect("size-allocate", self._on_allocate)
+        box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=0)
+        window.add(box)
+        self.window = window
+        self.box = box
+
+    def run(self) -> int:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.glib.unix_signal_add(self.glib.PRIORITY_DEFAULT, signum, self._on_signal)
+        worker = threading.Thread(target=self._work, daemon=True)
+        worker.start()
+        self.loop.run()
+        self.stop.set()
+        worker.join(timeout=self.args.interval + 6)
+        if self.shown:
+            clear_strut(self.xid)
+        return self.code
+
+    # Worker thread: http_fetch can block for about 5 s, so it never runs on GTK.
+    def _work(self) -> None:
+        try:
+            core = Notifier(
+                fetch=lambda: http_fetch(self.args.url),
+                on_update=self._post,
+                interval_s=self.args.interval,
+            )
+            run_loop(core, self.stop, self.args.interval)
+        except Exception as exc:  # any worker crash ends the process with exit 1
+            banner.log(f"worker crashed: {exc!r}")
+            self.glib.idle_add(self._quit, 1)
+
+    def _post(self, snapshot: Snapshot) -> None:
+        self.glib.idle_add(self._apply, snapshot)  # only the Snapshot crosses threads
+
+    # GTK thread from here on.
+    def _apply(self, snapshot: Snapshot) -> bool:
+        self.snapshot = snapshot
+        self.view = self.tracker.update(snapshot)
+        self._render()
+        return False
+
+    def _render(self) -> None:
+        view = self.view
+        if view is None:
+            return
+        if view.visible and not self.shown:
+            self._show()
+        elif not view.visible and self.shown:
+            self._hide()
+
+    def _show(self) -> None:
+        display = self.gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        geo = monitor.get_geometry()
+        self.geo = (geo.x, geo.width, geo.y)
+        self.strut_height = 0
+        self.window.set_size_request(geo.width, BANNER_H)  # a minimum only
+        self.window.resize(geo.width, 1)  # shrinks to the content, never below the request
+        self.window.move(geo.x, geo.y)
+        self.window.show_all()
+        self.xid = self.window.get_window().get_xid()
+        self.shown = True
+        # The strut follows the ALLOCATED height (rows may be taller than ROW_H);
+        # _on_allocate corrects it whenever the size settles or changes.
+        self._apply_strut(self.window.get_allocated_height())
+
+    def _apply_strut(self, height: int) -> None:
+        if not self.shown or not self.xid or height < ROW_H or height == self.strut_height:
+            return
+        x, width, y = self.geo
+        self.strut_height = height
+        set_strut(self.xid, strut_partial(x, width, y + height))
+
+    def _on_allocate(self, _window: Any, allocation: Any) -> None:
+        self._apply_strut(allocation.height)
+
+    def _hide(self) -> None:
+        clear_strut(self.xid)
+        self.window.hide()
+        self.shown = False
+        self.strut_height = 0
+
+    def _on_signal(self) -> bool:
+        self.stop.set()
+        self.loop.quit()
+        return bool(self.glib.SOURCE_REMOVE)
+
+    def _quit(self, code: int) -> bool:
+        self.code = code
+        self.loop.quit()
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Exit codes: 2 = gi/typelib missing or bad flags, 3 = no display, 1 = worker crash."""
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkX11", "3.0")
+        gi.require_version("Pango", "1.0")
+        from gi.repository import (  # noqa: F401  (GdkX11 gives windows get_xid)
+            Gdk,
+            GdkX11,
+            GLib,
+            Gtk,
+            Pango,
+        )
+    except (ImportError, ValueError) as exc:
+        banner.log(
+            "python3-gi or the GTK 3 typelibs are missing; install them with "
+            f"`sudo apt install python3-gi gir1.2-gtk-3.0` ({exc})"
+        )
+        return 2
+    args = parse_args(argv)
+    if not Gtk.init_check()[0]:  # PyGObject GTK3: init_check() returns (ok, argv)
+        banner.log("no display available; cannot show the banner")
+        return 3
+    return _Banner(GLib, Gtk, Gdk, Pango, args).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
