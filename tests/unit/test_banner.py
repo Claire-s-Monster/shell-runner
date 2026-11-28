@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from shell_runner import banner, normalizer
+from shell_runner.notifier import Snapshot
 
 # --- action gating -----------------------------------------------------------------
 
@@ -199,3 +200,216 @@ def test_scope_warning_field_holds_the_stripped_text() -> None:
     [row] = banner.ordered_rows([prompt(template="ls", warning="  widened scope  ")])
     assert row.scope_warning == "widened scope"
     assert row.reuse_block_reason == "widened scope"
+
+
+# --- SlotTracker: slot stability, +N, unreachable/empty ------------------------------
+
+
+def snap(prompts: list[dict[str, Any]], status: str = "ok", total: int | None = None) -> Snapshot:
+    return Snapshot(prompts=tuple(prompts), status=status, total=total)  # type: ignore[arg-type]
+
+
+def at(minute: int, prompt_id: str, cmd: str = "ls") -> dict[str, Any]:
+    return prompt(prompt_id, created=f"2026-11-27T10:{minute:02d}:00+00:00", cmd=cmd)
+
+
+def slot_ids(view: banner.BannerView) -> list[str | None]:
+    return [row.id if row else None for row in view.slots]
+
+
+def test_first_update_fills_slots_oldest_first_with_overflow_counted() -> None:
+    tracker = banner.SlotTracker()
+    view = tracker.update(snap([at(10, "p3"), at(0, "p1"), at(5, "p2"), at(20, "p4")]))
+    assert slot_ids(view) == ["p1", "p2", "p3"]
+    assert view.more == 1
+
+
+def test_rows_keep_their_slot_when_an_older_prompt_appears_and_one_leaves() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2"), at(3, "p3")]))
+    view = tracker.update(snap([at(1, "p1"), at(0, "p0"), at(3, "p3")]))  # p2 left, p0 is older
+    assert slot_ids(view) == ["p1", "p0", "p3"]
+
+
+def test_new_prompts_fill_free_slots_oldest_created_first() -> None:
+    tracker = banner.SlotTracker()
+    assert slot_ids(tracker.update(snap([at(1, "p1")]))) == ["p1", None, None]
+    view = tracker.update(snap([at(30, "p5"), at(1, "p1"), at(20, "p4")]))
+    assert slot_ids(view) == ["p1", "p4", "p5"]
+
+
+def test_a_queued_row_takes_the_slot_that_frees_up() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2"), at(3, "p3"), at(4, "p4")]))
+    view = tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4")]))
+    assert slot_ids(view) == ["p4", "p2", "p3"]
+    assert view.more == 0
+
+
+def test_slot_shows_the_latest_data_for_its_row() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1", cmd="old")]))
+    view = tracker.update(snap([at(1, "p1", cmd="new")]))
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "new"
+
+
+@pytest.mark.parametrize(
+    ("row_count", "total", "expected_more"),
+    [
+        (3, 10, 7),  # server total beyond the 100-row cap
+        (5, 2, 2),  # total never below the rows actually received
+        (5, None, 2),  # total None falls back to len(rows)
+        (2, None, 0),
+        (2, 1, 0),
+        (3, 3, 0),
+        (0, None, 0),
+    ],
+)
+def test_more_counts_from_total_with_len_rows_fallback(
+    row_count: int, total: int | None, expected_more: int
+) -> None:
+    rows = [at(i, f"p{i}") for i in range(row_count)]
+    view = banner.SlotTracker().update(snap(rows, total=total))
+    assert view.more == expected_more
+
+
+def test_more_label_only_when_there_is_overflow() -> None:
+    tracker = banner.SlotTracker()
+    assert tracker.update(snap([at(1, "p1")])).more_label is None
+    view = tracker.update(snap([at(i, f"p{i}") for i in range(7)]))
+    assert view.more_label == "+4 more"
+
+
+def test_unreachable_keeps_last_known_rows_and_replaces_the_more_label() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")], total=2))
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))
+    assert view.unreachable is True
+    assert view.visible is True
+    assert slot_ids(view) == ["p1", "p2", None]
+    assert view.more_label == banner.UNREACHABLE_TEXT
+
+
+def test_unreachable_with_no_rows_stays_hidden() -> None:
+    view = banner.SlotTracker().update(snap([], status="unreachable"))
+    assert view.visible is False
+    assert view.unreachable is True
+
+
+def test_empty_queue_hides_and_the_next_prompt_starts_from_slot_zero() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    empty = tracker.update(snap([]))
+    assert empty.visible is False
+    assert slot_ids(empty) == [None, None, None]
+    assert slot_ids(tracker.update(snap([at(3, "p3")]))) == ["p3", None, None]
+
+
+# --- ghost slots: a decided row lingers to show its outcome note ---------------------
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_settled_row_persists_across_a_poll_that_no_longer_lists_it() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1", cmd="first"), at(2, "p2")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2")]))  # p1 left /pending
+    assert slot_ids(view) == ["p1", "p2", None]
+    assert view.ghosts == frozenset({"p1"})
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "first"  # last-known data
+
+
+def test_a_ghost_frees_its_slot_after_note_seconds() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now = 100.0 + banner.NOTE_SECONDS  # exactly NOTE_SECONDS since settle
+    view = tracker.update(snap([at(2, "p2")]))
+    assert slot_ids(view) == [None, "p2", None]
+    assert view.ghosts == frozenset()
+
+
+def test_a_ghost_blocks_reuse_of_its_slot_and_new_rows_overflow_to_more() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4"), at(5, "p5")]))
+    assert slot_ids(view) == ["p1", "p2", "p3"]  # p4 may not take the ghost's slot
+    assert view.more == 2  # p4 and p5
+    clock.now += banner.NOTE_SECONDS
+    assert slot_ids(tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4")]))) == [
+        "p4",
+        "p2",
+        "p3",
+    ]
+
+
+def test_a_settled_row_that_is_still_listed_uses_fresh_data_and_stays_a_ghost() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1", cmd="old")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(1, "p1", cmd="new")]))
+    assert view.ghosts == frozenset({"p1"})
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "new"
+
+
+def test_the_last_ghost_keeps_the_banner_visible_until_it_expires() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1")]))
+    tracker.settle("p1")
+    assert tracker.update(snap([])).visible is True
+    clock.now += banner.NOTE_SECONDS
+    assert tracker.update(snap([])).visible is False
+
+
+def test_settling_an_unknown_id_is_ignored() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1")]))
+    tracker.settle("nope")
+    assert tracker.update(snap([at(1, "p1")])).ghosts == frozenset()
+
+
+# --- settled ids: an expired ghost must not come back from a stale poll ---------------
+
+
+def _expired_ghost() -> tuple[FakeClock, banner.SlotTracker]:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now = 100.0 + banner.NOTE_SECONDS
+    return clock, tracker
+
+
+def test_after_expiry_a_stale_ok_snapshot_still_listing_the_id_does_not_bring_it_back() -> None:
+    _clock, tracker = _expired_ghost()
+    stale = snap([at(1, "p1"), at(2, "p2")])
+    assert slot_ids(tracker.update(stale)) == [None, "p2", None]
+    assert slot_ids(tracker.update(stale)) == [None, "p2", None]  # and it stays hidden
+
+
+def test_after_expiry_an_unreachable_snapshot_listing_the_id_does_not_bring_it_back() -> None:
+    _clock, tracker = _expired_ghost()
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))
+    assert slot_ids(view) == [None, "p2", None]
+
+
+def test_an_ok_snapshot_that_omits_the_id_makes_the_tracker_forget_it() -> None:
+    _clock, tracker = _expired_ghost()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))  # still hidden
+    assert slot_ids(tracker.update(snap([at(2, "p2")]))) == [None, "p2", None]  # forgotten here
+    assert slot_ids(tracker.update(snap([at(1, "p1"), at(2, "p2")]))) == ["p1", "p2", None]

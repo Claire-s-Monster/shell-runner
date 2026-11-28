@@ -9,12 +9,13 @@ the placeholder copy below is compared with the normalizer's list by a test.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from shell_runner.notifier import clean
+from shell_runner.notifier import Snapshot, clean
 
 MAX_ROWS = 3  # rows on the banner; the view model (Task 4) fills exactly this many slots
 MAX_TIER = 4  # highest command tier shown as T<n>; anything outside 0..MAX_TIER renders T?
@@ -117,3 +118,88 @@ def ordered_rows(prompts: Iterable[Mapping[str, Any]]) -> list[BannerRow]:
         keyed.append((_created_key(raw.get("created_at")), row))
     keyed.sort(key=lambda pair: pair[0])
     return [row for _key, row in keyed]
+
+
+UNREACHABLE_TEXT = "shell-runner unreachable — retrying"
+UNREACHABLE_NOTE = "shell-runner unreachable"
+
+
+@dataclass(frozen=True)
+class BannerView:
+    """What the banner shows: exactly MAX_ROWS slots (None = blank), the overflow, the state."""
+
+    slots: tuple[BannerRow | None, ...]
+    more: int
+    unreachable: bool
+    # Ids of decided rows still lingering in their slot to show their outcome note.
+    ghosts: frozenset[str] = frozenset()
+
+    @property
+    def visible(self) -> bool:
+        return any(slot is not None for slot in self.slots)
+
+    @property
+    def more_label(self) -> str | None:
+        if self.unreachable:
+            return UNREACHABLE_TEXT
+        return f"+{self.more} more" if self.more > 0 else None
+
+
+NOTE_SECONDS = 5.0  # how long a decided row lingers in its slot showing its outcome note
+
+
+class SlotTracker:
+    """Turns Snapshots into BannerViews; a row keeps its slot while it stays pending.
+
+    `settle(prompt_id)` marks a decided row as a "ghost": for NOTE_SECONDS it keeps its
+    slot (and its last-known data) even after /pending no longer lists it, so its
+    outcome note can be read. Ghost slots count as occupied: new prompts take other
+    free slots or go to "+N more". `clock` is injectable for tests.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._ids: list[str | None] = [None] * MAX_ROWS
+        self._shown: dict[str, BannerRow] = {}  # rows of the last view, by id
+        self._ghosts: dict[str, tuple[BannerRow, float]] = {}  # id -> (last row, deadline)
+        # Ids of expired ghosts: hidden until an ok snapshot no longer lists them, so a
+        # stale poll that still carries the just-decided prompt cannot bring it back.
+        self._hidden: set[str] = set()
+
+    def settle(self, prompt_id: str) -> None:
+        row = self._shown.get(prompt_id)
+        if row is not None:
+            self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
+
+    def update(self, snapshot: Snapshot) -> BannerView:
+        now = self._clock()
+        self._hidden |= {k for k, v in self._ghosts.items() if v[1] <= now}
+        self._ghosts = {k: v for k, v in self._ghosts.items() if v[1] > now}
+        listed = ordered_rows(snapshot.prompts)
+        if snapshot.status == "ok":  # only a reachable poll proves the server dropped the id
+            self._hidden &= {row.id for row in listed}
+        rows = [row for row in listed if row.id not in self._hidden]
+        by_id = {row.id: row for row in rows}
+        ids = [i if i in by_id or i in self._ghosts else None for i in self._ids]
+        queue = [row for row in rows if row.id not in ids]
+        for index, slot_id in enumerate(ids):
+            if slot_id is None and queue:
+                ids[index] = queue.pop(0).id
+        self._ids = ids
+        slots = tuple(self._row_for(slot_id, by_id) for slot_id in ids)
+        self._shown = {row.id: row for row in slots if row is not None}
+        absent = sum(
+            1 for i in ids if i is not None and i not in by_id
+        )  # ghosts gone from /pending
+        total = snapshot.total if snapshot.total is not None else len(rows)
+        return BannerView(
+            slots=slots,
+            more=max(0, max(len(rows), total) - (MAX_ROWS - absent)),
+            unreachable=snapshot.status == "unreachable",
+            ghosts=frozenset(i for i in ids if i is not None and i in self._ghosts),
+        )
+
+    def _row_for(self, slot_id: str | None, by_id: dict[str, BannerRow]) -> BannerRow | None:
+        if slot_id is None:
+            return None
+        return by_id[slot_id] if slot_id in by_id else self._ghosts[slot_id][0]
