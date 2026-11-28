@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import functools
 import signal
 import threading
 from collections.abc import Callable
@@ -62,6 +63,7 @@ def strut_partial(x: int, width: int, height: int) -> tuple[int, ...]:
     return (0, 0, height, 0, 0, 0, 0, 0, x, x + width - 1, 0, 0)
 
 
+@functools.cache
 def _libx11() -> Any:
     lib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
     lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -181,6 +183,7 @@ class _Banner:
         self.view: banner.BannerView | None = None
         self.shown = False
         self.xid = 0
+        self.no_xid_logged = False
         self.strut_height = 0  # allocated window height the strut currently reserves
         self.geo = (0, 0, 0)  # x, width, y of the monitor the banner is shown on
         self.busy: set[str] = set()  # prompt ids with an approve call in flight
@@ -219,11 +222,16 @@ class _Banner:
             self.glib.unix_signal_add(self.glib.PRIORITY_DEFAULT, signum, self._on_signal)
         worker = threading.Thread(target=self._work, daemon=True)
         worker.start()
-        self.loop.run()
-        self.stop.set()
-        worker.join(timeout=self.args.interval + 6)
-        if self.shown:
-            clear_strut(self.xid)
+        try:
+            self.loop.run()
+        finally:
+            self.stop.set()
+            if self.shown and self.xid:  # release the reserved space before the slow join
+                try:
+                    clear_strut(self.xid)
+                except Exception as exc:  # best effort; must not mask the original error
+                    banner.log(f"clearing the strut failed: {exc!r}")
+            worker.join(timeout=self.args.interval + 6)
         return self.code
 
     # Worker thread: http_fetch can block for about 5 s, so it never runs on GTK.
@@ -268,11 +276,21 @@ class _Banner:
         self.window.resize(geo.width, 1)  # shrinks to the content, never below the request
         self.window.move(geo.x, geo.y)
         self.window.show_all()
-        self.xid = self.window.get_window().get_xid()
+        self.xid = self._fetch_xid()
         self.shown = True
         # The strut follows the ALLOCATED height (rows may be taller than ROW_H);
         # _on_allocate corrects it whenever the size settles or changes.
         self._apply_strut(self.window.get_allocated_height())
+
+    def _fetch_xid(self) -> int:
+        """The X11 window id, or 0 when the session is not X11 (no strut then)."""
+        try:
+            return int(self.window.get_window().get_xid())
+        except Exception as exc:  # e.g. AttributeError on a Wayland GdkWindow
+            if not self.no_xid_logged:
+                self.no_xid_logged = True
+                banner.log(f"no X11 window id, running without a strut: {exc!r}")
+            return 0
 
     def _apply_strut(self, height: int) -> None:
         if not self.shown or not self.xid or height < ROW_H or height == self.strut_height:
@@ -285,7 +303,8 @@ class _Banner:
         self._apply_strut(allocation.height)
 
     def _hide(self) -> None:
-        clear_strut(self.xid)
+        if self.xid:
+            clear_strut(self.xid)
         self.window.hide()
         self.shown = False
         self.strut_height = 0
@@ -303,6 +322,7 @@ class _Banner:
 
 def main(argv: list[str] | None = None) -> int:
     """Exit codes: 2 = gi/typelib missing or bad flags, 3 = no display, 1 = worker crash."""
+    args = parse_args(argv)  # --help and bad flags must work without gi
     try:
         import gi
 
@@ -323,7 +343,6 @@ def main(argv: list[str] | None = None) -> int:
             f"`sudo apt install python3-gi gir1.2-gtk-3.0` ({exc})"
         )
         return 2
-    args = parse_args(argv)
     if not Gtk.init_check()[0]:  # PyGObject GTK3: init_check() returns (ok, argv)
         banner.log("no display available; cannot show the banner")
         return 3
