@@ -369,7 +369,10 @@ class _Banner:
         self, slot: _Slot, row: banner.BannerRow | None, view: banner.BannerView
     ) -> None:
         slot.content.set_visible(row is not None)  # a blank slot keeps its height
+        # The last slot's box also holds the "+N more" button, so dim it even when blank.
+        slot.box.set_opacity(0.5 if view.unreachable else 1.0)
         if row is None:
+            self._pan_stop(None, None, slot)  # no stale pan timer or scroll offset on reuse
             return
         busy = row.id in self.busy
         locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
@@ -388,7 +391,6 @@ class _Banner:
             button.set_sensitive(not locked and not blocked)
             button.set_label("…" if busy else BUTTON_LABELS[decision])
             button.set_tooltip_text(row.reuse_block_reason if blocked else None)
-        slot.box.set_opacity(0.5 if view.unreachable else 1.0)
 
     def _render_more(self, view: banner.BannerView) -> None:
         more = self.slots[-1].more
@@ -438,6 +440,8 @@ class _Banner:
         if self.xid:
             clear_strut(self.xid)
         self.window.hide()
+        for slot in self.slots:
+            self._pan_stop(None, None, slot)  # a hidden window must not keep pan timers
         self.shown = False
         self.strut_height = 0
 

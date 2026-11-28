@@ -378,7 +378,7 @@ class FakeWidget:
     def __init__(self, **kwargs: Any) -> None:
         self.label: str = kwargs.get("label", "")
         self.text = ""
-        self.visible = True
+        self.visible = False
         self.sensitive = True
         self.tooltip: str | None = None
         self.opacity = 1.0
@@ -744,6 +744,80 @@ def test_the_more_button_shows_the_overflow_count_and_hides_without_one(
     ban._render()
     assert not more.visible
     assert ban.slots[0].box.opacity == 1.0
+
+
+def test_a_blank_last_slot_still_dims_its_more_button_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"), unreachable=True)
+    ban._render()
+    assert ban.slots[-1].box.opacity == 0.5
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert ban.slots[-1].box.opacity == 1.0
+
+
+def test_blank_slots_and_hide_stop_pans_and_reset_the_scroll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"), _row("p2"))
+    ban._render()
+    for slot in ban.slots[:2]:
+        callback, argv = slot.events.handlers["enter-notify-event"]
+        callback(slot.events, None, *argv)
+        slot.scroller.adjustment.value = 9.0
+    ban.view = _full_view(_row("p1"))  # slot 2 goes blank
+    ban._render()
+    assert ban.slots[1].pan_timer is None
+    assert ban.slots[1].scroller.adjustment.value == 0
+    assert len(ban.glib.timeouts) == 1
+    ban.view = _full_view()
+    ban._render()  # hidden
+    assert ban.glib.timeouts == {}
+    assert ban.slots[0].pan_timer is None
+    assert ban.slots[0].scroller.adjustment.value == 0
+
+
+def test_slots_grow_shrink_and_reset_on_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.notes = {"p1": ("n1", False), "p2": ("n2", False)}
+    ban.view = _full_view(_row("p1"), _row("p2", can_reuse=False))
+    ban._render()
+    second = ban.slots[1]
+    assert second.content.visible
+    assert not ban.slots[2].content.visible
+    assert second.buttons[banner.APPROVE_TEMPLATE].tooltip == "path placeholders"
+
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert not second.content.visible
+
+    ban.view = _full_view(_row("p1"), _row("p9"), _row("p3"))
+    ban._render()
+    assert second.content.visible  # set_visible(True) on a previously blank slot
+    assert ban.slots[2].content.visible
+    assert second.command.text == "echo p9"
+    assert second.note.text == ""
+    assert second.events.tooltip == "echo p9"
+    assert second.buttons[banner.APPROVE_TEMPLATE].tooltip is None
+    assert second.buttons[banner.APPROVE_TEMPLATE].sensitive
+
+
+def test_the_template_tooltip_clears_when_can_reuse_flips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    button = ban.slots[0].buttons[banner.APPROVE_GLOBAL]
+    ban.view = _full_view(_row("p1", can_reuse=False))
+    ban._render()
+    assert button.tooltip == "path placeholders"
+    assert not button.sensitive
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert button.tooltip is None
+    assert button.sensitive
 
 
 def test_the_more_button_opens_the_pending_prompts_page(
