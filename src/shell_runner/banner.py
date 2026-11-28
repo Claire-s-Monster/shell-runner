@@ -256,9 +256,9 @@ def approve_url(pending_url: str) -> str:
     parts = urllib.parse.urlsplit(pending_url)
     if parts.scheme not in ("http", "https"):
         raise ValueError("unsupported URL scheme (only http and https are allowed)")
-    host = parts.netloc.rpartition("@")[2]
-    if not host:
+    if not parts.hostname:
         raise ValueError("URL has no host")
+    host = parts.netloc.rpartition("@")[2]
     return f"{parts.scheme}://{host}{APPROVE_PATH}"
 
 
@@ -308,8 +308,10 @@ def post_json(
 ) -> tuple[int, bytes]:
     """POST a JSON body; return (status, body) for any HTTP status, 4xx/5xx included.
 
-    `timeout` bounds the whole call (connect, headers and body), not each socket
-    operation. Raises ValueError for a non-http(s) URL or a body over MAX_BODY_BYTES,
+    `timeout` bounds the call only approximately: the deadline is checked between
+    reads, and each socket operation (connect, send, a read) can itself block for up
+    to the remaining time, so the worst case is a small multiple of SEND_TIMEOUT_S.
+    Raises ValueError for a non-http(s) URL or a body over MAX_BODY_BYTES,
     and OSError for everything else that goes wrong: connection errors, timeouts and
     http.client.HTTPException (mapped to OSError, the cause kept).
     """

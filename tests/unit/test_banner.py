@@ -495,7 +495,7 @@ def test_approve_url_is_scheme_host_port_plus_the_approve_path(pending: str, exp
 
 @pytest.mark.parametrize(
     "pending",
-    ["127.0.0.1:4111/pending", "http:///x", "ftp://h/x", "http://user@/x"],
+    ["127.0.0.1:4111/pending", "http:///x", "ftp://h/x", "http://user@/x", "http://:80/pending"],
 )
 def test_approve_url_rejects_non_http_schemes_and_hostless_urls(pending: str) -> None:
     with pytest.raises(ValueError, match="unsupported URL scheme|URL has no host"):
