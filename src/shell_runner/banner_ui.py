@@ -14,6 +14,7 @@ import functools
 import signal
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +37,15 @@ BANNER_H = banner.MAX_ROWS * ROW_H  # only the window's minimum size request, ne
 XA_CARDINAL = 6
 PROP_MODE_REPLACE = 0
 STRUT_PROPERTY = b"_NET_WM_STRUT_PARTIAL"
+ACTIONS = (
+    (banner.APPROVE_ONCE, "Once"),
+    (banner.DENY, "Deny"),
+    (banner.APPROVE_TEMPLATE, "Templ."),
+    (banner.APPROVE_GLOBAL, "Glob."),
+)
+BUTTON_LABELS = dict(ACTIONS)
+PAN_STEP_PX = 3
+PAN_INTERVAL_MS = 40
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -165,6 +175,22 @@ def approve_safely(
 # and returns False.
 
 
+@dataclass
+class _Slot:
+    """The widgets of one banner line."""
+
+    box: Any
+    content: Any
+    events: Any
+    scroller: Any
+    tier: Any
+    command: Any
+    note: Any
+    buttons: dict[str, Any]
+    more: Any  # only the last slot has the "+N more" / unreachable button
+    pan_timer: int | None = None
+
+
 class _Banner:
     """Owns the dock window, the GLib loop and the poll worker."""
 
@@ -190,7 +216,7 @@ class _Banner:
         # GLib source id of the "resolved elsewhere" close timer
         self.dialog_timer: int | None = None
         self.notes: dict[str, tuple[str, bool]] = {}  # prompt id -> (text, is_error)
-        self.slots: list[Any] = []
+        self.slots: list[_Slot] = []
         self.dialog: Any = None
         self.dialog_id = ""
         self.dialog_confirm: Any = None
@@ -214,8 +240,74 @@ class _Banner:
         window.connect("size-allocate", self._on_allocate)
         box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=0)
         window.add(box)
+        for index in range(banner.MAX_ROWS):
+            slot = self._build_slot(index)
+            self.slots.append(slot)
+            box.pack_start(slot.box, False, False, 0)
         self.window = window
         self.box = box
+
+    def _build_slot(self, index: int) -> _Slot:
+        gtk = self.gtk
+        box = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_size_request(-1, ROW_H)
+        content = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=6)
+        tier = gtk.Label(label="")
+        command = gtk.Label(label="", xalign=0.0)
+        scroller = gtk.ScrolledWindow()
+        scroller.set_policy(gtk.PolicyType.EXTERNAL, gtk.PolicyType.NEVER)  # clipped, no bar
+        scroller.add(command)
+        events = gtk.EventBox()
+        events.add_events(
+            self.gdk.EventMask.ENTER_NOTIFY_MASK | self.gdk.EventMask.LEAVE_NOTIFY_MASK
+        )
+        events.add(scroller)
+        note = gtk.Label(label="")
+        content.pack_start(tier, False, False, 6)
+        content.pack_start(events, True, True, 0)
+        content.pack_start(note, False, False, 0)
+        buttons: dict[str, Any] = {}
+        for decision, label in ACTIONS:
+            button = gtk.Button(label=label)
+            content.pack_start(button, False, False, 0)
+            buttons[decision] = button
+        more = None
+        if index == banner.MAX_ROWS - 1:
+            more = gtk.Button(label="")
+            more.set_relief(gtk.ReliefStyle.NONE)
+            more.connect("clicked", self._on_more)
+            box.pack_end(more, False, False, 6)
+        box.pack_start(content, True, True, 0)
+        slot = _Slot(box, content, events, scroller, tier, command, note, buttons, more)
+        events.connect("enter-notify-event", self._pan_start, slot)
+        events.connect("leave-notify-event", self._pan_stop, slot)
+        return slot
+
+    # Hover pans a clipped long command; the tooltip and the confirm dialog show it in full.
+    def _pan_start(self, _widget: Any, _event: Any, slot: _Slot) -> bool:
+        if slot.pan_timer is None:
+            slot.pan_timer = self.glib.timeout_add(PAN_INTERVAL_MS, self._pan_step, slot)
+        return False
+
+    def _pan_step(self, slot: _Slot) -> bool:
+        adjustment = slot.scroller.get_hadjustment()
+        limit = adjustment.get_upper() - adjustment.get_page_size()
+        value = min(adjustment.get_value() + PAN_STEP_PX, limit)
+        adjustment.set_value(value)
+        if value >= limit:
+            slot.pan_timer = None  # the source removes itself by returning False
+            return False
+        return True
+
+    def _pan_stop(self, _widget: Any, _event: Any, slot: _Slot) -> bool:
+        if slot.pan_timer is not None:
+            self.glib.source_remove(slot.pan_timer)
+            slot.pan_timer = None
+        slot.scroller.get_hadjustment().set_value(0)
+        return False
+
+    def _on_more(self, _button: Any) -> None:
+        open_ui(self.args.ui_url)
 
     def run(self) -> int:
         for signum in (signal.SIGTERM, signal.SIGINT):
@@ -261,10 +353,50 @@ class _Banner:
         view = self.view
         if view is None:
             return
+        ids = {row.id for row in view.slots if row is not None}
+        self.notes = {key: note for key, note in self.notes.items() if key in ids}
         if view.visible and not self.shown:
             self._show()
         elif not view.visible and self.shown:
             self._hide()
+        if not view.visible:
+            return
+        for slot, row in zip(self.slots, view.slots, strict=True):
+            self._render_slot(slot, row, view)
+        self._render_more(view)
+
+    def _render_slot(
+        self, slot: _Slot, row: banner.BannerRow | None, view: banner.BannerView
+    ) -> None:
+        slot.content.set_visible(row is not None)  # a blank slot keeps its height
+        if row is None:
+            return
+        busy = row.id in self.busy
+        locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
+        slot.tier.set_text(row.tier)
+        slot.command.set_text(row.command)
+        slot.events.set_tooltip_text(row.command)
+        text, is_error = self.notes.get(row.id, ("", False))
+        slot.note.set_text(text)
+        context = slot.note.get_style_context()
+        if is_error:
+            context.add_class("banner-error")
+        else:
+            context.remove_class("banner-error")
+        for decision, button in slot.buttons.items():
+            blocked = decision in banner.TEMPLATE_DECISIONS and not row.can_reuse
+            button.set_sensitive(not locked and not blocked)
+            button.set_label("…" if busy else BUTTON_LABELS[decision])
+            button.set_tooltip_text(row.reuse_block_reason if blocked else None)
+        slot.box.set_opacity(0.5 if view.unreachable else 1.0)
+
+    def _render_more(self, view: banner.BannerView) -> None:
+        more = self.slots[-1].more
+        label = view.more_label
+        more.set_visible(label is not None)
+        if label is not None:
+            more.set_label(label)
+            more.set_sensitive(not view.unreachable)
 
     def _show(self) -> None:
         display = self.gdk.Display.get_default()
