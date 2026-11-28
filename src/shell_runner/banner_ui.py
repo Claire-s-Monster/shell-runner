@@ -183,6 +183,15 @@ class _Banner:
         self.xid = 0
         self.strut_height = 0  # allocated window height the strut currently reserves
         self.geo = (0, 0, 0)  # x, width, y of the monitor the banner is shown on
+        self.busy: set[str] = set()  # prompt ids with an approve call in flight
+        # GLib source id of the "resolved elsewhere" close timer
+        self.dialog_timer: int | None = None
+        self.notes: dict[str, tuple[str, bool]] = {}  # prompt id -> (text, is_error)
+        self.slots: list[Any] = []
+        self.dialog: Any = None
+        self.dialog_id = ""
+        self.dialog_confirm: Any = None
+        self.dialog_note: Any = None
         self.loop = glib.MainLoop()
         self._build_window()
 
