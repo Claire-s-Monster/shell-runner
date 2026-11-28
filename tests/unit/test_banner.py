@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import json
 import urllib.error
 import urllib.request
 from typing import Any, Literal
@@ -705,3 +706,188 @@ def test_deadline_bounds_a_slow_drip_body() -> None:
     with pytest.raises(OSError, match="timed out"):
         banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(drip), clock=clock)
     assert drip.reads == 5
+
+
+# --- approve client outcomes (fake HTTP) ---------------------------------------------
+
+O = banner.Outcome  # noqa: E741,N817  (short alias keeps the parametrize tables readable)
+
+
+class FakeSend:
+    """Stands in for post_json: records calls, replies with a status/body or raises."""
+
+    def __init__(
+        self, status: int = 200, payload: Any = None, raises: Exception | None = None
+    ) -> None:
+        self.status = status
+        self.body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.raises = raises
+        self.calls: list[tuple[str, bytes, float]] = []
+
+    def __call__(self, url: str, body: bytes, timeout: float) -> tuple[int, bytes]:
+        self.calls.append((url, body, timeout))
+        if self.raises is not None:
+            raise self.raises
+        return self.status, self.body
+
+
+def run(decision: str, send: FakeSend) -> banner.ApproveResult:
+    return banner.approve(POST_URL, "p1", decision, send=send)
+
+
+APPLIED_BODY = {"applied": True, "approve_token": "SECRET", "template_promoted": False}
+PROMOTED_BODY = {"applied": True, "approve_token": "SECRET", "template_promoted": True}
+
+
+@pytest.mark.parametrize("decision", ["approve_once", "deny"])
+def test_applied_for_once_and_deny(decision: str) -> None:
+    assert run(decision, FakeSend(200, APPLIED_BODY)) == banner.ApproveResult(O.APPLIED)
+
+
+@pytest.mark.parametrize("decision", ["approve_template", "approve_template_global"])
+def test_applied_for_template_decisions_when_promoted(decision: str) -> None:
+    assert run(decision, FakeSend(200, PROMOTED_BODY)) == banner.ApproveResult(O.APPLIED)
+
+
+@pytest.mark.parametrize("decision", ["approve_template", "approve_template_global"])
+def test_downgraded_when_the_template_was_not_promoted(decision: str) -> None:
+    body = {**APPLIED_BODY, "scope_warning": "template has <abs_path>"}
+    result = run(decision, FakeSend(200, body))
+    assert result == banner.ApproveResult(O.DOWNGRADED, "template has <abs_path>")
+
+
+def test_downgraded_without_a_scope_warning_has_no_note() -> None:
+    assert run("approve_template", FakeSend(200, APPLIED_BODY)) == banner.ApproveResult(
+        O.DOWNGRADED
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (404, {"detail": "Prompt not found"}),
+        (409, {"detail": "already consumed or expired"}),
+        (200, {"applied": False, "approve_token": None, "template_promoted": False}),
+    ],
+)
+def test_gone_for_404_409_and_200_applied_false(status: int, payload: Any) -> None:
+    assert run("deny", FakeSend(status, payload)).outcome is O.GONE
+
+
+def test_refused_on_403_carries_the_server_detail() -> None:
+    result = run("approve_once", FakeSend(403, {"detail": "approver not allowed"}))
+    assert result == banner.ApproveResult(O.REFUSED, "approver not allowed")
+
+
+def test_refused_without_a_json_body_has_no_detail() -> None:
+    assert run("approve_once", FakeSend(403, b"<html>")) == banner.ApproveResult(O.REFUSED)
+
+
+def test_error_400_carries_the_json_detail() -> None:
+    result = run("approve_template", FakeSend(400, {"detail": "promote_to_tier must be 3"}))
+    assert result == banner.ApproveResult(O.ERROR, "promote_to_tier must be 3")
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (422, {"detail": [{"loc": ["body"], "msg": "bad"}]}),  # list detail is not shown
+        (500, {"error": "boom"}),
+        (503, b"upstream down"),
+        (201, {"applied": True}),
+        (200, b"<html>not json</html>"),
+        (200, ["not", "an", "object"]),
+        (200, {"applied": "yes"}),
+        (200, {"approve_token": None}),
+    ],
+)
+def test_error_for_everything_else(status: int, payload: Any) -> None:
+    result = run("approve_once", FakeSend(status, payload))
+    assert result == banner.ApproveResult(O.ERROR)
+
+
+def test_error_when_a_template_decision_reports_no_template_promoted_flag() -> None:
+    assert run("approve_template", FakeSend(200, {"applied": True})).outcome is O.ERROR
+
+
+def test_error_when_template_promoted_is_not_a_bool() -> None:
+    body = {"applied": True, "template_promoted": "yes"}
+    assert run("approve_template", FakeSend(200, body)).outcome is O.ERROR
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError("timed out"),
+        urllib.error.URLError("refused"),
+        ValueError("unsupported URL scheme"),
+        http.client.IncompleteRead(b""),
+    ],
+)
+def test_error_when_the_request_itself_fails(failure: Exception) -> None:
+    assert run("approve_once", FakeSend(raises=failure)) == banner.ApproveResult(O.ERROR)
+
+
+def test_request_goes_to_the_url_with_the_built_body_and_the_five_second_timeout() -> None:
+    send = FakeSend(200, PROMOTED_BODY)
+    run("approve_template_global", send)
+    [(url, body, timeout)] = send.calls
+    assert url == POST_URL
+    assert body == json.dumps(banner.build_request("p1", "approve_template_global")).encode()
+    assert timeout == 5.0
+
+
+def test_never_retries() -> None:
+    send = FakeSend(500, {"error": "boom"})
+    run("approve_once", send)
+    assert len(send.calls) == 1
+
+
+def test_unknown_decision_is_a_programming_error_and_sends_nothing() -> None:
+    send = FakeSend(200, APPLIED_BODY)
+    with pytest.raises(ValueError, match="unknown decision"):
+        banner.approve(POST_URL, "p1", "approve_verb", send=send)
+    assert send.calls == []
+
+
+def test_unexpected_responses_are_logged_without_the_response_body(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run("approve_once", FakeSend(500, {"approve_token": "SECRET"}))
+    err = capsys.readouterr().err
+    assert err.startswith("shell-runner-banner: ")
+    assert "500" in err
+    assert "SECRET" not in err
+
+
+def test_log_escapes_newlines_so_input_cannot_forge_journal_lines(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    banner.log("a\nshell-runner-banner: forged")
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+@pytest.mark.parametrize(
+    ("result", "text"),
+    [
+        (banner.ApproveResult(O.APPLIED), "✓"),
+        (banner.ApproveResult(O.GONE), "gone"),
+        (banner.ApproveResult(O.REFUSED, "approver not allowed"), "approver not allowed"),
+        (banner.ApproveResult(O.REFUSED), "refused"),
+        (banner.ApproveResult(O.ERROR, "promote_to_tier must be 3"), "promote_to_tier must be 3"),
+        (banner.ApproveResult(O.ERROR), "error"),
+        (
+            banner.ApproveResult(O.DOWNGRADED, "template has <abs_path>"),
+            "approved once (template not saved: template has <abs_path>)",
+        ),
+        (banner.ApproveResult(O.DOWNGRADED), "approved once (template not saved)"),
+    ],
+)
+def test_result_note_text(result: banner.ApproveResult, text: str) -> None:
+    assert banner.result_note(result) == text
+
+
+def test_only_applied_downgraded_and_gone_settle_a_row() -> None:
+    assert frozenset({O.APPLIED, O.DOWNGRADED, O.GONE}) == banner.SETTLING_OUTCOMES
+    assert O.REFUSED not in banner.SETTLING_OUTCOMES
+    assert O.ERROR not in banner.SETTLING_OUTCOMES

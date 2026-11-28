@@ -10,6 +10,8 @@ the placeholder copy below is compared with the normalizer's list by a test.
 from __future__ import annotations
 
 import http.client
+import json
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -17,6 +19,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 
 from shell_runner.notifier import Snapshot, clean
@@ -160,9 +163,8 @@ class SlotTracker:
     outcome note can be read. Ghost slots count as occupied: new prompts take other
     free slots or go to "+N more".
 
-    `settle` is ONLY for outcomes that remove the prompt: APPLIED, DOWNGRADED and GONE
-    (the approve outcomes defined with the client). Callers must NOT settle on REFUSED
-    or ERROR: the row must stay actionable so the user can retry. Settling an id with
+    `settle` is ONLY for outcomes that remove the prompt: those in SETTLING_OUTCOMES
+    (APPLIED, DOWNGRADED and GONE). Callers must NOT settle on REFUSED or ERROR: the row must stay actionable so the user can retry. Settling an id with
     no slot, an id that is already a ghost (its deadline is not extended), or an id
     that is already hidden is a no-op.
 
@@ -338,3 +340,108 @@ def post_json(
                 exc.close()
     except http.client.HTTPException as exc:
         raise OSError(f"HTTP protocol error: {exc!r}") from exc
+
+
+DETAIL_LIMIT = 200
+
+
+def log(message: str) -> None:
+    """Journal line with the banner prefix; non-printable characters are escaped."""
+    safe = "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in message)
+    print(f"shell-runner-banner: {safe}", file=sys.stderr)
+
+
+class Outcome(Enum):
+    APPLIED = "applied"
+    DOWNGRADED = "downgraded"
+    GONE = "gone"
+    REFUSED = "refused"
+    ERROR = "error"
+
+
+# The outcomes after which the prompt is no longer pending: the UI settles the row only
+# on these. REFUSED and ERROR leave it actionable so the user can retry.
+SETTLING_OUTCOMES = frozenset({Outcome.APPLIED, Outcome.DOWNGRADED, Outcome.GONE})
+
+
+@dataclass(frozen=True)
+class ApproveResult:
+    """`detail` is the server's text (REFUSED/ERROR) or the scope warning (DOWNGRADED)."""
+
+    outcome: Outcome
+    detail: str | None = None
+
+
+def _text(value: object) -> str | None:
+    return clean(value, DETAIL_LIMIT) if isinstance(value, str) and value else None
+
+
+def _decode(raw: bytes) -> Any:
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _classify_ok(decision: str, data: Any) -> ApproveResult:
+    if not isinstance(data, dict) or not isinstance(data.get("applied"), bool):
+        return ApproveResult(Outcome.ERROR)
+    if not data["applied"]:
+        return ApproveResult(Outcome.GONE)  # e.g. deny on an unknown or closed prompt
+    if decision not in TEMPLATE_DECISIONS:
+        return ApproveResult(Outcome.APPLIED)
+    promoted = data.get("template_promoted")
+    if promoted is True:
+        return ApproveResult(Outcome.APPLIED)
+    if promoted is False:
+        return ApproveResult(Outcome.DOWNGRADED, _text(data.get("scope_warning")))
+    return ApproveResult(Outcome.ERROR)
+
+
+def classify(decision: str, status: int, raw: bytes) -> ApproveResult:
+    data = _decode(raw)
+    detail = _text(data.get("detail")) if isinstance(data, dict) else None
+    if status in (404, 409):
+        return ApproveResult(Outcome.GONE, detail)
+    if status == 403:
+        return ApproveResult(Outcome.REFUSED, detail)
+    if status != 200:
+        return ApproveResult(Outcome.ERROR, detail)
+    return _classify_ok(decision, data)
+
+
+def approve(
+    url: str,
+    prompt_id: str,
+    decision: str,
+    send: Send = post_json,
+    timeout: float = SEND_TIMEOUT_S,
+) -> ApproveResult:
+    """Send one decision for `prompt_id`; never raises on transport problems, never retries."""
+    if decision not in REASONS:
+        raise ValueError(f"unknown decision: {decision!r}")
+    body = json.dumps(build_request(prompt_id, decision)).encode()
+    try:
+        status, raw = send(url, body, timeout)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        log(f"approve request failed: {exc}")
+        return ApproveResult(Outcome.ERROR)
+    result = classify(decision, status, raw)
+    if result.outcome is Outcome.ERROR:
+        log(f"unexpected approve response: HTTP {status}")  # never the body (may hold a token)
+    return result
+
+
+def result_note(result: ApproveResult) -> str:
+    """The short row text for a finished approve call."""
+    outcome = result.outcome
+    if outcome is Outcome.APPLIED:
+        return "✓"
+    if outcome is Outcome.GONE:
+        return "gone"
+    if outcome is Outcome.DOWNGRADED:
+        suffix = f": {result.detail}" if result.detail else ""
+        return f"approved once (template not saved{suffix})"
+    if outcome is Outcome.REFUSED:
+        return result.detail or "refused"
+    return result.detail or "error"
