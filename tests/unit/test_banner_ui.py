@@ -347,9 +347,17 @@ class FakeGlib:
         return 1
 
     def timeout_add(self, interval: int, func: Callable[..., bool], *argv: Any) -> int:
-        self.timeouts[self._next_source] = (interval, func, argv)
+        source = self._next_source
         self._next_source += 1
-        return self._next_source - 1
+
+        def once_or_repeat(*args: Any) -> bool:
+            keep = func(*args)
+            if not keep:  # like GLib: a source whose callback returns False is removed
+                self.timeouts.pop(source, None)
+            return keep
+
+        self.timeouts[source] = (interval, once_or_repeat, argv)
+        return source
 
     def source_remove(self, source: int) -> bool:
         return self.timeouts.pop(source, None) is not None
@@ -969,19 +977,100 @@ def test_the_approve_call_runs_on_a_worker_and_only_the_result_crosses_back(
 def test_the_worker_never_touches_a_widget(monkeypatch: pytest.MonkeyPatch) -> None:
     ban, _dialogs = _live(monkeypatch, _prompt("p1"))
     touched: list[threading.Thread] = []
-    for name in ("set_label", "set_text", "set_sensitive", "set_tooltip_text"):
-        original = getattr(FakeWidget, name)
 
-        def spy(self: FakeWidget, *a: Any, _orig: Any = original) -> None:
+    def wrap(original: Callable[..., Any]) -> Callable[..., Any]:
+        def spy(*a: Any, **k: Any) -> Any:
             touched.append(threading.current_thread())
-            _orig(self, *a)
+            return original(*a, **k)
 
-        monkeypatch.setattr(FakeWidget, name, spy)
+        return spy
+
+    for cls in (FakeWidget, FakeDialog):  # every method, __getattr__ no-ops and connect
+        for name, member in list(vars(cls).items()):
+            if callable(member) and name != "__init__":
+                monkeypatch.setattr(cls, name, wrap(member))
+
+    def spy_set(self: FakeWidget, name: str, value: Any) -> None:
+        touched.append(threading.current_thread())
+        object.__setattr__(self, name, value)
+
+    monkeypatch.setattr(FakeWidget, "__setattr__", spy_set, raising=False)
     _fake_approve(monkeypatch, APPLIED)
     _click(ban, 0, banner.APPROVE_ONCE)
     _drain_one(ban)
     assert touched
     assert set(touched) == {threading.main_thread()}
+
+
+def test_a_failing_thread_start_unlocks_the_row_with_an_error_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    logged: list[str] = []
+    monkeypatch.setattr(banner, "log", logged.append)
+
+    def refuse(_self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    _click(ban, 0, banner.APPROVE_ONCE)
+    assert ban.busy == set()
+    assert ban.approvals == []
+    assert calls == []
+    assert any("could not start" in line for line in logged)
+    slot = ban.slots[0]
+    assert slot.note.text == "could not send"
+    assert "banner-error" in slot.note.classes
+    assert all(b.sensitive and b.label != "…" for b in slot.buttons.values())
+
+
+def test_run_waits_a_bounded_time_for_in_flight_approvals_after_the_strut_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+    release = threading.Event()
+    started = threading.Event()
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.shown, ban.xid = True, 42
+
+    def slow_approve(url: str, prompt_id: str, decision: str) -> banner.ApproveResult:
+        started.set()
+        release.wait(5)  # finishes only after the strut was cleared
+        order.append("approve-done")
+        return APPLIED
+
+    def recording_clear(_xid: int) -> bool:
+        order.append("clear")
+        release.set()
+        return True
+
+    monkeypatch.setattr(banner_ui, "approve_safely", slow_approve)
+    monkeypatch.setattr(banner_ui, "clear_strut", recording_clear)
+    thread = threading.Thread(target=ban._send, args=("p1", banner.APPROVE_ONCE), daemon=True)
+    thread.start()
+    ban.approvals.append(thread)
+    assert started.wait(5)
+    ban.loop.on_start = ban.loop.quit
+    ban.run()
+    assert order == ["clear", "approve-done"]  # run() joined the approve thread after clearing
+
+
+def test_the_approve_join_is_bounded_in_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    timeouts: list[float] = []
+    clock = [100.0]
+
+    class Stuck:
+        def join(self, timeout: float) -> None:
+            timeouts.append(timeout)
+            clock[0] += timeout  # a thread that never finishes consumes its whole timeout
+
+    monkeypatch.setattr(banner_ui, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    ban.approvals = [Stuck(), Stuck(), Stuck()]  # type: ignore[list-item]
+    ban._join_approvals()
+    assert timeouts == [banner_ui.APPROVE_JOIN_S, 0.0, 0.0]
+    assert sum(timeouts) <= banner_ui.APPROVE_JOIN_S
 
 
 def test_a_second_click_on_a_busy_row_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

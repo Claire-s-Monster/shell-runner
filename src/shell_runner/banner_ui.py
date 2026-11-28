@@ -13,6 +13,7 @@ import ctypes.util
 import functools
 import signal
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -46,6 +47,7 @@ ACTIONS = (
 BUTTON_LABELS = dict(ACTIONS)
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
+APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
 RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 
 
@@ -216,6 +218,7 @@ class _Banner:
         self.busy: set[str] = set()  # prompt ids with an approve call in flight
         # GLib source id of the "resolved elsewhere" close timer
         self.dialog_timer: int | None = None
+        self.approvals: list[threading.Thread] = []  # approve workers, joined briefly at exit
         self.notes: dict[str, tuple[str, bool]] = {}  # prompt id -> (text, is_error)
         self.slots: list[_Slot] = []
         self.dialog: Any = None
@@ -340,8 +343,18 @@ class _Banner:
     def _start(self, prompt_id: str, decision: str) -> None:
         self.busy.add(prompt_id)
         self.notes.pop(prompt_id, None)
-        self._render()
-        threading.Thread(target=self._send, args=(prompt_id, decision), daemon=True).start()
+        try:
+            self._render()
+            thread = threading.Thread(target=self._send, args=(prompt_id, decision), daemon=True)
+            thread.start()
+        except Exception as exc:  # no worker will ever post _done, so unlock the row here
+            banner.log(f"could not start the approve call: {type(exc).__name__}: {exc}")
+            self.busy.discard(prompt_id)
+            self.notes[prompt_id] = ("could not send", True)
+            self._render()
+            return
+        self.approvals = [t for t in self.approvals if t.is_alive()]
+        self.approvals.append(thread)
 
     # Worker thread: the approve call can block for up to 5 s, so it never runs on GTK.
     # It touches no widget or UI state; only the result crosses back through idle_add.
@@ -460,8 +473,15 @@ class _Banner:
                     clear_strut(self.xid)
                 except Exception as exc:  # best effort; must not mask the original error
                     banner.log(f"clearing the strut failed: {exc!r}")
+            self._join_approvals()
             worker.join(timeout=self.args.interval + 6)
         return self.code
+
+    def _join_approvals(self) -> None:
+        """Give in-flight approve calls a short, total-bounded chance to finish."""
+        deadline = time.monotonic() + APPROVE_JOIN_S
+        for thread in self.approvals:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     # Worker thread: http_fetch can block for about 5 s, so it never runs on GTK.
     def _work(self) -> None:
