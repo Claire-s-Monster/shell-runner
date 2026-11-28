@@ -456,16 +456,24 @@ def test_a_failing_clear_does_not_mask_the_loop_error_and_the_worker_is_joined(
 def test_the_strut_is_cleared_before_the_worker_join(monkeypatch: pytest.MonkeyPatch) -> None:
     order: list[str] = []
 
+    cleared = threading.Event()
+
     def slow_worker(stop: threading.Event) -> None:
         stop.wait(5)
+        cleared.wait(5)  # exits only after the clear; a join-first run() would time out here
         order.append("worker-exit")
+
+    def recording_clear(_xid: int) -> bool:
+        order.append("clear")
+        cleared.set()
+        return True
 
     ban, _window, _calls = _make_banner(monkeypatch, worker=slow_worker)
     ban.shown, ban.xid = True, 42
-    monkeypatch.setattr(banner_ui, "clear_strut", lambda _x: order.append("clear") or True)
+    monkeypatch.setattr(banner_ui, "clear_strut", recording_clear)
     ban.loop.on_start = ban.loop.quit  # stop stays unset until run()'s finally block
     ban.run()
-    assert order[0] == "clear"
+    assert order == ["clear", "worker-exit"]  # worker-exit recorded means run() joined it
 
 
 def test_visible_then_hidden_view_sets_then_clears_the_strut(
