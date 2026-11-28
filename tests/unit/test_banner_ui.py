@@ -1036,7 +1036,7 @@ def test_run_waits_a_bounded_time_for_in_flight_approvals_after_the_strut_clear(
 
     def slow_approve(url: str, prompt_id: str, decision: str) -> banner.ApproveResult:
         started.set()
-        release.wait(5)  # finishes only after the strut was cleared
+        release.wait(1.0)  # under APPROVE_JOIN_S: a join-first run() sees "approve-done" first
         order.append("approve-done")
         return APPLIED
 
