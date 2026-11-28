@@ -17,6 +17,7 @@ from typing import Any
 from shell_runner.notifier import clean
 
 MAX_ROWS = 3  # rows on the banner; the view model (Task 4) fills exactly this many slots
+MAX_TIER = 4  # highest command tier shown as T<n>; anything outside 0..MAX_TIER renders T?
 
 # Copy of shell_runner.normalizer.PATH_PLACEHOLDERS; tests/unit/test_banner.py
 # asserts equality so the two cannot drift.
@@ -86,17 +87,19 @@ def _row(raw: Mapping[str, Any]) -> BannerRow | None:
     if not isinstance(prompt_id, str) or not prompt_id:
         return None
     tier = raw.get("command_tier")
-    tier_text = f"T{tier}" if isinstance(tier, int) and not isinstance(tier, bool) else "T?"
+    tier_ok = isinstance(tier, int) and not isinstance(tier, bool) and 0 <= tier <= MAX_TIER
+    tier_text = f"T{tier}" if tier_ok else "T?"
     command = raw.get("raw_cmd")
     template = raw.get("normalized_template")
     warning = raw.get("scope_warning")
     reason = reuse_block_reason(warning, template)
+    stripped_warning = warning.strip() if isinstance(warning, str) else ""
     return BannerRow(
         id=prompt_id,
         command=clean(command) if isinstance(command, str) else "",
         tier=tier_text,
         template=clean(template) if isinstance(template, str) else "",
-        scope_warning=warning if isinstance(warning, str) and warning else None,
+        scope_warning=stripped_warning or None,
         can_reuse=reason is None,
         reuse_block_reason=clean(reason) if reason else None,
     )

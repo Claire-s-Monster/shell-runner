@@ -118,12 +118,19 @@ def test_naive_created_at_is_treated_as_utc_and_never_raises() -> None:
     assert ids_of(banner.ordered_rows(prompts)) == ["naive", "aware"]
 
 
-def test_offsets_are_compared_as_instants() -> None:
+def test_offsets_and_z_suffix_are_compared_as_instants() -> None:
     prompts = [
         prompt("later", created="2026-11-27T10:30:00+00:00"),
         prompt("earlier", created="2026-11-27T12:00:00+02:00"),  # 10:00 UTC
+        prompt("zulu", created="2026-11-27T09:59:00Z"),
     ]
-    assert ids_of(banner.ordered_rows(prompts)) == ["earlier", "later"]
+    assert ids_of(banner.ordered_rows(prompts)) == ["zulu", "earlier", "later"]
+
+
+def test_equal_created_at_keeps_input_order() -> None:
+    same = "2026-11-27T10:00:00+00:00"
+    prompts = [prompt("y", created=same), prompt("x", created=same)]
+    assert ids_of(banner.ordered_rows(prompts)) == ["y", "x"]
 
 
 def test_row_fields() -> None:
@@ -136,10 +143,16 @@ def test_row_fields() -> None:
     assert row.reuse_block_reason is None
 
 
-@pytest.mark.parametrize("tier", [None, "3", True, 3.5])
-def test_non_integer_tier_shows_t_question_mark(tier: object) -> None:
+@pytest.mark.parametrize("tier", [None, "3", True, 3.5, -1, 99])
+def test_non_integer_or_out_of_range_tier_shows_t_question_mark(tier: object) -> None:
     [row] = banner.ordered_rows([prompt(tier=tier)])
     assert row.tier == "T?"
+
+
+@pytest.mark.parametrize("tier", [0, 4])
+def test_tier_bounds_are_inclusive(tier: int) -> None:
+    [row] = banner.ordered_rows([prompt(tier=tier)])
+    assert row.tier == f"T{tier}"
 
 
 def test_scope_warning_gates_reuse_and_is_the_reason() -> None:
@@ -172,3 +185,17 @@ def test_duplicate_ids_keep_the_first_row() -> None:
     second = prompt("dup", cmd="second")
     [row] = banner.ordered_rows([first, second])
     assert row.command == "first"
+
+
+@pytest.mark.parametrize("blank", ["  ", "\t\n"])
+def test_blank_scope_warning_is_not_stored_but_still_fails_closed(blank: str) -> None:
+    [row] = banner.ordered_rows([prompt(template="ls", warning=blank)])
+    assert row.scope_warning is None
+    assert row.can_reuse is False
+    assert row.reuse_block_reason == banner.SCOPE_WARNING_NOTE
+
+
+def test_scope_warning_field_holds_the_stripped_text() -> None:
+    [row] = banner.ordered_rows([prompt(template="ls", warning="  widened scope  ")])
+    assert row.scope_warning == "widened scope"
+    assert row.reuse_block_reason == "widened scope"
