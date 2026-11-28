@@ -16,7 +16,7 @@
 - `banner_ui.py` imports `gi` only inside functions. The pixi suite must pass without `gi` installed. Unit tests use fake fetch/HTTP: no network, no display.
 - `tests/unit/test_tray.py` and `tests/unit/test_notifier.py` (including `test_notifier_module_is_stdlib_only`, `test_notifier_module_is_read_only`, `test_tray_module_is_read_only`) stay green and UNCHANGED.
 - The full unit suite (`tests/unit`) is green at the end of every task.
-- Work in `/home/memento/ClaudeCode/Servers/shell-runner/worktrees/features` on a NEW branch off `development` (for example `feat/approval-banner`; check with `git branch --show-current` before starting; never work on `development`). All paths below are relative to that directory. Do not push.
+- Work in `/home/memento/ClaudeCode/Servers/shell-runner/worktrees/features` on a NEW branch `feat/approval-banner` created from `docs/approval-banner-spec` (`git switch -c feat/approval-banner docs/approval-banner-spec`), so the spec, this plan and the implementation land in the same PR. Check with `git branch --show-current` before starting; never work on `development`. All paths below are relative to that directory. Do not push.
 - Commits stage explicit paths only (never `git add -A` / `git add .`) and use `feat(banner): ...` / `test(banner): ...` / `chore(banner): ...` messages with no issue number (none is filed yet). Agents use `mcp__git__execute_tool` (`git_add` with an explicit `files` list, then `git_commit`); the bash blocks below show the equivalent. Append the harness's usual `Co-Authored-By` trailer to each message.
 
 ### How to run commands
@@ -89,7 +89,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkX11", "3.0")
 from gi.repository import Gdk, GdkX11, GLib, Gtk  # noqa: F401,E402  (GdkX11 provides get_xid)
 
-HEIGHT = 94  # 3 rows of ~30 px plus padding
+ROW_H = 30  # fixed 3-row layout (the strut uses the allocated height, not this)
 XA_CARDINAL = 6
 PROP_MODE_REPLACE = 0
 PROPERTY = b"_NET_WM_STRUT_PARTIAL"
@@ -151,41 +151,64 @@ def main():
     window.set_keep_above(True)
     window.stick()
 
-    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-    label = Gtk.Label(label="STRUT SPIKE - maximize another window; it must sit BELOW this strip")
-    button = Gtk.Button(label="Hide 5 s (strut released), then re-show")
-    box.pack_start(label, True, True, 12)
-    box.pack_end(button, False, False, 12)
-    window.add(box)
+    # The real layout: 3 fixed rows, each a command label plus Once/Deny/Templ./Glob.
+    # buttons; the third row also carries the "+4 more" link. Real widgets decide the
+    # real height, so the strut below uses the ALLOCATED height, never a constant.
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    hide_button = Gtk.Button(label="Hide 5 s")
+    for index in range(3):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row.set_size_request(-1, ROW_H)
+        label = Gtk.Label(label=f"T3  spike row {index + 1}: maximize another window", xalign=0.0)
+        row.pack_start(label, True, True, 6)
+        for text in ("Once", "Deny", "Templ.", "Glob."):
+            row.pack_start(Gtk.Button(label=text), False, False, 0)
+        if index == 0:
+            row.pack_start(hide_button, False, False, 6)
+        if index == 2:
+            more = Gtk.Button(label="+4 more")
+            more.set_relief(Gtk.ReliefStyle.NONE)
+            row.pack_end(more, False, False, 6)
+        outer.pack_start(row, False, False, 0)
+    window.add(outer)
 
-    # _NET_WM_STRUT_PARTIAL: left, right, top, bottom,
-    # left_start_y, left_end_y, right_start_y, right_end_y,
-    # top_start_x, top_end_x, bottom_start_x, bottom_end_x
-    strut = (0, 0, geo.y + HEIGHT, 0, 0, 0, 0, 0, geo.x, geo.x + geo.width - 1, 0, 0)
+    state = {"height": 0, "xid": 0}
+
+    def apply_strut(height):
+        # _NET_WM_STRUT_PARTIAL: left, right, top, bottom,
+        # left_start_y, left_end_y, right_start_y, right_end_y,
+        # top_start_x, top_end_x, bottom_start_x, bottom_end_x
+        if not state["xid"] or height < ROW_H or height == state["height"]:
+            return
+        state["height"] = height
+        strut = (0, 0, geo.y + height, 0, 0, 0, 0, 0, geo.x, geo.x + geo.width - 1, 0, 0)
+        write_property(state["xid"], strut)
+        print(f"strut set on xid {state['xid']:#x}, allocated height {height}: {strut}")
+
+    window.connect("size-allocate", lambda _w, allocation: apply_strut(allocation.height))
 
     def present():
-        window.set_size_request(geo.width, HEIGHT)
-        window.resize(geo.width, HEIGHT)
+        window.set_size_request(geo.width, 3 * ROW_H)
+        window.resize(geo.width, 3 * ROW_H)
         window.move(geo.x, geo.y)
         window.show_all()
-        xid = window.get_window().get_xid()
-        write_property(xid, strut)
-        print(f"strut set on xid {xid:#x}: {strut}")
-        return xid
+        state["xid"] = window.get_window().get_xid()
+        state["height"] = 0
+        apply_strut(window.get_allocated_height())  # size-allocate corrects it if still unsized
 
-    xid = present()
+    present()
 
     def reshow():
         present()
         return False
 
     def on_click(_button):
-        write_property(window.get_window().get_xid(), None)
+        write_property(state["xid"], None)
         window.hide()
         print("hidden, strut deleted; re-showing in 5 s")
         GLib.timeout_add_seconds(5, reshow)
 
-    button.connect("clicked", on_click)
+    hide_button.connect("clicked", on_click)
     window.connect("destroy", Gtk.main_quit)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, Gtk.main_quit)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
@@ -199,12 +222,12 @@ main()
 - [ ] **Step 2: Run it on the real desktop (manual)**
 
 Run: `DISPLAY=:0 /usr/bin/python3 /tmp/claude-1000/-home-memento-ClaudeCode-Servers-shell-runner-worktrees-features/33741642-edf1-4a17-a199-60b90ddafd34/scratchpad/strut_spike.py`
-Expected stdout: `monitor geometry: x=... y=... w=... h=...` then `strut set on xid 0x...: (0, 0, 94, 0, ...)`. A traceback about `gi` / `GdkX11` typelib means `sudo apt install python3-gi gir1.2-gtk-3.0` is missing (that is an environment problem, not a spike failure).
+Expected stdout: `monitor geometry: x=... y=... w=... h=...` then `strut set on xid 0x..., allocated height N: (0, 0, N, 0, ...)` where N is the real allocated height of the 3 rows with their buttons (note it; it can exceed 90). A traceback about `gi` / `GdkX11` typelib means `sudo apt install python3-gi gir1.2-gtk-3.0` is missing (that is an environment problem, not a spike failure).
 
 - [ ] **Step 3: Manual pass checklist (all must hold)**
 
-- [ ] The strip is pinned at the very top edge, spans the full monitor width, is 94 px tall, and has no title bar or border.
-- [ ] Open any normal window and maximize it: it fills the screen BELOW the strip (its top edge is at y=94) and does not slide under it. Optional cross-check: `xprop -root _NET_WORKAREA` shows a first-desktop y of `94` (or `geo.y + 94`) and a reduced height.
+- [ ] The strip is pinned at the very top edge, spans the full monitor width, shows 3 rows (label + Once/Deny/Templ./Glob. buttons, `+4 more` on row 3), and has no title bar or border.
+- [ ] Open any normal window and maximize it: it fills the screen BELOW the strip and does NOT overlap it (no button of the strip is covered; the maximized window's top edge is at y = the printed allocated height N, with no overlap and no large gap). Optional cross-check: `xprop -root _NET_WORKAREA` shows a first-desktop y of `N` (or `geo.y + N`) and a reduced height.
 - [ ] Un-maximize, move and focus several windows, and click the desktop and panel: the strip stays on top at the same place and is never covered or dragged.
 - [ ] Click "Hide 5 s": the strip disappears, a maximized window grows back to the full screen height, and after 5 s the strip returns and the maximized window shrinks below it again.
 - [ ] Press Ctrl+C in the terminal: the strip disappears, the process prints `exited; the strut must be gone now`, and maximized windows return to full height.
@@ -578,7 +601,7 @@ git commit -m "feat(banner): row parsing with oldest-first ordering"
 
 ---
 
-### Task 4: banner.py `SlotTracker` - slot stability, `+N`, unreachable and empty states
+### Task 4: banner.py `SlotTracker` - slot stability, `+N`, unreachable/empty states, ghost slots
 
 **Files:**
 - Modify: `src/shell_runner/banner.py`
@@ -706,6 +729,85 @@ def test_empty_queue_hides_and_the_next_prompt_starts_from_slot_zero() -> None:
     assert empty.visible is False
     assert slot_ids(empty) == [None, None, None]
     assert slot_ids(tracker.update(snap([at(3, "p3")]))) == ["p3", None, None]
+
+
+# --- ghost slots: a decided row lingers to show its outcome note ---------------------
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_settled_row_persists_across_a_poll_that_no_longer_lists_it() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1", cmd="first"), at(2, "p2")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2")]))  # p1 left /pending
+    assert slot_ids(view) == ["p1", "p2", None]
+    assert view.ghosts == frozenset({"p1"})
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "first"  # last-known data
+
+
+def test_a_ghost_frees_its_slot_after_note_seconds() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now += banner.NOTE_SECONDS - 0.1
+    assert slot_ids(tracker.update(snap([at(2, "p2")]))) == ["p1", "p2", None]
+    clock.now += 0.1  # exactly NOTE_SECONDS since settle
+    view = tracker.update(snap([at(2, "p2")]))
+    assert slot_ids(view) == [None, "p2", None]
+    assert view.ghosts == frozenset()
+
+
+def test_a_ghost_blocks_reuse_of_its_slot_and_new_rows_overflow_to_more() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4"), at(5, "p5")]))
+    assert slot_ids(view) == ["p1", "p2", "p3"]  # p4 may not take the ghost's slot
+    assert view.more == 2  # p4 and p5
+    clock.now += banner.NOTE_SECONDS
+    assert slot_ids(tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4")]))) == [
+        "p4",
+        "p2",
+        "p3",
+    ]
+
+
+def test_a_settled_row_that_is_still_listed_uses_fresh_data_and_stays_a_ghost() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1", cmd="old")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(1, "p1", cmd="new")]))
+    assert view.ghosts == frozenset({"p1"})
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "new"
+
+
+def test_the_last_ghost_keeps_the_banner_visible_until_it_expires() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1")]))
+    tracker.settle("p1")
+    assert tracker.update(snap([])).visible is True
+    clock.now += banner.NOTE_SECONDS
+    assert tracker.update(snap([])).visible is False
+
+
+def test_settling_an_unknown_id_is_ignored() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1")]))
+    tracker.settle("nope")
+    assert tracker.update(snap([at(1, "p1")])).ghosts == frozenset()
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -715,9 +817,17 @@ Expected: new tests FAIL with `AttributeError: module 'shell_runner.banner' has 
 
 - [ ] **Step 3: Write the implementation**
 
-In `src/shell_runner/banner.py` change `from shell_runner.notifier import clean` to:
+In `src/shell_runner/banner.py` replace the import block with:
 
 ```python
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
 from shell_runner.notifier import Snapshot, clean
 ```
 
@@ -736,6 +846,8 @@ class BannerView:
     slots: tuple[BannerRow | None, ...]
     more: int
     unreachable: bool
+    # Ids of decided rows still lingering in their slot to show their outcome note.
+    ghosts: frozenset[str] = frozenset()
 
     @property
     def visible(self) -> bool:
@@ -748,27 +860,55 @@ class BannerView:
         return f"+{self.more} more" if self.more > 0 else None
 
 
-class SlotTracker:
-    """Turns Snapshots into BannerViews; a row keeps its slot while it stays pending."""
+NOTE_SECONDS = 5.0  # how long a decided row lingers in its slot showing its outcome note
 
-    def __init__(self) -> None:
+
+class SlotTracker:
+    """Turns Snapshots into BannerViews; a row keeps its slot while it stays pending.
+
+    `settle(prompt_id)` marks a decided row as a "ghost": for NOTE_SECONDS it keeps its
+    slot (and its last-known data) even after /pending no longer lists it, so its
+    outcome note can be read. Ghost slots count as occupied: new prompts take other
+    free slots or go to "+N more". `clock` is injectable for tests.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
         self._ids: list[str | None] = [None] * MAX_ROWS
+        self._shown: dict[str, BannerRow] = {}  # rows of the last view, by id
+        self._ghosts: dict[str, tuple[BannerRow, float]] = {}  # id -> (last row, deadline)
+
+    def settle(self, prompt_id: str) -> None:
+        row = self._shown.get(prompt_id)
+        if row is not None:
+            self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
 
     def update(self, snapshot: Snapshot) -> BannerView:
+        now = self._clock()
+        self._ghosts = {k: v for k, v in self._ghosts.items() if v[1] > now}
         rows = ordered_rows(snapshot.prompts)
         by_id = {row.id: row for row in rows}
-        ids = [slot_id if slot_id in by_id else None for slot_id in self._ids]
+        ids = [i if i in by_id or i in self._ghosts else None for i in self._ids]
         queue = [row for row in rows if row.id not in ids]
         for index, slot_id in enumerate(ids):
             if slot_id is None and queue:
                 ids[index] = queue.pop(0).id
         self._ids = ids
+        slots = tuple(self._row_for(slot_id, by_id) for slot_id in ids)
+        self._shown = {row.id: row for row in slots if row is not None}
+        absent = sum(1 for i in ids if i is not None and i not in by_id)  # ghosts gone from /pending
         total = snapshot.total if snapshot.total is not None else len(rows)
         return BannerView(
-            slots=tuple(by_id[slot_id] if slot_id is not None else None for slot_id in ids),
-            more=max(0, max(len(rows), total) - MAX_ROWS),
+            slots=slots,
+            more=max(0, max(len(rows), total) - (MAX_ROWS - absent)),
             unreachable=snapshot.status == "unreachable",
+            ghosts=frozenset(i for i in ids if i is not None and i in self._ghosts),
         )
+
+    def _row_for(self, slot_id: str | None, by_id: dict[str, BannerRow]) -> BannerRow | None:
+        if slot_id is None:
+            return None
+        return by_id[slot_id] if slot_id in by_id else self._ghosts[slot_id][0]
 ```
 
 - [ ] **Step 4: Run tests to verify they pass**
@@ -782,7 +922,7 @@ Run the per-task quality gate with files `src/shell_runner/banner.py tests/unit/
 
 ```bash
 git add src/shell_runner/banner.py tests/unit/test_banner.py
-git commit -m "feat(banner): slot-stable view model with +N and unreachable states"
+git commit -m "feat(banner): slot-stable view model with +N, unreachable states and ghost slots"
 ```
 
 ---
@@ -936,6 +1076,7 @@ In `src/shell_runner/banner.py` replace the import block with:
 ```python
 from __future__ import annotations
 
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1250,6 +1391,7 @@ from __future__ import annotations
 import http.client
 import json
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2004,11 +2146,14 @@ class _Banner:
         self.code = 0
         # Main-thread-only state.
         self.tracker = banner.SlotTracker()
+        self.snapshot: Snapshot | None = None  # last poll, re-fed to the tracker on ghost expiry
         self.view: banner.BannerView | None = None
         self.shown = False
         self.xid = 0
+        self.strut_height = 0  # allocated window height the strut currently reserves
+        self.geo = (0, 0, 0)  # x, width, y of the monitor the banner is shown on
         self.busy: set[str] = set()  # prompt ids with an approve call in flight
-        self.settled: set[str] = set()  # prompt ids already decided; buttons stay off until the poll drops them
+        self.dialog_closing = False  # the "resolved elsewhere" close timer is scheduled
         self.notes: dict[str, tuple[str, bool]] = {}  # prompt id -> (text, is_error)
         self.slots: list[Any] = []
         self.dialog: Any = None
@@ -2031,6 +2176,7 @@ class _Banner:
         window.set_decorated(False)
         window.set_keep_above(True)
         window.stick()
+        window.connect("size-allocate", self._on_allocate)
         box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=0)
         window.add(box)
         self.window = window
@@ -2066,6 +2212,7 @@ class _Banner:
 
     # GTK thread from here on.
     def _apply(self, snapshot: Snapshot) -> bool:
+        self.snapshot = snapshot
         self.view = self.tracker.update(snapshot)
         self._render()
         return False
@@ -2083,18 +2230,33 @@ class _Banner:
         display = self.gdk.Display.get_default()
         monitor = display.get_primary_monitor() or display.get_monitor(0)
         geo = monitor.get_geometry()
-        self.window.set_size_request(geo.width, BANNER_H)
+        self.geo = (geo.x, geo.width, geo.y)
+        self.strut_height = 0
+        self.window.set_size_request(geo.width, BANNER_H)  # fixed 3-row layout, a minimum
         self.window.resize(geo.width, BANNER_H)
         self.window.move(geo.x, geo.y)
         self.window.show_all()
         self.xid = self.window.get_window().get_xid()
-        set_strut(self.xid, strut_partial(geo.x, geo.width, geo.y + BANNER_H))
         self.shown = True
+        # The strut follows the ALLOCATED height (buttons may make rows taller than ROW_H);
+        # _on_allocate corrects it whenever the size settles or changes.
+        self._apply_strut(self.window.get_allocated_height())
+
+    def _apply_strut(self, height: int) -> None:
+        if not self.shown or not self.xid or height < ROW_H or height == self.strut_height:
+            return
+        x, width, y = self.geo
+        self.strut_height = height
+        set_strut(self.xid, strut_partial(x, width, y + height))
+
+    def _on_allocate(self, _window: Any, allocation: Any) -> None:
+        self._apply_strut(allocation.height)
 
     def _hide(self) -> None:
         clear_strut(self.xid)
         self.window.hide()
         self.shown = False
+        self.strut_height = 0
 
     def _on_signal(self) -> bool:
         self.stop.set()
@@ -2425,7 +2587,6 @@ Replace the whole `_render` method (the version that only shows/hides) with:
         if view is None:
             return
         ids = {row.id for row in view.slots if row is not None}
-        self.settled &= ids
         self.notes = {key: note for key, note in self.notes.items() if key in ids}
         if view.visible and not self.shown:
             self._show()
@@ -2444,7 +2605,7 @@ Replace the whole `_render` method (the version that only shows/hides) with:
         if row is None:
             return
         busy = row.id in self.busy
-        locked = view.unreachable or busy or row.id in self.settled
+        locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
         slot.tier.set_text(row.tier)
         slot.command.set_text(row.command)
         slot.events.set_tooltip_text(row.command)
@@ -2531,7 +2692,7 @@ Insert directly after `_on_more`:
         if view is None or view.unreachable:
             return None
         row = view.slots[index]
-        if row is None or row.id in self.busy or row.id in self.settled:
+        if row is None or row.id in self.busy or row.id in view.ghosts:
             return None
         return row
 
@@ -2565,16 +2726,20 @@ Insert directly after `_on_more`:
         outcome = result.outcome
         is_error = outcome in (banner.Outcome.REFUSED, banner.Outcome.ERROR)
         self.notes[prompt_id] = (banner.result_note(result), is_error)
-        if not is_error:
-            self.settled.add(prompt_id)  # the next poll drops the row; no second decision
-        if outcome is banner.Outcome.DOWNGRADED:
-            self.glib.timeout_add_seconds(NOTE_SECONDS, self._clear_note, prompt_id)
+        if not is_error and self.snapshot is not None:
+            # A decided row becomes a ghost: it keeps its slot and shows its note (even
+            # after /pending drops the prompt) for NOTE_SECONDS, with its buttons off.
+            self.tracker.settle(prompt_id)
+            self.view = self.tracker.update(self.snapshot)
+            self.glib.timeout_add(int(banner.NOTE_SECONDS * 1000) + 100, self._expire)
         self._render()
         return False
 
-    def _clear_note(self, prompt_id: str) -> bool:
-        self.notes.pop(prompt_id, None)
-        self._render()
+    def _expire(self) -> bool:
+        """Re-feed the last poll so the tracker drops ghosts whose note time is over."""
+        if self.snapshot is not None:
+            self.view = self.tracker.update(self.snapshot)
+            self._render()
         return False
 
     # --- confirm dialog for the reusable grants -------------------------------------------
@@ -2611,9 +2776,10 @@ Insert directly after `_on_more`:
         self.dialog = None
         self.dialog_id = ""
         self.dialog_confirm = self.dialog_note = None
+        self.dialog_closing = False
         view = self.view
         if confirmed and view is not None and not view.unreachable:
-            if prompt_id in self.busy or prompt_id in self.settled:
+            if prompt_id in self.busy or prompt_id in view.ghosts:
                 return
             if any(row is not None and row.id == prompt_id for row in view.slots):
                 self._start(prompt_id, decision)
@@ -2625,7 +2791,9 @@ Insert directly after `_on_more`:
         if self.dialog_id not in ids:
             self.dialog_note.set_text("resolved elsewhere")
             self.dialog_confirm.set_sensitive(False)
-            self.glib.timeout_add(RESOLVED_CLOSE_MS, self._close_dialog)
+            if not self.dialog_closing:  # schedule the close once, however many polls pass
+                self.dialog_closing = True
+                self.glib.timeout_add(RESOLVED_CLOSE_MS, self._close_dialog)
             return
         self.dialog_confirm.set_sensitive(not view.unreachable)
         self.dialog_note.set_text(banner.UNREACHABLE_NOTE if view.unreachable else "")
@@ -2671,7 +2839,6 @@ with
 
 ```python
 PAN_INTERVAL_MS = 40
-NOTE_SECONDS = 5  # how long the "approved once (template not saved: ...)" note stays
 RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 ```
 
@@ -2683,10 +2850,10 @@ Expected: all pass. In particular `test_gui_module_never_calls_the_approve_endpo
 - [ ] **Step 5: Manual check against the fake server (watch terminal A for `APPROVE {...}` lines)**
 
 Restart the fake server and the banner. Expected:
-- `Once` on p1: buttons show `…`, then `✓`, the row leaves on the next poll and p4 takes the freed slot (the other rows do not move). The `APPROVE` line shows `approve_once`, `reason` `banner:once`, `approver_agent_id` `primary`, and no `promote_to_tier`.
+- `Once` on p1: buttons show `…`, then `✓` with all four buttons disabled. The row stays in its slot showing `✓` for about 5 s even though the next poll (3 s) no longer lists p1; no other prompt takes that slot meanwhile; after about 5 s the slot frees and p4 fills it (the other rows never move). The `APPROVE` line shows `approve_once`, `reason` `banner:once`, `approver_agent_id` `primary`, and no `promote_to_tier`.
 - `Deny` on any row: same, with `banner:deny`.
 - `Templ.` on p2: a dialog (transient for the banner) shows the full command, `Template: ...`, `→ T2`; Cancel sends nothing; Confirm sends `approve_template` with `promote_to_tier: 2` and `banner:template`. `Glob.` on another row shows the extra line `Applies in every project` and sends `approve_template_global`.
-- p7 `Templ.` then Confirm: the row shows `approved once (template not saved: template has <abs_path>)` for about 5 s.
+- p7 `Templ.` then Confirm: the row stays in its slot showing `approved once (template not saved: template has <abs_path>)` for about 5 s (through at least one poll that no longer lists it), then the slot frees. An unknown/already-closed prompt shows `gone` the same way.
 - p5 any button: red `approver rejected`, buttons re-enabled. p6: red `promotion tier check failed`.
 - Open a Templ. dialog on a row, then restart the fake server (the prompt vanishes): the dialog shows `resolved elsewhere`, Confirm is disabled and it closes after about 1.5 s. Open a dialog and stop the server instead: Confirm disables with `shell-runner unreachable`; Cancel still works; Confirm re-enables when the server returns.
 
@@ -2912,7 +3079,7 @@ Expected: ends with `passed`, no `failed`/`error` (skips such as the tray gi smo
 
 - [ ] **Step 4: Scope check**
 
-Run `git status` and `git diff --name-only development...HEAD` (via `mcp__git__execute_tool` `git_status` / `git_diff`). Expected changed paths are ONLY: `src/shell_runner/banner.py`, `src/shell_runner/banner_ui.py`, `scripts/shell-runner-banner.service.example`, `tests/unit/test_banner.py`, `tests/unit/test_banner_ui.py`, `tests/unit/test_desktop_gui_guard.py`, `tests/unit/test_banner_service_unit.py`. `pyproject.toml`, `pixi.lock`, `notifier.py`, `tray.py`, `test_tray.py`, `test_notifier.py` must NOT appear.
+Run `git status` and `git diff --name-only development...HEAD` (via `mcp__git__execute_tool` `git_status` / `git_diff`). Expected changed paths are ONLY: `docs/superpowers/specs/2026-11-27-approval-banner-design.md`, `docs/superpowers/plans/2026-11-27-approval-banner.md`, `src/shell_runner/banner.py`, `src/shell_runner/banner_ui.py`, `scripts/shell-runner-banner.service.example`, `tests/unit/test_banner.py`, `tests/unit/test_banner_ui.py`, `tests/unit/test_desktop_gui_guard.py`, `tests/unit/test_banner_service_unit.py`. `pyproject.toml`, `pixi.lock`, `notifier.py`, `tray.py`, `test_tray.py`, `test_notifier.py` must NOT appear.
 
 - [ ] **Step 5: Commit (only if Steps 1-2 changed files)**
 
@@ -2936,10 +3103,11 @@ Setup (real server or fake): for the fake queue start `/usr/bin/python3 <scratch
 - [ ] **Reflow only on appear/hide:** with 1 or 2 pending prompts the unused slots stay blank and the strut height does not change; maximized windows reflow only when the banner appears or hides.
 - [ ] **Hide when empty:** resolving the last prompt hides the banner completely, maximized windows regain the full height, and the banner (and strut) return on the first new prompt.
 - [ ] **Slot stability and order:** rows are oldest `created_at` first; a row keeps its slot while pending and the buttons never shift under the cursor when other rows come and go.
-- [ ] **Once / Deny:** one click, buttons show `…`, then `✓`; the row leaves on the next poll; the server records the decision with reason `banner:once` / `banner:deny`.
+- [ ] **Once / Deny:** one click, buttons show `…`, then `✓` with buttons disabled; the row lingers in its slot for about 5 s (past at least one poll that no longer lists it), no new prompt takes that slot meanwhile (new prompts use other free slots or go to `+N more`), and only then does the slot free; the server records the decision with reason `banner:once` / `banner:deny`.
 - [ ] **Confirm dialog:** Templ. and Glob. open a dialog transient for the banner showing the full command, the normalized template, `→ T2` and, for Glob., `Applies in every project`; Cancel sends nothing; Confirm sends the decision.
 - [ ] **Gating:** a prompt whose template contains a path placeholder (fake p3) has Templ./Glob. disabled with an explanatory tooltip; Once and Deny still work.
-- [ ] **Downgrade note:** a template approval the server downgrades shows `approved once (template not saved: <note>)` for a few seconds.
+- [ ] **Downgrade note:** a template approval the server downgrades shows `approved once (template not saved: <note>)` for about 5 s in the same slot, even after the prompt has left /pending; `gone` and `✓` linger the same way.
+- [ ] **Strut equals the allocated height:** with the real rows and buttons, maximized windows do not overlap any part of the banner, and there is no large gap below it.
 - [ ] **Errors:** a 403 shows the server's detail in red with buttons re-enabled; a 400 shows its detail in red; an already-resolved prompt shows `gone`.
 - [ ] **Resolved elsewhere:** resolving a prompt in the Streamlit UI while its confirm dialog is open makes the next poll show `resolved elsewhere` and close the dialog.
 - [ ] **Overflow:** with more than 3 prompts, `+N more` appears at the right end of the third row and opens the Pending_Prompts page; it is absent when N is 0.
