@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import importlib
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,21 @@ def test_paths_are_absolute_with_percent_h() -> None:
     service = _unit()["Service"]
     assert service["WorkingDirectory"] == "%h/ClaudeCode/Servers/shell-runner/development"
     assert service["Environment"] == "PYTHONPATH=%h/ClaudeCode/Servers/shell-runner/development/src"
+
+
+def test_execstart_module_and_documented_flags_match_banner_ui() -> None:
+    tokens = _unit()["Service"]["ExecStart"].split()
+    module_name = tokens[tokens.index("-m") + 1]
+    assert module_name == "shell_runner.banner_ui"
+    module = importlib.import_module(module_name)  # plain import must not need gi
+    assert callable(module.main)
+    for flag, value in (
+        ("--url", "http://127.0.0.1:4111/pending"),
+        ("--ui-url", "http://127.0.0.1:4111/"),
+        ("--interval", "5"),
+    ):
+        assert flag in UNIT_FILE.read_text()
+        module.parse_args([flag, value])  # raises SystemExit on an unknown flag or bad value
 
 
 def test_install_note_and_troubleshooting_are_documented() -> None:
