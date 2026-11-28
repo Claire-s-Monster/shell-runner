@@ -1,5 +1,7 @@
 # Desktop approval banner — design
 
+> Amended 2026-11-27 during plan review: ghost slots (a decided row lingers for 5 s showing its note; see Data flow and the "+N more" formula).
+
 **Date:** 2026-11-27
 **Status:** approved in brainstorm, pending spec review
 
@@ -26,7 +28,7 @@ Separate process with its own systemd user unit (crash-isolated from the tray).
 
 ### `src/shell_runner/banner.py` (stdlib only, no GUI)
 
-- **View model:** `Snapshot` → banner state. `Notifier.on_update` delivers a `Snapshot`: `prompts` (read-only mappings of `PendingPromptDetail` rows, sorted by `expires_at`), `status`, `total`, `total_t4`. banner.py re-sorts rows by `created_at` ascending (parsed with `datetime.fromisoformat`; rows whose `created_at` is None or unparseable sort last), so the 3 shown rows are oldest first. /pending returns the newest 100 rows (ORDER BY created_at DESC LIMIT 100); when total > 100 the 3 rows are the oldest of those 100, not the oldest overall. Accepted. It reads `row["id"]`, `row["created_at"]`, `row["raw_cmd"]`, `row["command_tier"]`, `row["normalized_template"]`, `row["scope_warning"]` and `snapshot.total` and does no other parsing. Up to 3 rows, keyed by `row["id"]` (the /pending row field; sent as `prompt_id` in the approve request). "+N more" where N = `max(len(rows), total) - 3` (`total` from `/pending`, #140/#143); if `snapshot.total` is None (unreachable snapshot or older server), use `len(rows)` instead. Per row: `raw_cmd` (shown as the command), `command_tier` (shown as the tier), allowed actions, confirm text (`normalized_template`, target T2, `scope_warning`, "applies in every project" for Glob.).
+- **View model:** `Snapshot` → banner state. `Notifier.on_update` delivers a `Snapshot`: `prompts` (read-only mappings of `PendingPromptDetail` rows, sorted by `expires_at`), `status`, `total`, `total_t4`. banner.py re-sorts rows by `created_at` ascending (parsed with `datetime.fromisoformat`; rows whose `created_at` is None or unparseable sort last), so the 3 shown rows are oldest first. /pending returns the newest 100 rows (ORDER BY created_at DESC LIMIT 100); when total > 100 the 3 rows are the oldest of those 100, not the oldest overall. Accepted. It reads `row["id"]`, `row["created_at"]`, `row["raw_cmd"]`, `row["command_tier"]`, `row["normalized_template"]`, `row["scope_warning"]` and `snapshot.total` and does no other parsing. Up to 3 rows, keyed by `row["id"]` (the /pending row field; sent as `prompt_id` in the approve request). "+N more" where N = `max(0, max(len(rows), total) - (3 - ghosts_absent))`, `ghosts_absent` being the number of ghost rows (see Data flow) whose id is no longer in /pending; with no ghosts this is `max(len(rows), total) - 3` (`total` from `/pending`, #140/#143); if `snapshot.total` is None (unreachable snapshot or older server), use `len(rows)` instead. Per row: `raw_cmd` (shown as the command), `command_tier` (shown as the tier), allowed actions, confirm text (`normalized_template`, target T2, `scope_warning`, "applies in every project" for Glob.).
 - **Action gating:** reusable grants (Templ./Glob.) are disabled → Once only when `scope_warning` is set. The server's `describe_template_scope` sets `scope_warning` for every path placeholder (`PATH_PLACEHOLDERS`, 9 entries, including `<cwd_path>` and `<home_path>`). As defense in depth, banner.py also checks `normalized_template` against its own copy of the placeholder list; a unit test asserts that copy equals `normalizer.PATH_PLACEHOLDERS` so it cannot drift. Tooltip explains why. Rationale: normalized absolute paths make `approve_template` a blanket rule (approval normalization trap).
 - **Approve client** (urllib, like `notifier.http_fetch`, 5 s timeout): `approve(prompt_id, decision)` → `POST /approve_pending` with:
   - `decision` in `approve_once | approve_template | approve_template_global | deny`
@@ -61,14 +63,15 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
 - Poll → view model → render.
 - Rows keep their slot (keyed by `row["id"]`) while pending; new prompts fill free slots, oldest `created_at` first (banner.py re-sorts; `Snapshot.prompts` arrives sorted by `expires_at`). Buttons never shift under the cursor.
 - **Once / Deny:** one click; row buttons disable and show "…".
-  - `APPLIED`: brief ✓, row leaves on next poll.
-  - `GONE`: "gone", row removed.
+  - After a non-error outcome the row lingers as a **ghost** for `NOTE_SECONDS` (5 s) showing its note, with its buttons disabled, even after the prompt has left /pending. Ghosts occupy their slot (new prompts take other free slots or go to "+N more"); when the 5 s end the slot frees. Once a ghost has expired its id stays hidden until an ok snapshot no longer lists it, so a stale poll cannot bring the row back.
+  - `APPLIED`: ✓ (ghost).
+  - `GONE`: "gone" (ghost).
   - `REFUSED` / `ERROR`: reason in red, buttons re-enabled.
 - **Templ. / Glob.:** opens a small dialog transient for the banner showing the full command, `normalized_template`, "→ T2", and for Glob. "applies in every project". Buttons: Confirm / Cancel.
   - If the prompt resolves elsewhere while the dialog is open, the next poll closes it with "resolved elsewhere".
-  - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for a few seconds.
+  - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for the 5 s ghost linger.
 - **Long commands:** cut off at row width; hover pans the text; tooltip shows the full command; the dialog always shows it in full.
-- **Empty queue:** banner hides completely and releases the strut; it reappears on the first prompt.
+- **Empty queue:** the banner hides completely and releases the strut once no live rows remain and the last ghost has expired; it reappears on the first prompt.
 - **Server unreachable:** if the banner is showing rows, keep the last-known rows greyed out with all action buttons disabled and replace "+N more" with "shell-runner unreachable — retrying"; strut unchanged. If the banner was hidden (no rows), it stays hidden; the tray already reports unreachability. Buttons re-enable on the next good poll. If a Templ./Glob. confirm dialog is open when a poll comes back unreachable, its Confirm button is disabled with the note "shell-runner unreachable"; Cancel still works; Confirm re-enables on the next good poll.
 
 ## Error handling

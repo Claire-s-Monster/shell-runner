@@ -759,9 +759,7 @@ def test_a_ghost_frees_its_slot_after_note_seconds() -> None:
     tracker = banner.SlotTracker(clock=clock)
     tracker.update(snap([at(1, "p1"), at(2, "p2")]))
     tracker.settle("p1")
-    clock.now += banner.NOTE_SECONDS - 0.1
-    assert slot_ids(tracker.update(snap([at(2, "p2")]))) == ["p1", "p2", None]
-    clock.now += 0.1  # exactly NOTE_SECONDS since settle
+    clock.now = 100.0 + banner.NOTE_SECONDS  # exactly NOTE_SECONDS since settle
     view = tracker.update(snap([at(2, "p2")]))
     assert slot_ids(view) == [None, "p2", None]
     assert view.ghosts == frozenset()
@@ -808,6 +806,38 @@ def test_settling_an_unknown_id_is_ignored() -> None:
     tracker.update(snap([at(1, "p1")]))
     tracker.settle("nope")
     assert tracker.update(snap([at(1, "p1")])).ghosts == frozenset()
+
+
+# --- settled ids: an expired ghost must not come back from a stale poll ---------------
+
+
+def _expired_ghost() -> tuple[FakeClock, banner.SlotTracker]:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now = 100.0 + banner.NOTE_SECONDS
+    return clock, tracker
+
+
+def test_after_expiry_a_stale_ok_snapshot_still_listing_the_id_does_not_bring_it_back() -> None:
+    _clock, tracker = _expired_ghost()
+    stale = snap([at(1, "p1"), at(2, "p2")])
+    assert slot_ids(tracker.update(stale)) == [None, "p2", None]
+    assert slot_ids(tracker.update(stale)) == [None, "p2", None]  # and it stays hidden
+
+
+def test_after_expiry_an_unreachable_snapshot_listing_the_id_does_not_bring_it_back() -> None:
+    _clock, tracker = _expired_ghost()
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))
+    assert slot_ids(view) == [None, "p2", None]
+
+
+def test_an_ok_snapshot_that_omits_the_id_makes_the_tracker_forget_it() -> None:
+    _clock, tracker = _expired_ghost()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))  # still hidden
+    assert slot_ids(tracker.update(snap([at(2, "p2")]))) == [None, "p2", None]  # forgotten here
+    assert slot_ids(tracker.update(snap([at(1, "p1"), at(2, "p2")]))) == ["p1", "p2", None]
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -877,6 +907,9 @@ class SlotTracker:
         self._ids: list[str | None] = [None] * MAX_ROWS
         self._shown: dict[str, BannerRow] = {}  # rows of the last view, by id
         self._ghosts: dict[str, tuple[BannerRow, float]] = {}  # id -> (last row, deadline)
+        # Ids of expired ghosts: hidden until an ok snapshot no longer lists them, so a
+        # stale poll that still carries the just-decided prompt cannot bring it back.
+        self._hidden: set[str] = set()
 
     def settle(self, prompt_id: str) -> None:
         row = self._shown.get(prompt_id)
@@ -885,8 +918,12 @@ class SlotTracker:
 
     def update(self, snapshot: Snapshot) -> BannerView:
         now = self._clock()
+        self._hidden |= {k for k, v in self._ghosts.items() if v[1] <= now}
         self._ghosts = {k: v for k, v in self._ghosts.items() if v[1] > now}
-        rows = ordered_rows(snapshot.prompts)
+        listed = ordered_rows(snapshot.prompts)
+        if snapshot.status == "ok":  # only a reachable poll proves the server dropped the id
+            self._hidden &= {row.id for row in listed}
+        rows = [row for row in listed if row.id not in self._hidden]
         by_id = {row.id: row for row in rows}
         ids = [i if i in by_id or i in self._ghosts else None for i in self._ids]
         queue = [row for row in rows if row.id not in ids]
@@ -2153,7 +2190,7 @@ class _Banner:
         self.strut_height = 0  # allocated window height the strut currently reserves
         self.geo = (0, 0, 0)  # x, width, y of the monitor the banner is shown on
         self.busy: set[str] = set()  # prompt ids with an approve call in flight
-        self.dialog_closing = False  # the "resolved elsewhere" close timer is scheduled
+        self.dialog_timer: int | None = None  # GLib source id of the "resolved elsewhere" close timer
         self.notes: dict[str, tuple[str, bool]] = {}  # prompt id -> (text, is_error)
         self.slots: list[Any] = []
         self.dialog: Any = None
@@ -2747,6 +2784,7 @@ Insert directly after `_on_more`:
     def _open_dialog(self, row: banner.BannerRow, decision: str) -> None:
         if self.dialog is not None:
             return
+        self._cancel_dialog_timer()  # never inherit a timer from an earlier dialog
         gtk = self.gtk
         dialog = gtk.Dialog(title="Confirm reusable approval", transient_for=self.window, modal=True)
         dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
@@ -2772,11 +2810,11 @@ Insert directly after `_on_more`:
 
     def _on_response(self, dialog: Any, response: Any, prompt_id: str, decision: str) -> None:
         confirmed = response == self.gtk.ResponseType.OK
+        self._cancel_dialog_timer()
         dialog.destroy()
         self.dialog = None
         self.dialog_id = ""
         self.dialog_confirm = self.dialog_note = None
-        self.dialog_closing = False
         view = self.view
         if confirmed and view is not None and not view.unreachable:
             if prompt_id in self.busy or prompt_id in view.ghosts:
@@ -2791,16 +2829,24 @@ Insert directly after `_on_more`:
         if self.dialog_id not in ids:
             self.dialog_note.set_text("resolved elsewhere")
             self.dialog_confirm.set_sensitive(False)
-            if not self.dialog_closing:  # schedule the close once, however many polls pass
-                self.dialog_closing = True
-                self.glib.timeout_add(RESOLVED_CLOSE_MS, self._close_dialog)
+            if self.dialog_timer is None:  # schedule the close once, however many polls pass
+                self.dialog_timer = self.glib.timeout_add(
+                    RESOLVED_CLOSE_MS, self._close_dialog, self.dialog
+                )
             return
         self.dialog_confirm.set_sensitive(not view.unreachable)
         self.dialog_note.set_text(banner.UNREACHABLE_NOTE if view.unreachable else "")
 
-    def _close_dialog(self) -> bool:
-        if self.dialog is not None:
-            self.dialog.response(self.gtk.ResponseType.CANCEL)
+    def _cancel_dialog_timer(self) -> None:
+        if self.dialog_timer is not None:
+            self.glib.source_remove(self.dialog_timer)
+            self.dialog_timer = None
+
+    def _close_dialog(self, dialog: Any) -> bool:
+        """Timer callback bound to ONE dialog: a stale timer can never close a newer one."""
+        if dialog is not None and self.dialog is dialog:
+            self.dialog_timer = None  # this source ends by returning False below
+            dialog.response(self.gtk.ResponseType.CANCEL)
         return False
 ```
 
@@ -3101,7 +3147,7 @@ Setup (real server or fake): for the fake queue start `/usr/bin/python3 <scratch
 - [ ] **Placement:** the banner is a borderless strip pinned at the top edge, full monitor width, three rows tall, above all other windows, including after focus changes and when clicking the panel or desktop.
 - [ ] **Strut honoured:** a maximized window sits entirely below the banner; `xprop -root _NET_WORKAREA` reflects the reserved height.
 - [ ] **Reflow only on appear/hide:** with 1 or 2 pending prompts the unused slots stay blank and the strut height does not change; maximized windows reflow only when the banner appears or hides.
-- [ ] **Hide when empty:** resolving the last prompt hides the banner completely, maximized windows regain the full height, and the banner (and strut) return on the first new prompt.
+- [ ] **Hide when empty:** after the last prompt is acted on, the banner hides about 5 s later, once its ghost note has expired (not before); maximized windows then regain the full height, and the banner (and strut) return on the first new prompt.
 - [ ] **Slot stability and order:** rows are oldest `created_at` first; a row keeps its slot while pending and the buttons never shift under the cursor when other rows come and go.
 - [ ] **Once / Deny:** one click, buttons show `…`, then `✓` with buttons disabled; the row lingers in its slot for about 5 s (past at least one poll that no longer lists it), no new prompt takes that slot meanwhile (new prompts use other free slots or go to `+N more`), and only then does the slot free; the server records the decision with reason `banner:once` / `banner:deny`.
 - [ ] **Confirm dialog:** Templ. and Glob. open a dialog transient for the banner showing the full command, the normalized template, `→ T2` and, for Glob., `Applies in every project`; Cancel sends nothing; Confirm sends the decision.
