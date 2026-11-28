@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import io
 import json
@@ -816,16 +817,67 @@ def test_error_when_template_promoted_is_not_a_bool() -> None:
 
 
 @pytest.mark.parametrize(
-    "failure",
+    ("failure", "detail"),
     [
-        TimeoutError("timed out"),
-        urllib.error.URLError("refused"),
-        ValueError("unsupported URL scheme"),
-        http.client.IncompleteRead(b""),
+        (TimeoutError("secret-host timed out"), "timed out"),
+        (OSError("timed out"), "timed out"),
+        (urllib.error.URLError("refused by 10.0.0.9"), "unreachable"),
+        (OSError("HTTP protocol error: BadStatusLine('x')"), "unreachable"),
+        (http.client.IncompleteRead(b""), "unreachable"),
+        (ValueError("unsupported URL scheme"), "bad response"),
     ],
 )
-def test_error_when_the_request_itself_fails(failure: Exception) -> None:
-    assert run("approve_once", FakeSend(raises=failure)) == banner.ApproveResult(O.ERROR)
+def test_error_when_the_request_itself_fails_has_a_fixed_detail(
+    failure: Exception, detail: str
+) -> None:
+    result = run("approve_once", FakeSend(raises=failure))
+    assert result == banner.ApproveResult(O.ERROR, detail)
+
+
+def test_transport_failure_log_has_the_exception_type_and_no_body_or_token(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    send = FakeSend(200, APPLIED_BODY, raises=urllib.error.URLError("refused"))
+    run("approve_once", send)
+    err = capsys.readouterr().err
+    assert "URLError" in err
+    assert "SECRET" not in err
+    assert "approve_token" not in err
+    assert err.startswith("shell-runner-banner: ")
+
+
+def test_success_path_logs_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    run("approve_once", FakeSend(200, APPLIED_BODY))
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("raw", [b"\xff\xfe", b"[" * 100000, b"null", b"", b'"str"', b"[1]"])
+def test_error_for_undecodable_or_non_object_200_bodies(raw: bytes) -> None:
+    assert run("approve_once", FakeSend(200, raw)) == banner.ApproveResult(O.ERROR)
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"), [(403, O.REFUSED), (404, O.GONE), (409, O.GONE), (400, O.ERROR)]
+)
+@pytest.mark.parametrize("raw", [b"null", b"[1]", b'"detail"', b"\xff\xfe"])
+def test_non_dict_error_bodies_give_the_outcome_without_detail(
+    status: int, outcome: banner.Outcome, raw: bytes
+) -> None:
+    assert run("approve_once", FakeSend(status, raw)) == banner.ApproveResult(outcome)
+
+
+def test_detail_is_truncated_and_control_characters_are_removed() -> None:
+    result = run("approve_once", FakeSend(403, {"detail": "a\x00b\x1b[31m" + "x" * 500}))
+    assert result.detail is not None
+    assert len(result.detail) <= banner.DETAIL_LIMIT + 1
+    assert result.detail.endswith("…")
+    assert "\x00" not in result.detail
+    assert "\x1b" not in result.detail
+
+
+def test_approve_result_is_frozen() -> None:
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        banner.ApproveResult(O.APPLIED).outcome = O.ERROR  # type: ignore[misc]
 
 
 def test_request_goes_to_the_url_with_the_built_body_and_the_five_second_timeout() -> None:
@@ -878,13 +930,51 @@ def test_log_escapes_newlines_so_input_cannot_forge_journal_lines(
         (banner.ApproveResult(O.ERROR), "error"),
         (
             banner.ApproveResult(O.DOWNGRADED, "template has <abs_path>"),
-            "approved once (template not saved: template has <abs_path>)",
+            "approved once: template has <abs_path>",
         ),
-        (banner.ApproveResult(O.DOWNGRADED), "approved once (template not saved)"),
+        (banner.ApproveResult(O.DOWNGRADED), "approved once, template not saved"),
+        (banner.ApproveResult(O.DOWNGRADED, ""), "approved once, template not saved"),
     ],
 )
 def test_result_note_text(result: banner.ApproveResult, text: str) -> None:
     assert banner.result_note(result) == text
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "approve_template downgraded to a one-shot approval: has <abs_path>",
+        "  APPROVE_TEMPLATE Downgraded To A One-Shot Approval:   has <abs_path>  ",
+    ],
+)
+def test_downgrade_note_strips_the_server_prefix(detail: str) -> None:
+    result = banner.ApproveResult(O.DOWNGRADED, detail)
+    assert banner.result_note(result) == "approved once: has <abs_path>"
+
+
+def test_downgrade_note_with_only_the_prefix_has_no_reason() -> None:
+    detail = "approve_template downgraded to a one-shot approval:"
+    result = banner.ApproveResult(O.DOWNGRADED, detail)
+    assert banner.result_note(result) == "approved once, template not saved"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        banner.ApproveResult(O.REFUSED, "r" * 300),
+        banner.ApproveResult(O.ERROR, "e" * 300),
+        banner.ApproveResult(O.DOWNGRADED, "d" * 300),
+    ],
+)
+def test_result_note_is_capped_to_the_note_limit(result: banner.ApproveResult) -> None:
+    note = banner.result_note(result)
+    assert banner.NOTE_LIMIT == 80
+    assert len(note) == banner.NOTE_LIMIT
+    assert note.endswith("…")
+
+
+def test_result_note_leaves_short_notes_alone() -> None:
+    assert banner.result_note(banner.ApproveResult(O.REFUSED, "r" * 80)) == "r" * 80
 
 
 def test_only_applied_downgraded_and_gone_settle_a_row() -> None:

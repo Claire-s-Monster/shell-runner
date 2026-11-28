@@ -417,31 +417,57 @@ def approve(
     send: Send = post_json,
     timeout: float = SEND_TIMEOUT_S,
 ) -> ApproveResult:
-    """Send one decision for `prompt_id`; never raises on transport problems, never retries."""
+    """Send one decision for `prompt_id`; never raises on transport problems, never retries.
+
+    UI callers on a worker thread should wrap approve() in a catch-all.
+    """
     if decision not in REASONS:
         raise ValueError(f"unknown decision: {decision!r}")
     body = json.dumps(build_request(prompt_id, decision)).encode()
     try:
         status, raw = send(url, body, timeout)
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        log(f"approve request failed: {exc}")
-        return ApproveResult(Outcome.ERROR)
+        log(f"approve request failed: {type(exc).__name__}: {exc}")
+        return ApproveResult(Outcome.ERROR, _transport_detail(exc))
     result = classify(decision, status, raw)
     if result.outcome is Outcome.ERROR:
         log(f"unexpected approve response: HTTP {status}")  # never the body (may hold a token)
     return result
 
 
+def _transport_detail(exc: Exception) -> str:
+    """Short fixed text for a failed request; never the exception's own message."""
+    if isinstance(exc, TimeoutError) or (isinstance(exc, OSError) and str(exc) == "timed out"):
+        return "timed out"
+    if isinstance(exc, ValueError):
+        return "bad response"
+    return "unreachable"
+
+
+NOTE_LIMIT = 80  # longest row note; keeps it on one narrow banner row
+DOWNGRADE_PREFIX = "approve_template downgraded to a one-shot approval:"
+
+
+def _cap(text: str) -> str:
+    return text if len(text) <= NOTE_LIMIT else text[: NOTE_LIMIT - 1] + "…"
+
+
+def _downgrade_note(detail: str | None) -> str:
+    reason = (detail or "").strip()
+    if reason.lower().startswith(DOWNGRADE_PREFIX):
+        reason = reason[len(DOWNGRADE_PREFIX) :].strip()
+    return f"approved once: {reason}" if reason else "approved once, template not saved"
+
+
 def result_note(result: ApproveResult) -> str:
-    """The short row text for a finished approve call."""
+    """The short row text (at most NOTE_LIMIT characters) for a finished approve call."""
     outcome = result.outcome
     if outcome is Outcome.APPLIED:
         return "✓"
     if outcome is Outcome.GONE:
         return "gone"
     if outcome is Outcome.DOWNGRADED:
-        suffix = f": {result.detail}" if result.detail else ""
-        return f"approved once (template not saved{suffix})"
+        return _cap(_downgrade_note(result.detail))
     if outcome is Outcome.REFUSED:
-        return result.detail or "refused"
-    return result.detail or "error"
+        return _cap(result.detail or "refused")
+    return _cap(result.detail or "error")
