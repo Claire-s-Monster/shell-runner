@@ -154,7 +154,16 @@ class SlotTracker:
     `settle(prompt_id)` marks a decided row as a "ghost": for NOTE_SECONDS it keeps its
     slot (and its last-known data) even after /pending no longer lists it, so its
     outcome note can be read. Ghost slots count as occupied: new prompts take other
-    free slots or go to "+N more". `clock` is injectable for tests.
+    free slots or go to "+N more".
+
+    `settle` is ONLY for outcomes that remove the prompt: APPLIED, DOWNGRADED and GONE
+    (the approve outcomes defined with the client). Callers must NOT settle on REFUSED
+    or ERROR: the row must stay actionable so the user can retry. Settling an id with
+    no slot, an id that is already a ghost (its deadline is not extended), or an id
+    that is already hidden is a no-op.
+
+    `clock` is injectable for tests and MUST be monotonic (the default,
+    `time.monotonic`, is): a clock that steps backwards would extend ghosts.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -168,7 +177,7 @@ class SlotTracker:
 
     def settle(self, prompt_id: str) -> None:
         row = self._shown.get(prompt_id)
-        if row is not None:
+        if row is not None and prompt_id not in self._ghosts:
             self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
 
     def update(self, snapshot: Snapshot) -> BannerView:
@@ -178,6 +187,7 @@ class SlotTracker:
         listed = ordered_rows(snapshot.prompts)
         if snapshot.status == "ok":  # only a reachable poll proves the server dropped the id
             self._hidden &= {row.id for row in listed}
+        listed_hidden = sum(1 for row in listed if row.id in self._hidden)
         rows = [row for row in listed if row.id not in self._hidden]
         by_id = {row.id: row for row in rows}
         ids = [i if i in by_id or i in self._ghosts else None for i in self._ids]
@@ -191,10 +201,11 @@ class SlotTracker:
         absent = sum(
             1 for i in ids if i is not None and i not in by_id
         )  # ghosts gone from /pending
-        total = snapshot.total if snapshot.total is not None else len(rows)
+        total = snapshot.total if snapshot.total is not None else len(listed)
+        eff_total = max(len(rows), total - listed_hidden)  # hidden ids are not queued
         return BannerView(
             slots=slots,
-            more=max(0, max(len(rows), total) - (MAX_ROWS - absent)),
+            more=max(0, eff_total - (MAX_ROWS - absent)),
             unreachable=snapshot.status == "unreachable",
             ghosts=frozenset(i for i in ids if i is not None and i in self._ghosts),
         )

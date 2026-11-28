@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -205,8 +205,12 @@ def test_scope_warning_field_holds_the_stripped_text() -> None:
 # --- SlotTracker: slot stability, +N, unreachable/empty ------------------------------
 
 
-def snap(prompts: list[dict[str, Any]], status: str = "ok", total: int | None = None) -> Snapshot:
-    return Snapshot(prompts=tuple(prompts), status=status, total=total)  # type: ignore[arg-type]
+def snap(
+    prompts: list[dict[str, Any]],
+    status: Literal["ok", "unreachable"] = "ok",
+    total: int | None = None,
+) -> Snapshot:
+    return Snapshot(prompts=tuple(prompts), status=status, total=total)
 
 
 def at(minute: int, prompt_id: str, cmd: str = "ls") -> dict[str, Any]:
@@ -381,6 +385,56 @@ def test_settling_an_unknown_id_is_ignored() -> None:
     tracker.update(snap([at(1, "p1")]))
     tracker.settle("nope")
     assert tracker.update(snap([at(1, "p1")])).ghosts == frozenset()
+
+
+def test_settling_twice_does_not_extend_the_ghost_deadline() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now = 100.0 + banner.NOTE_SECONDS - 1
+    tracker.settle("p1")  # must not restart the timer
+    clock.now = 100.0 + banner.NOTE_SECONDS
+    view = tracker.update(snap([at(2, "p2")]))
+    assert slot_ids(view) == [None, "p2", None]
+    assert view.ghosts == frozenset()
+
+
+def test_settling_a_queued_row_that_has_no_slot_is_ignored() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    rows = [at(1, "p1"), at(2, "p2"), at(3, "p3"), at(4, "p4")]
+    tracker.update(snap(rows))  # p4 is queued under +N
+    tracker.settle("p4")
+    view = tracker.update(snap(rows))
+    assert view.ghosts == frozenset()
+    assert slot_ids(view) == ["p1", "p2", "p3"]
+    assert view.more == 1  # still queued, not hidden
+
+
+def test_settling_an_already_hidden_id_is_a_no_op() -> None:
+    _clock, tracker = _expired_ghost()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))  # p1 is hidden now
+    tracker.settle("p1")
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    assert view.ghosts == frozenset()
+    assert slot_ids(view) == [None, "p2", None]
+
+
+def test_more_does_not_count_a_hidden_id_that_is_still_listed() -> None:
+    _clock, tracker = _expired_ghost()
+    stale = [at(1, "p1"), at(2, "p2"), at(3, "p3"), at(4, "p4"), at(5, "p5")]
+    view = tracker.update(snap(stale, total=5))  # p1 is hidden: 4 eligible rows
+    assert slot_ids(view) == ["p3", "p2", "p4"]
+    assert view.more == 1  # p5 only; without the hidden-id correction this would be 2
+
+
+def test_an_expired_ghost_listed_in_a_later_ok_poll_stays_hidden() -> None:
+    clock, tracker = _expired_ghost()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))  # expiry is processed here
+    clock.now += 60.0
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    assert slot_ids(view) == [None, "p2", None]
+    assert view.ghosts == frozenset()
 
 
 # --- settled ids: an expired ghost must not come back from a stale poll ---------------
