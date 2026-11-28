@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import http.client
 import io
 import json
+import subprocess
+import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Literal
 
 import pytest
@@ -981,3 +985,47 @@ def test_only_applied_downgraded_and_gone_settle_a_row() -> None:
     assert frozenset({O.APPLIED, O.DOWNGRADED, O.GONE}) == banner.SETTLING_OUTCOMES
     assert O.REFUSED not in banner.SETTLING_OUTCOMES
     assert O.ERROR not in banner.SETTLING_OUTCOMES
+
+
+# --- module guards ---------------------------------------------------------------------
+
+
+def _banner_tree() -> ast.Module:
+    return ast.parse(Path(banner.__file__).read_text())
+
+
+def test_banner_module_imports_no_gi_anywhere() -> None:
+    for node in ast.walk(_banner_tree()):
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] != "gi" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert (node.module or "").split(".")[0] != "gi"
+
+
+def test_banner_module_imports_only_stdlib_and_the_notifier() -> None:
+    for node in ast.walk(_banner_tree()):
+        if isinstance(node, ast.Import):
+            assert {alias.name.split(".")[0] for alias in node.names} <= sys.stdlib_module_names
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0
+            assert node.module
+            if node.module.split(".")[0] == "shell_runner":
+                assert node.module == "shell_runner.notifier"
+            else:
+                assert node.module.split(".")[0] in sys.stdlib_module_names
+
+
+def test_importing_banner_does_not_load_the_normalizer() -> None:
+    src = str(Path(banner.__file__).resolve().parents[1])
+    code = (
+        "import sys; import shell_runner.banner; "
+        "assert 'shell_runner.normalizer' not in sys.modules, sorted(sys.modules)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env={"PYTHONPATH": src},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
