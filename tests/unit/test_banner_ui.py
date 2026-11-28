@@ -859,3 +859,334 @@ def test_panning_stops_itself_at_the_end_of_the_text(monkeypatch: pytest.MonkeyP
     assert ban._pan_step(slot) is False  # limit is 2, one step overshoots and clamps
     assert slot.scroller.adjustment.value == 2.0
     assert slot.pan_timer is None
+
+
+# --- actions, outcomes and the confirm dialog ------------------------------------------
+
+
+class FakeArea:
+    def __init__(self) -> None:
+        self.packed: list[Any] = []
+
+    def pack_start(self, child: Any, *_rest: Any) -> None:
+        self.packed.append(child)
+
+
+class FakeDialog(FakeWidget):
+    """gtk.Dialog stand-in: response() emits the connected handler like GTK does."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.area = FakeArea()
+        self.buttons: dict[Any, FakeWidget] = {}
+        self.destroyed = False
+
+    def add_button(self, label: str, response: Any) -> FakeWidget:
+        button = FakeWidget(label=label)
+        self.buttons[response] = button
+        return button
+
+    def get_content_area(self) -> FakeArea:
+        return self.area
+
+    def destroy(self) -> None:
+        self.destroyed = True
+
+    def response(self, response: Any) -> None:
+        callback, argv = self.handlers["response"]
+        callback(self, response, *argv)
+
+    def texts(self) -> list[str]:
+        return [child.label for child in self.area.packed]
+
+
+def _prompt(prompt_id: str, template: str = "echo *") -> dict[str, Any]:
+    return {
+        "id": prompt_id,
+        "raw_cmd": f"echo {prompt_id}",
+        "command_tier": 3,
+        "normalized_template": template,
+    }
+
+
+def _live(
+    monkeypatch: pytest.MonkeyPatch, *prompts: dict[str, Any]
+) -> tuple[banner_ui._Banner, list[FakeDialog]]:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    dialogs: list[FakeDialog] = []
+
+    def make_dialog(**kwargs: Any) -> FakeDialog:
+        dialogs.append(FakeDialog(**kwargs))
+        return dialogs[-1]
+
+    ban.gtk.Dialog.side_effect = make_dialog
+    ban._apply(notifier.Snapshot(prompts=prompts, status="ok"))
+    return ban, dialogs
+
+
+def _click(ban: banner_ui._Banner, index: int, decision: str) -> None:
+    button = ban.slots[index].buttons[decision]
+    callback, argv = button.handlers["clicked"]
+    callback(button, *argv)
+
+
+def _drain_one(ban: banner_ui._Banner) -> None:
+    """Run the next idle callback on this (the main) thread, as the GLib loop would."""
+    func, argv = ban.glib.idle.get(timeout=5)
+    func(*argv)
+
+
+def _fake_approve(
+    monkeypatch: pytest.MonkeyPatch, result: banner.ApproveResult
+) -> list[tuple[threading.Thread, str, str]]:
+    calls: list[tuple[threading.Thread, str, str]] = []
+
+    def fake(url: str, prompt_id: str, decision: str) -> banner.ApproveResult:
+        calls.append((threading.current_thread(), prompt_id, decision))
+        return result
+
+    monkeypatch.setattr(banner_ui, "approve_safely", fake)
+    return calls
+
+
+APPLIED = banner.ApproveResult(banner.Outcome.APPLIED)
+
+
+def test_the_approve_call_runs_on_a_worker_and_only_the_result_crosses_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_ONCE)
+    assert "p1" in ban.busy
+    func, argv = ban.glib.idle.get(timeout=5)  # blocks until the worker posts its result
+    assert calls[0][0] is not threading.main_thread()
+    assert (calls[0][1], calls[0][2]) == ("p1", banner.APPROVE_ONCE)
+    assert func == ban._done
+    assert argv == ("p1", APPLIED)
+
+
+def test_the_worker_never_touches_a_widget(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    touched: list[threading.Thread] = []
+    for name in ("set_label", "set_text", "set_sensitive", "set_tooltip_text"):
+        original = getattr(FakeWidget, name)
+
+        def spy(self: FakeWidget, *a: Any, _orig: Any = original) -> None:
+            touched.append(threading.current_thread())
+            _orig(self, *a)
+
+        monkeypatch.setattr(FakeWidget, name, spy)
+    _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _drain_one(ban)
+    assert touched
+    assert set(touched) == {threading.main_thread()}
+
+
+def test_a_second_click_on_a_busy_row_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _click(ban, 0, banner.DENY)
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _drain_one(ban)
+    assert ban.glib.idle.empty()
+    assert [(c[1], c[2]) for c in calls] == [("p1", banner.APPROVE_ONCE)]
+
+
+@pytest.mark.parametrize("outcome", sorted(banner.SETTLING_OUTCOMES, key=lambda o: o.value))
+def test_settling_outcomes_settle_the_row_and_clear_busy(
+    monkeypatch: pytest.MonkeyPatch, outcome: banner.Outcome
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    _fake_approve(monkeypatch, banner.ApproveResult(outcome, "scope"))
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _drain_one(ban)
+    assert ban.busy == set()
+    assert ban.view is not None
+    assert "p1" in ban.view.ghosts
+    assert ban.slots[0].note.text
+    assert not ban.slots[0].buttons[banner.APPROVE_ONCE].sensitive
+    assert ban.glib.timeouts  # the ghost-expiry re-feed is scheduled
+
+
+@pytest.mark.parametrize("outcome", [banner.Outcome.REFUSED, banner.Outcome.ERROR])
+def test_other_outcomes_keep_the_row_actionable_with_a_bounded_error_note(
+    monkeypatch: pytest.MonkeyPatch, outcome: banner.Outcome
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    _fake_approve(monkeypatch, banner.ApproveResult(outcome, "x" * 500))
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _drain_one(ban)
+    assert ban.busy == set()
+    assert ban.view is not None
+    assert ban.view.ghosts == frozenset()
+    slot = ban.slots[0]
+    assert 0 < len(slot.note.text) <= banner.NOTE_LIMIT
+    assert "banner-error" in slot.note.classes
+    assert all(b.sensitive for b in slot.buttons.values())
+    assert ban.glib.timeouts == {}
+
+
+def test_a_crashing_approve_call_surfaces_as_an_actionable_error_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+
+    def boom(*_a: Any, **_k: Any) -> banner.ApproveResult:
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(banner, "approve", boom)  # approve_safely stays the real one
+    monkeypatch.setattr(banner, "log", lambda _m: None)
+    _click(ban, 0, banner.DENY)
+    _drain_one(ban)
+    assert ban.busy == set()
+    assert ban.view is not None
+    assert ban.view.ghosts == frozenset()
+    assert ban.slots[0].note.text == "internal error"
+    assert ban.slots[0].buttons[banner.DENY].sensitive
+
+
+def test_unreachable_or_ghost_rows_ignore_clicks(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    ban.view = _full_view(_row("p1"), _row("p2"), ghosts=frozenset({"p2"}))
+    _click(ban, 1, banner.APPROVE_ONCE)
+    ban.view = _full_view(_row("p1"), unreachable=True)
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _click(ban, 2, banner.APPROVE_ONCE)  # blank slot
+    assert calls == []
+    assert ban.busy == set()
+
+
+@pytest.mark.parametrize("decision", sorted(banner.TEMPLATE_DECISIONS))
+@pytest.mark.parametrize(
+    "row",
+    [
+        _row("p1", can_reuse=False),
+        banner.BannerRow("p1", "echo p1", "T3", "echo *", None, True, "has a reason"),
+    ],
+    ids=["can_reuse_false", "reason_set"],
+)
+def test_a_click_on_a_blocked_template_action_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch, decision: str, row: banner.BannerRow
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    ban.view = _full_view(row)  # even though the button could still be clicked
+    _click(ban, 0, decision)
+    assert dialogs == []
+    assert calls == []
+    assert ban.busy == set()
+
+
+def test_a_confirm_after_the_row_became_blocked_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    ban.view = _full_view(_row("p1", can_reuse=False))
+    dialogs[0].response(ban.gtk.ResponseType.OK)
+    assert calls == []
+    assert ban.busy == set()
+
+
+def test_confirming_the_dialog_sends_the_template_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    dialog = dialogs[0]
+    assert ban.dialog is dialog
+    assert ban.dialog_id == "p1"
+    assert dialog.texts()[:3] == ["Command: echo p1", "Template: echo *", "→ T2"]
+    assert not any("every project" in text for text in dialog.texts())
+    dialog.response(ban.gtk.ResponseType.OK)
+    _drain_one(ban)
+    assert [(c[1], c[2]) for c in calls] == [("p1", banner.APPROVE_TEMPLATE)]
+    assert dialog.destroyed
+    assert ban.dialog is None
+    assert ban.dialog_id == ""
+
+
+def test_the_global_dialog_warns_and_cancel_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_GLOBAL)
+    assert "Applies in every project" in dialogs[0].texts()
+    dialogs[0].response(ban.gtk.ResponseType.CANCEL)
+    assert calls == []
+    assert ban.glib.idle.empty()
+    assert ban.dialog is None
+
+
+def test_only_one_dialog_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    _click(ban, 1, banner.APPROVE_GLOBAL)
+    assert len(dialogs) == 1
+    assert ban.dialog_id == "p1"
+
+
+def test_a_prompt_resolved_elsewhere_closes_the_dialog_once_after_a_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    dialog = dialogs[0]
+    snapshot = notifier.Snapshot(prompts=(_prompt("p2"),), status="ok")
+    ban._apply(snapshot)
+    ban._apply(snapshot)  # a second poll must not schedule a second close
+    assert ban.dialog_note.text == "resolved elsewhere"
+    assert not ban.dialog_confirm.sensitive
+    assert len(ban.glib.timeouts) == 1
+    interval, close, argv = next(iter(ban.glib.timeouts.values()))
+    assert interval == banner_ui.RESOLVED_CLOSE_MS
+    assert close(*argv) is False
+    assert ban.dialog is None
+    assert dialog.destroyed
+    assert ban.dialog_timer is None
+    assert calls == []  # closing counts as Cancel
+
+
+def test_closing_a_dialog_removes_its_timer(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p2"),), status="ok"))
+    assert len(ban.glib.timeouts) == 1
+    dialogs[0].response(ban.gtk.ResponseType.CANCEL)  # the user cancels first
+    assert ban.glib.timeouts == {}
+    assert ban.dialog_timer is None
+
+
+def test_a_stale_timer_cannot_close_a_newer_dialog(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p2"),), status="ok"))
+    _interval, stale_close, stale_argv = next(iter(ban.glib.timeouts.values()))
+    dialogs[0].response(ban.gtk.ResponseType.CANCEL)
+    _click(ban, 1, banner.APPROVE_TEMPLATE)  # a newer dialog for p2
+    newer = dialogs[1]
+    assert ban.dialog is newer
+    assert stale_close(*stale_argv) is False  # the old source fires anyway
+    assert ban.dialog is newer
+    assert not newer.destroyed
+    assert ban.dialog_id == "p2"
+
+
+def test_the_dialog_confirm_follows_reachability(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p1"),), status="unreachable"))
+    assert not ban.dialog_confirm.sensitive
+    assert ban.dialog_note.text == banner.UNREACHABLE_NOTE
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p1"),), status="ok"))
+    assert ban.dialog_confirm.sensitive
+    assert ban.dialog_note.text == ""
+    assert ban.glib.timeouts == {}

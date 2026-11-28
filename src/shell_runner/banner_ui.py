@@ -46,6 +46,7 @@ ACTIONS = (
 BUTTON_LABELS = dict(ACTIONS)
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
+RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -269,6 +270,7 @@ class _Banner:
         buttons: dict[str, Any] = {}
         for decision, label in ACTIONS:
             button = gtk.Button(label=label)
+            button.connect("clicked", self._on_clicked, index, decision)
             content.pack_start(button, False, False, 0)
             buttons[decision] = button
         more = None
@@ -308,6 +310,141 @@ class _Banner:
 
     def _on_more(self, _button: Any) -> None:
         open_ui(self.args.ui_url)
+
+    # --- actions ------------------------------------------------------------------------
+
+    def _row_at(self, index: int) -> banner.BannerRow | None:
+        """The row in slot `index` if it can be acted on right now."""
+        view = self.view
+        if view is None or view.unreachable:
+            return None
+        row = view.slots[index]
+        if row is None or row.id in self.busy or row.id in view.ghosts:
+            return None
+        return row
+
+    @staticmethod
+    def _reusable(row: banner.BannerRow) -> bool:
+        return row.can_reuse and row.reuse_block_reason is None
+
+    def _on_clicked(self, _button: Any, index: int, decision: str) -> None:
+        row = self._row_at(index)
+        if row is None:
+            return
+        if decision in banner.TEMPLATE_DECISIONS:
+            if self._reusable(row):  # also gated here: sensitivity alone is not a guard
+                self._open_dialog(row, decision)
+            return
+        self._start(row.id, decision)
+
+    def _start(self, prompt_id: str, decision: str) -> None:
+        self.busy.add(prompt_id)
+        self.notes.pop(prompt_id, None)
+        self._render()
+        threading.Thread(target=self._send, args=(prompt_id, decision), daemon=True).start()
+
+    # Worker thread: the approve call can block for up to 5 s, so it never runs on GTK.
+    # It touches no widget or UI state; only the result crosses back through idle_add.
+    def _send(self, prompt_id: str, decision: str) -> None:
+        result = approve_safely(self.post_url, prompt_id, decision)
+        self.glib.idle_add(self._done, prompt_id, result)
+
+    def _done(self, prompt_id: str, result: banner.ApproveResult) -> bool:
+        self.busy.discard(prompt_id)
+        settles = result.outcome in banner.SETTLING_OUTCOMES
+        self.notes[prompt_id] = (banner.result_note(result), not settles)
+        if settles and self.snapshot is not None:
+            # A decided row becomes a ghost: it keeps its slot and shows its note (even
+            # after /pending drops the prompt) for NOTE_SECONDS, with its buttons off.
+            self.tracker.settle(prompt_id)
+            self.view = self.tracker.update(self.snapshot)
+            self.glib.timeout_add(int(banner.NOTE_SECONDS * 1000) + 100, self._expire)
+        self._render()
+        return False
+
+    def _expire(self) -> bool:
+        """Re-feed the last poll so the tracker drops ghosts whose note time is over."""
+        if self.snapshot is not None:
+            self.view = self.tracker.update(self.snapshot)
+            self._render()
+        return False
+
+    # --- confirm dialog for the reusable grants -------------------------------------------
+
+    def _open_dialog(self, row: banner.BannerRow, decision: str) -> None:
+        if self.dialog is not None:
+            return
+        self._cancel_dialog_timer()  # never inherit a timer from an earlier dialog
+        gtk = self.gtk
+        dialog = gtk.Dialog(
+            title="Confirm reusable approval", transient_for=self.window, modal=True
+        )
+        dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
+        confirm = dialog.add_button("Confirm", gtk.ResponseType.OK)
+        lines = [f"Command: {row.command}", f"Template: {row.template}", "→ T2"]
+        if decision == banner.APPROVE_GLOBAL:
+            lines.append("Applies in every project")
+        area = dialog.get_content_area()
+        for text in lines:
+            label = gtk.Label(label=text, xalign=0.0)
+            label.set_line_wrap(True)
+            label.set_line_wrap_mode(self.pango.WrapMode.WORD_CHAR)
+            label.set_max_width_chars(90)
+            label.set_selectable(True)
+            area.pack_start(label, False, False, 6)
+        note = gtk.Label(label="", xalign=0.0)
+        note.get_style_context().add_class("banner-error")
+        area.pack_start(note, False, False, 6)
+        dialog.connect("response", self._on_response, row.id, decision)
+        self.dialog, self.dialog_id = dialog, row.id
+        self.dialog_confirm, self.dialog_note = confirm, note
+        dialog.show_all()
+
+    def _current_row(self, prompt_id: str) -> banner.BannerRow | None:
+        view = self.view
+        if view is None or view.unreachable or prompt_id in view.ghosts:
+            return None
+        return next((r for r in view.slots if r is not None and r.id == prompt_id), None)
+
+    def _on_response(self, dialog: Any, response: Any, prompt_id: str, decision: str) -> None:
+        if dialog is not self.dialog:
+            return
+        confirmed = response == self.gtk.ResponseType.OK
+        self._cancel_dialog_timer()
+        dialog.destroy()
+        self.dialog = None
+        self.dialog_id = ""
+        self.dialog_confirm = self.dialog_note = None
+        row = self._current_row(prompt_id)
+        if confirmed and row is not None and row.id not in self.busy and self._reusable(row):
+            self._start(prompt_id, decision)
+
+    def _sync_dialog(self, ids: set[str], view: banner.BannerView) -> None:
+        """Called on every render: close the dialog when its prompt resolved elsewhere."""
+        if self.dialog is None:
+            return
+        if self.dialog_id not in ids:
+            self.dialog_note.set_text("resolved elsewhere")
+            self.dialog_confirm.set_sensitive(False)
+            if self.dialog_timer is None:  # schedule the close once, however many polls pass
+                self.dialog_timer = self.glib.timeout_add(
+                    RESOLVED_CLOSE_MS, self._close_dialog, self.dialog
+                )
+            return
+        self.dialog_confirm.set_sensitive(not view.unreachable)
+        self.dialog_note.set_text(banner.UNREACHABLE_NOTE if view.unreachable else "")
+
+    def _cancel_dialog_timer(self) -> None:
+        if self.dialog_timer is not None:
+            self.glib.source_remove(self.dialog_timer)
+            self.dialog_timer = None
+
+    def _close_dialog(self, dialog: Any) -> bool:
+        """Timer callback bound to ONE dialog: a stale timer can never close a newer one."""
+        if dialog is not None and self.dialog is dialog:
+            self.dialog_timer = None  # this source ends by returning False below
+            dialog.response(self.gtk.ResponseType.CANCEL)
+        return False
 
     def run(self) -> int:
         for signum in (signal.SIGTERM, signal.SIGINT):
@@ -355,6 +492,7 @@ class _Banner:
             return
         ids = {row.id for row in view.slots if row is not None}
         self.notes = {key: note for key, note in self.notes.items() if key in ids}
+        self._sync_dialog(ids, view)
         if view.visible and not self.shown:
             self._show()
         elif not view.visible and self.shown:
