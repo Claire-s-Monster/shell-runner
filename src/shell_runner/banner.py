@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -75,6 +76,29 @@ class BannerRow:
     scope_warning: str | None
     can_reuse: bool
     reuse_block_reason: str | None
+    source: str = ""  # "<cwd basename> · <agent_id>"; the server exposes no session id
+
+
+LABEL_LIMIT = 28  # longest session label before the ellipsis
+LABEL_SEPARATOR = " · "
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def session_label(agent_id: object, cwd: object) -> str:
+    """Plain-text row label from the prompt's cwd and agent_id; missing parts are left out.
+
+    The cwd shows as its last path component, a UUID-shaped agent_id as its first 8
+    characters. The whole label is cleaned and cut to LABEL_LIMIT characters.
+    """
+    parts: list[str] = []
+    if isinstance(cwd, str):
+        text = clean(cwd).strip()
+        name = text.rstrip("/").rsplit("/", 1)[-1]
+        parts.append(name or text[:1])  # "/" has no name; show the root itself
+    if isinstance(agent_id, str):
+        text = clean(agent_id).strip()
+        parts.append(text[:8] if _UUID.fullmatch(text) else text)
+    return clean(LABEL_SEPARATOR.join(p for p in parts if p), LABEL_LIMIT)
 
 
 def _created_key(value: object) -> tuple[int, float]:
@@ -110,6 +134,7 @@ def _row(raw: Mapping[str, Any]) -> BannerRow | None:
         scope_warning=stripped_warning or None,
         can_reuse=reason is None,
         reuse_block_reason=clean(reason) if reason else None,
+        source=session_label(raw.get("agent_id"), raw.get("cwd")),
     )
 
 
@@ -152,7 +177,7 @@ class BannerView:
         return f"+{self.more} more" if self.more > 0 else None
 
 
-NOTE_SECONDS = 5.0  # how long a decided row lingers in its slot showing its outcome note
+NOTE_SECONDS = 10.0  # how long a decided row lingers in its slot showing its outcome note
 
 
 class SlotTracker:

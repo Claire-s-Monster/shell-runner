@@ -155,6 +155,53 @@ def test_row_fields() -> None:
     assert row.reuse_block_reason is None
 
 
+UUID = "3f2b8c1e-5d4a-4b7e-9a10-0123456789ab"
+
+
+@pytest.mark.parametrize(
+    ("agent", "cwd", "label"),
+    [
+        ("primary", "/home/u/proj", "proj · primary"),
+        ("primary", "/home/u/proj/", "proj · primary"),  # trailing slash
+        (UUID, "/home/u/proj", "proj · 3f2b8c1e"),  # UUID-shaped: first 8 characters
+        (UUID.upper(), "/x/y", "y · 3F2B8C1E"),
+        ("primary", None, "primary"),
+        ("primary", "", "primary"),
+        ("  ", "/home/u/proj", "proj"),
+        (None, "/home/u/proj", "proj"),
+        (None, None, ""),
+        (7, ["x"], ""),
+        ("primary", "/", "/ · primary"),
+        ("a\nb‮", "/p/q\tr", "q r · a b"),  # control and bidi characters dropped
+    ],
+)
+def test_session_label_is_cwd_basename_then_agent(agent: object, cwd: object, label: str) -> None:
+    assert banner.session_label(agent, cwd) == label
+
+
+def test_notes_linger_for_ten_seconds() -> None:
+    assert banner.NOTE_SECONDS == 10.0
+
+
+def test_session_label_is_bounded_as_a_whole() -> None:
+    label = banner.session_label("a" * 100, "/" + "d" * 100)
+    assert len(label) == banner.LABEL_LIMIT + 1  # LABEL_LIMIT characters plus the ellipsis
+    assert label.endswith("…")
+    short = banner.session_label("abc", "/p/" + "d" * banner.LABEL_LIMIT)
+    assert len(short) == banner.LABEL_LIMIT + 1
+
+
+def test_rows_carry_the_session_label_from_agent_id_and_cwd() -> None:
+    raw = {**prompt("p1"), "agent_id": UUID, "cwd": "/work/shell-runner"}
+    [row] = banner.ordered_rows([raw])
+    assert row.source == "shell-runner · 3f2b8c1e"
+
+
+def test_a_row_without_agent_id_or_cwd_has_an_empty_source() -> None:
+    [row] = banner.ordered_rows([prompt("p1")])
+    assert row.source == ""
+
+
 @pytest.mark.parametrize("tier", [None, "3", True, 3.5, -1, 99])
 def test_non_integer_or_out_of_range_tier_shows_t_question_mark(tier: object) -> None:
     [row] = banner.ordered_rows([prompt(tier=tier)])

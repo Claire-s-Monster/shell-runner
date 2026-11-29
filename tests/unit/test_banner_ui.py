@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import dataclasses
 import queue
 import sys
 import threading
@@ -447,6 +448,16 @@ class FakeWindow:
         self.gdk_window = FakeGdkWindow(xid)
         self.allocated = allocated
         self.calls: list[str] = []
+        self.placed: list[tuple[str, int, int]] = []  # (set_size_request|resize|move, a, b)
+
+    def set_size_request(self, width: int, height: int) -> None:
+        self.placed.append(("set_size_request", width, height))
+
+    def resize(self, width: int, height: int) -> None:
+        self.placed.append(("resize", width, height))
+
+    def move(self, x: int, y: int) -> None:
+        self.placed.append(("move", x, y))
 
     def get_window(self) -> FakeGdkWindow:
         return self.gdk_window
@@ -470,6 +481,7 @@ def _make_banner(
     xid: int | Exception = 42,
     allocated: int = 94,
     worker: Callable[[threading.Event], None] | None = None,
+    monitor_geo: tuple[int, int, int] = (0, 1920, 0),  # x, width, y
 ) -> tuple[banner_ui._Banner, FakeWindow, list[tuple[str, int, Any]]]:
     strut_calls: list[tuple[str, int, Any]] = []
     monkeypatch.setattr(
@@ -486,7 +498,8 @@ def _make_banner(
     gtk.Window.return_value = window
     for widget in ("Box", "Label", "ScrolledWindow", "EventBox", "Button"):
         getattr(gtk, widget).side_effect = lambda *_a, **kw: FakeWidget(**kw)
-    monitor = SimpleNamespace(get_geometry=lambda: SimpleNamespace(x=0, width=1920, y=0))
+    geometry = SimpleNamespace(x=monitor_geo[0], width=monitor_geo[1], y=monitor_geo[2])
+    monitor = SimpleNamespace(get_geometry=lambda: geometry)
     display = SimpleNamespace(get_primary_monitor=lambda: monitor, get_monitor=lambda _i: monitor)
     gdk = MagicMock()
     gdk.Display.get_default.return_value = display
@@ -593,7 +606,7 @@ def test_visible_then_hidden_view_sets_then_clears_the_strut(
     ban, window, strut_calls = _make_banner(monkeypatch, allocated=94)
     ban.view = _view(True)
     ban._render()
-    expected = banner_ui.strut_partial(0, 1920, 94)
+    expected = banner_ui.strut_partial(480, 960, 94)
     assert strut_calls == [("set", 42, expected)]
     assert ban.shown
     assert ban.strut_height == 94
@@ -603,7 +616,7 @@ def test_visible_then_hidden_view_sets_then_clears_the_strut(
     assert strut_calls == [("set", 42, expected)]
 
     ban._on_allocate(None, SimpleNamespace(height=120))  # the size settled elsewhere
-    assert strut_calls[-1] == ("set", 42, banner_ui.strut_partial(0, 1920, 120))
+    assert strut_calls[-1] == ("set", 42, banner_ui.strut_partial(480, 960, 120))
 
     ban.view = _view(False)
     ban._render()
@@ -619,7 +632,31 @@ def test_a_too_small_first_allocation_defers_the_strut(monkeypatch: pytest.Monke
     ban._render()
     assert strut_calls == []
     ban._on_allocate(None, SimpleNamespace(height=60))
-    assert strut_calls == [("set", 42, banner_ui.strut_partial(0, 1920, 60))]
+    assert strut_calls == [("set", 42, banner_ui.strut_partial(480, 960, 60))]
+
+
+@pytest.mark.parametrize(
+    ("monitor_geo", "x", "width"),
+    [((0, 1920, 0), 480, 960), ((1920, 1280, 24), 2240, 640), ((-1600, 1601, 10), -1200, 800)],
+)
+def test_the_banner_is_half_the_monitor_wide_and_centred(
+    monkeypatch: pytest.MonkeyPatch, monitor_geo: tuple[int, int, int], x: int, width: int
+) -> None:
+    ban, window, strut_calls = _make_banner(monkeypatch, allocated=94, monitor_geo=monitor_geo)
+    ban.view = _view(True)
+    ban._render()
+    y = monitor_geo[2]
+    assert window.placed == [
+        ("set_size_request", width, banner_ui.BANNER_H),  # still only a minimum height
+        ("resize", width, 1),
+        ("move", x, y),
+    ]
+    assert ban.geo == (x, width, y)
+    [(kind, xid, values)] = strut_calls
+    assert (kind, xid) == ("set", 42)
+    assert values == banner_ui.strut_partial(x, width, y + 94)
+    assert values[8:10] == (x, x + width - 1)  # the strut spans only the banner
+    assert values[2] == y + 94
 
 
 def test_non_x11_window_runs_without_a_strut_and_warns_once(
@@ -681,6 +718,46 @@ def test_template_buttons_follow_can_reuse_and_carry_the_reason(
         assert blocked[decision].tooltip == "path placeholders"
     assert blocked[banner.APPROVE_ONCE].sensitive
     assert blocked[banner.DENY].sensitive
+
+
+def _with_source(row: banner.BannerRow, source: str) -> banner.BannerRow:
+    return dataclasses.replace(row, source=source)
+
+
+def test_every_slot_starts_with_a_session_label_widget(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    assert all(slot.source is not slot.tier for slot in ban.slots)
+    assert len({id(slot.source) for slot in ban.slots}) == banner.MAX_ROWS
+
+
+def test_the_session_label_is_shown_as_plain_text_and_follows_the_slot_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban = _shown(
+        monkeypatch,
+        _full_view(
+            _with_source(_row("p1"), "proj · primary"),
+            _with_source(_row("p2"), "<b>x</b> · a&b"),  # markup is not interpreted
+        ),
+    )
+    assert ban.slots[0].source.text == "proj · primary"
+    assert ban.slots[1].source.text == "<b>x</b> · a&b"
+    assert ban.slots[0].source.tooltip is None
+
+
+def test_the_session_label_resets_on_blank_and_reused_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban = _shown(monkeypatch, _full_view(_with_source(_row("p1"), "proj · primary")))
+    assert ban.slots[0].source.text == "proj · primary"
+    ban.view = _full_view(_row("p9"))  # slot reused by a row without a label
+    ban._render()
+    assert ban.slots[0].source.text == ""
+    ban.view = _full_view(_with_source(_row("p1"), "proj · primary"))
+    ban._render()
+    ban.view = _full_view(None, _row("p2"))  # slot 0 blank again, window still visible
+    ban._render()
+    assert ban.slots[0].source.text == ""
 
 
 def test_a_busy_row_shows_ellipsis_and_locks_its_buttons(

@@ -187,6 +187,7 @@ class _Slot:
     events: Any
     scroller: Any
     tier: Any
+    source: Any  # session label: "<cwd basename> · <agent_id>"
     command: Any
     note: Any
     buttons: dict[str, Any]
@@ -257,6 +258,9 @@ class _Banner:
         box.set_size_request(-1, ROW_H)
         content = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=6)
         tier = gtk.Label(label="")
+        source = gtk.Label(label="", xalign=0.0)
+        source.set_max_width_chars(banner.LABEL_LIMIT + 1)
+        source.set_ellipsize(self.pango.EllipsizeMode.END)
         command = gtk.Label(label="", xalign=0.0)
         scroller = gtk.ScrolledWindow()
         scroller.set_policy(gtk.PolicyType.EXTERNAL, gtk.PolicyType.NEVER)  # clipped, no bar
@@ -267,7 +271,8 @@ class _Banner:
         )
         events.add(scroller)
         note = gtk.Label(label="")
-        content.pack_start(tier, False, False, 6)
+        content.pack_start(source, False, False, 6)
+        content.pack_start(tier, False, False, 0)
         content.pack_start(events, True, True, 0)
         content.pack_start(note, False, False, 0)
         buttons: dict[str, Any] = {}
@@ -283,7 +288,7 @@ class _Banner:
             more.connect("clicked", self._on_more)
             box.pack_end(more, False, False, 6)
         box.pack_start(content, True, True, 0)
-        slot = _Slot(box, content, events, scroller, tier, command, note, buttons, more)
+        slot = _Slot(box, content, events, scroller, tier, source, command, note, buttons, more)
         events.connect("enter-notify-event", self._pan_start, slot)
         events.connect("leave-notify-event", self._pan_stop, slot)
         return slot
@@ -531,9 +536,11 @@ class _Banner:
         slot.box.set_opacity(0.5 if view.unreachable else 1.0)
         if row is None:
             self._pan_stop(None, None, slot)  # no stale pan timer or scroll offset on reuse
+            slot.source.set_text("")
             return
         busy = row.id in self.busy
         locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
+        slot.source.set_text(row.source)  # plain text, never markup
         slot.tier.set_text(row.tier)
         slot.command.set_text(row.command)
         slot.events.set_tooltip_text(row.command)
@@ -562,11 +569,13 @@ class _Banner:
         display = self.gdk.Display.get_default()
         monitor = display.get_primary_monitor() or display.get_monitor(0)
         geo = monitor.get_geometry()
-        self.geo = (geo.x, geo.width, geo.y)
+        width = geo.width // 2  # half the monitor, centred
+        x = geo.x + geo.width // 4
+        self.geo = (x, width, geo.y)
         self.strut_height = 0
-        self.window.set_size_request(geo.width, BANNER_H)  # a minimum only
-        self.window.resize(geo.width, 1)  # shrinks to the content, never below the request
-        self.window.move(geo.x, geo.y)
+        self.window.set_size_request(width, BANNER_H)  # a minimum only
+        self.window.resize(width, 1)  # shrinks to the content, never below the request
+        self.window.move(x, geo.y)
         self.window.show_all()
         self.xid = self._fetch_xid()
         self.shown = True
