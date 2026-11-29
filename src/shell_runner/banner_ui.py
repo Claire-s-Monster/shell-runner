@@ -48,6 +48,7 @@ BUTTON_LABELS = dict(ACTIONS)
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
 APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
+NOTE_MAX_CHARS = 24  # natural width cap of the outcome note; the full text is in its tooltip
 RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 
 
@@ -270,7 +271,9 @@ class _Banner:
             self.gdk.EventMask.ENTER_NOTIFY_MASK | self.gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         events.add(scroller)
-        note = gtk.Label(label="")
+        note = gtk.Label(label="")  # up to NOTE_LIMIT characters: ellipsized, full text in tooltip
+        note.set_max_width_chars(NOTE_MAX_CHARS)
+        note.set_ellipsize(self.pango.EllipsizeMode.END)
         content.pack_start(source, False, False, 6)
         content.pack_start(tier, False, False, 0)
         content.pack_start(events, True, True, 0)
@@ -537,15 +540,20 @@ class _Banner:
         if row is None:
             self._pan_stop(None, None, slot)  # no stale pan timer or scroll offset on reuse
             slot.source.set_text("")
+            slot.source.set_tooltip_text(None)
+            slot.note.set_tooltip_text(None)
             return
         busy = row.id in self.busy
         locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
         slot.source.set_text(row.source)  # plain text, never markup
+        cut = row.source_full not in ("", row.source)  # only when the label was truncated
+        slot.source.set_tooltip_text(row.source_full if cut else None)
         slot.tier.set_text(row.tier)
         slot.command.set_text(row.command)
         slot.events.set_tooltip_text(row.command)
         text, is_error = self.notes.get(row.id, ("", False))
         slot.note.set_text(text)
+        slot.note.set_tooltip_text(text or None)
         context = slot.note.get_style_context()
         if is_error:
             context.add_class("banner-error")
@@ -570,7 +578,7 @@ class _Banner:
         monitor = display.get_primary_monitor() or display.get_monitor(0)
         geo = monitor.get_geometry()
         width = geo.width // 2  # half the monitor, centred
-        x = geo.x + geo.width // 4
+        x = geo.x + (geo.width - width) // 2
         self.geo = (x, width, geo.y)
         self.strut_height = 0
         self.window.set_size_request(width, BANNER_H)  # a minimum only

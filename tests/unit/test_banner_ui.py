@@ -394,6 +394,7 @@ class FakeWidget:
         self.classes: set[str] = set()
         self.handlers: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {}
         self.adjustment = FakeAdjustment()
+        self.recorded: list[tuple[str, tuple[Any, ...]]] = []  # calls not modelled above
 
     def set_text(self, text: str) -> None:
         self.text = text
@@ -430,7 +431,13 @@ class FakeWidget:
         return self.adjustment
 
     def __getattr__(self, name: str) -> Any:
-        return lambda *a, **k: None
+        if name == "recorded":  # not set yet: never recurse during __init__
+            raise AttributeError(name)
+
+        def noop(*a: Any, **k: Any) -> None:
+            self.recorded.append((name, a))
+
+        return noop
 
 
 class FakeGdkWindow:
@@ -637,7 +644,12 @@ def test_a_too_small_first_allocation_defers_the_strut(monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize(
     ("monitor_geo", "x", "width"),
-    [((0, 1920, 0), 480, 960), ((1920, 1280, 24), 2240, 640), ((-1600, 1601, 10), -1200, 800)],
+    [
+        ((0, 1920, 0), 480, 960),
+        ((1920, 1280, 24), 2240, 640),
+        ((-1600, 1601, 10), -1200, 800),
+        ((0, 1003, 0), 251, 501),  # odd: equal margins left and right, not width // 4
+    ],
 )
 def test_the_banner_is_half_the_monitor_wide_and_centred(
     monkeypatch: pytest.MonkeyPatch, monitor_geo: tuple[int, int, int], x: int, width: int
@@ -657,6 +669,71 @@ def test_the_banner_is_half_the_monitor_wide_and_centred(
     assert values == banner_ui.strut_partial(x, width, y + 94)
     assert values[8:10] == (x, x + width - 1)  # the strut spans only the banner
     assert values[2] == y + 94
+    left = x - monitor_geo[0]
+    assert abs(left - (monitor_geo[1] - left - width)) <= 1  # centred within one pixel
+
+
+def test_no_label_can_force_the_window_wider_than_its_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ellipsize = ban.pango.EllipsizeMode.END
+    for slot in ban.slots:
+        for label, chars in (
+            (slot.source, banner.LABEL_LIMIT + 1),
+            (slot.note, banner_ui.NOTE_MAX_CHARS),
+        ):
+            assert ("set_ellipsize", (ellipsize,)) in label.recorded
+            assert ("set_max_width_chars", (chars,)) in label.recorded
+    assert banner_ui.NOTE_MAX_CHARS < banner.NOTE_LIMIT
+    # the command label is clipped by its scroller instead (no horizontal minimum)
+    assert ("set_policy", (ban.gtk.PolicyType.EXTERNAL, ban.gtk.PolicyType.NEVER)) in (
+        ban.slots[0].scroller.recorded
+    )
+
+
+def test_the_full_session_label_is_the_tooltip_only_when_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    long_cwd, agent = "/work/" + "p" * 40, "primary"
+    ban, _dialogs = _live(
+        monkeypatch,
+        {**_prompt("p1"), "cwd": long_cwd, "agent_id": agent},
+        {**_prompt("p2"), "cwd": "/work/short", "agent_id": agent},
+    )
+    full = "p" * 40 + " · primary"
+    assert ban.slots[0].source.text == full[: banner.LABEL_LIMIT] + "…"
+    assert ban.slots[0].source.tooltip == full
+    assert ban.slots[1].source.text == "short · primary"
+    assert ban.slots[1].source.tooltip is None  # nothing was cut
+
+
+def test_the_session_tooltip_resets_on_reused_and_blank_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(
+        monkeypatch, {**_prompt("p1"), "cwd": "/w/" + "p" * 40, "agent_id": "primary"}
+    )
+    assert ban.slots[0].source.tooltip
+    ban.view = _full_view(_row("p9"))  # slot reused by a row without a label
+    ban._render()
+    assert ban.slots[0].source.tooltip is None
+    ban.view = _full_view(_with_source_full(_row("p1"), "x" * 5, "y" * 40))
+    ban._render()
+    assert ban.slots[0].source.tooltip == "y" * 40
+    ban.view = _full_view(None, _row("p2"))  # slot 0 blank
+    ban._render()
+    assert ban.slots[0].source.tooltip is None
+
+
+def test_the_full_outcome_note_is_its_tooltip_and_resets(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    ban.notes["p1"] = ("n" * banner.NOTE_LIMIT, True)
+    ban._render()
+    assert ban.slots[0].note.tooltip == "n" * banner.NOTE_LIMIT
+    del ban.notes["p1"]
+    ban._render()
+    assert ban.slots[0].note.tooltip is None
 
 
 def test_non_x11_window_runs_without_a_strut_and_warns_once(
@@ -722,6 +799,10 @@ def test_template_buttons_follow_can_reuse_and_carry_the_reason(
 
 def _with_source(row: banner.BannerRow, source: str) -> banner.BannerRow:
     return dataclasses.replace(row, source=source)
+
+
+def _with_source_full(row: banner.BannerRow, source: str, full: str) -> banner.BannerRow:
+    return dataclasses.replace(row, source=source, source_full=full)
 
 
 def test_every_slot_starts_with_a_session_label_widget(monkeypatch: pytest.MonkeyPatch) -> None:

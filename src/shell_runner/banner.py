@@ -77,6 +77,7 @@ class BannerRow:
     can_reuse: bool
     reuse_block_reason: str | None
     source: str = ""  # "<cwd basename> · <agent_id>"; the server exposes no session id
+    source_full: str = ""  # the same label before the LABEL_LIMIT cut (hover text)
 
 
 LABEL_LIMIT = 28  # longest session label before the ellipsis
@@ -84,11 +85,12 @@ LABEL_SEPARATOR = " · "
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
-def session_label(agent_id: object, cwd: object) -> str:
+def session_label(agent_id: object, cwd: object, limit: int = LABEL_LIMIT) -> str:
     """Plain-text row label from the prompt's cwd and agent_id; missing parts are left out.
 
     The cwd shows as its last path component, a UUID-shaped agent_id as its first 8
-    characters. The whole label is cleaned and cut to LABEL_LIMIT characters.
+    characters. The whole label is cleaned and cut to `limit` (LABEL_LIMIT) characters;
+    the hover text uses a larger limit.
     """
     parts: list[str] = []
     if isinstance(cwd, str):
@@ -98,7 +100,7 @@ def session_label(agent_id: object, cwd: object) -> str:
     if isinstance(agent_id, str):
         text = clean(agent_id).strip()
         parts.append(text[:8] if _UUID.fullmatch(text) else text)
-    return clean(LABEL_SEPARATOR.join(p for p in parts if p), LABEL_LIMIT)
+    return clean(LABEL_SEPARATOR.join(p for p in parts if p), limit)
 
 
 def _created_key(value: object) -> tuple[int, float]:
@@ -135,6 +137,7 @@ def _row(raw: Mapping[str, Any]) -> BannerRow | None:
         can_reuse=reason is None,
         reuse_block_reason=clean(reason) if reason else None,
         source=session_label(raw.get("agent_id"), raw.get("cwd")),
+        source_full=session_label(raw.get("agent_id"), raw.get("cwd"), DETAIL_LIMIT),
     )
 
 
