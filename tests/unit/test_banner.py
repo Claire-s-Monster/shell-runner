@@ -1,0 +1,1031 @@
+"""Tests of the approval banner core (stdlib only, no GUI, no network, no real time)."""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import http.client
+import io
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+
+from shell_runner import banner, normalizer
+from shell_runner.notifier import Snapshot
+
+# --- action gating -----------------------------------------------------------------
+
+
+def test_placeholder_copy_equals_normalizer_so_it_cannot_drift() -> None:
+    assert banner.PATH_PLACEHOLDERS == normalizer.PATH_PLACEHOLDERS
+
+
+def test_server_scope_warning_blocks_reuse_and_is_the_reason() -> None:
+    warning = "Template contains path placeholder(s) <cwd_path>: promoting applies to ANY value"
+    assert banner.reuse_block_reason(warning, "ls") == warning
+
+
+@pytest.mark.parametrize("placeholder", banner.PATH_PLACEHOLDERS)
+def test_placeholder_in_template_blocks_reuse_without_a_scope_warning(placeholder: str) -> None:
+    assert banner.reuse_block_reason(None, f"cat {placeholder}/x") == banner.PLACEHOLDER_NOTE
+
+
+def test_plain_template_allows_reuse() -> None:
+    assert banner.reuse_block_reason(None, "git status") is None
+
+
+def test_empty_scope_warning_is_treated_as_unset() -> None:
+    assert banner.reuse_block_reason("", "git status") is None
+
+
+def test_missing_template_blocks_reuse() -> None:
+    assert banner.reuse_block_reason(None, None) == banner.NO_TEMPLATE_NOTE
+
+
+@pytest.mark.parametrize("template", ["", "  "])
+def test_empty_or_blank_template_blocks_reuse(template: str) -> None:
+    assert banner.reuse_block_reason(None, template) == banner.NO_TEMPLATE_NOTE
+
+
+@pytest.mark.parametrize("scope_warning", ["   ", "\t\n"])
+def test_whitespace_only_scope_warning_fails_closed_with_a_generic_note(
+    scope_warning: str,
+) -> None:
+    assert banner.reuse_block_reason(scope_warning, "ls") == banner.SCOPE_WARNING_NOTE
+
+
+def test_scope_warning_is_returned_stripped() -> None:
+    assert banner.reuse_block_reason("  widened scope  ", "ls") == "widened scope"
+
+
+@pytest.mark.parametrize("scope_warning", [5, ["widened"]])
+def test_non_string_scope_warning_is_ignored(scope_warning: object) -> None:
+    assert banner.reuse_block_reason(scope_warning, "git status") is None
+
+
+def test_scope_warning_takes_precedence_over_a_missing_template() -> None:
+    assert banner.reuse_block_reason("w", None) == "w"
+
+
+# --- rows: parsing and oldest-first order -------------------------------------------
+
+
+def prompt(
+    prompt_id: str = "p1",
+    created: str | None = "2026-11-27T10:00:00+00:00",
+    cmd: str = "ls",
+    tier: object = 3,
+    template: object = "ls",
+    warning: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": prompt_id,
+        "raw_cmd": cmd,
+        "command_tier": tier,
+        "normalized_template": template,
+        "scope_warning": warning,
+        "created_at": created,
+        "expires_at": "2026-11-27T12:00:00+00:00",
+    }
+
+
+def ids_of(rows: list[banner.BannerRow]) -> list[str]:
+    return [row.id for row in rows]
+
+
+def test_rows_are_oldest_first_by_created_at_not_by_input_order() -> None:
+    prompts = [
+        prompt("p2", created="2026-11-27T10:05:00+00:00"),
+        prompt("p1", created="2026-11-27T10:00:00+00:00"),
+        prompt("p3", created="2026-11-27T10:10:00+00:00"),
+    ]
+    assert ids_of(banner.ordered_rows(prompts)) == ["p1", "p2", "p3"]
+
+
+def test_missing_none_and_unparseable_created_at_sort_last_in_input_order() -> None:
+    missing = prompt("e")
+    del missing["created_at"]
+    prompts = [
+        prompt("a", created=None),
+        prompt("b", created="not-a-date"),
+        prompt("c", created="2026-11-27T10:10:00+00:00"),
+        prompt("d", created="2026-11-27T10:00:00+00:00"),
+        missing,
+    ]
+    assert ids_of(banner.ordered_rows(prompts)) == ["d", "c", "a", "b", "e"]
+
+
+def test_naive_created_at_is_treated_as_utc_and_never_raises() -> None:
+    prompts = [
+        prompt("aware", created="2026-11-27T10:30:00+00:00"),
+        prompt("naive", created="2026-11-27T10:00:00"),
+    ]
+    assert ids_of(banner.ordered_rows(prompts)) == ["naive", "aware"]
+
+
+def test_offsets_and_z_suffix_are_compared_as_instants() -> None:
+    prompts = [
+        prompt("later", created="2026-11-27T10:30:00+00:00"),
+        prompt("earlier", created="2026-11-27T12:00:00+02:00"),  # 10:00 UTC
+        prompt("zulu", created="2026-11-27T09:59:00Z"),
+    ]
+    assert ids_of(banner.ordered_rows(prompts)) == ["zulu", "earlier", "later"]
+
+
+def test_equal_created_at_keeps_input_order() -> None:
+    same = "2026-11-27T10:00:00+00:00"
+    prompts = [prompt("y", created=same), prompt("x", created=same)]
+    assert ids_of(banner.ordered_rows(prompts)) == ["y", "x"]
+
+
+def test_row_fields() -> None:
+    [row] = banner.ordered_rows([prompt("p9", cmd="git push", tier=4, template="git push <x>")])
+    assert row.id == "p9"
+    assert row.command == "git push"
+    assert row.tier == "T4"
+    assert row.template == "git push <x>"
+    assert row.can_reuse is True
+    assert row.reuse_block_reason is None
+
+
+@pytest.mark.parametrize("tier", [None, "3", True, 3.5, -1, 99])
+def test_non_integer_or_out_of_range_tier_shows_t_question_mark(tier: object) -> None:
+    [row] = banner.ordered_rows([prompt(tier=tier)])
+    assert row.tier == "T?"
+
+
+@pytest.mark.parametrize("tier", [0, 4])
+def test_tier_bounds_are_inclusive(tier: int) -> None:
+    [row] = banner.ordered_rows([prompt(tier=tier)])
+    assert row.tier == f"T{tier}"
+
+
+def test_scope_warning_gates_reuse_and_is_the_reason() -> None:
+    [row] = banner.ordered_rows([prompt(template="cat <home_path>/x", warning="widened scope")])
+    assert row.can_reuse is False
+    assert row.reuse_block_reason == "widened scope"
+    assert row.scope_warning == "widened scope"
+
+
+def test_placeholder_without_scope_warning_still_gates_reuse() -> None:
+    [row] = banner.ordered_rows([prompt(template="cat <cwd_path>/x")])
+    assert row.can_reuse is False
+    assert row.reuse_block_reason == banner.PLACEHOLDER_NOTE
+
+
+def test_command_text_is_cleaned_of_control_and_bidi_characters() -> None:
+    [row] = banner.ordered_rows([prompt(cmd="echo a\nb‮")])
+    assert row.command == "echo a b"
+
+
+@pytest.mark.parametrize("bad_id", [None, "", 7])
+def test_rows_without_a_usable_id_are_skipped(bad_id: object) -> None:
+    broken = prompt()
+    broken["id"] = bad_id
+    assert banner.ordered_rows([broken, prompt("ok")]) == banner.ordered_rows([prompt("ok")])
+
+
+def test_duplicate_ids_keep_the_first_row() -> None:
+    first = prompt("dup", cmd="first")
+    second = prompt("dup", cmd="second")
+    [row] = banner.ordered_rows([first, second])
+    assert row.command == "first"
+
+
+@pytest.mark.parametrize("blank", ["  ", "\t\n"])
+def test_blank_scope_warning_is_not_stored_but_still_fails_closed(blank: str) -> None:
+    [row] = banner.ordered_rows([prompt(template="ls", warning=blank)])
+    assert row.scope_warning is None
+    assert row.can_reuse is False
+    assert row.reuse_block_reason == banner.SCOPE_WARNING_NOTE
+
+
+def test_scope_warning_field_holds_the_stripped_text() -> None:
+    [row] = banner.ordered_rows([prompt(template="ls", warning="  widened scope  ")])
+    assert row.scope_warning == "widened scope"
+    assert row.reuse_block_reason == "widened scope"
+
+
+# --- SlotTracker: slot stability, +N, unreachable/empty ------------------------------
+
+
+def snap(
+    prompts: list[dict[str, Any]],
+    status: Literal["ok", "unreachable"] = "ok",
+    total: int | None = None,
+) -> Snapshot:
+    return Snapshot(prompts=tuple(prompts), status=status, total=total)
+
+
+def at(minute: int, prompt_id: str, cmd: str = "ls") -> dict[str, Any]:
+    return prompt(prompt_id, created=f"2026-11-27T10:{minute:02d}:00+00:00", cmd=cmd)
+
+
+def slot_ids(view: banner.BannerView) -> list[str | None]:
+    return [row.id if row else None for row in view.slots]
+
+
+def test_first_update_fills_slots_oldest_first_with_overflow_counted() -> None:
+    tracker = banner.SlotTracker()
+    view = tracker.update(snap([at(10, "p3"), at(0, "p1"), at(5, "p2"), at(20, "p4")]))
+    assert slot_ids(view) == ["p1", "p2", "p3"]
+    assert view.more == 1
+
+
+def test_rows_keep_their_slot_when_an_older_prompt_appears_and_one_leaves() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2"), at(3, "p3")]))
+    view = tracker.update(snap([at(1, "p1"), at(0, "p0"), at(3, "p3")]))  # p2 left, p0 is older
+    assert slot_ids(view) == ["p1", "p0", "p3"]
+
+
+def test_new_prompts_fill_free_slots_oldest_created_first() -> None:
+    tracker = banner.SlotTracker()
+    assert slot_ids(tracker.update(snap([at(1, "p1")]))) == ["p1", None, None]
+    view = tracker.update(snap([at(30, "p5"), at(1, "p1"), at(20, "p4")]))
+    assert slot_ids(view) == ["p1", "p4", "p5"]
+
+
+def test_a_queued_row_takes_the_slot_that_frees_up() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2"), at(3, "p3"), at(4, "p4")]))
+    view = tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4")]))
+    assert slot_ids(view) == ["p4", "p2", "p3"]
+    assert view.more == 0
+
+
+def test_slot_shows_the_latest_data_for_its_row() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1", cmd="old")]))
+    view = tracker.update(snap([at(1, "p1", cmd="new")]))
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "new"
+
+
+@pytest.mark.parametrize(
+    ("row_count", "total", "expected_more"),
+    [
+        (3, 10, 7),  # server total beyond the 100-row cap
+        (5, 2, 2),  # total never below the rows actually received
+        (5, None, 2),  # total None falls back to len(rows)
+        (2, None, 0),
+        (2, 1, 0),
+        (3, 3, 0),
+        (0, None, 0),
+    ],
+)
+def test_more_counts_from_total_with_len_rows_fallback(
+    row_count: int, total: int | None, expected_more: int
+) -> None:
+    rows = [at(i, f"p{i}") for i in range(row_count)]
+    view = banner.SlotTracker().update(snap(rows, total=total))
+    assert view.more == expected_more
+
+
+def test_more_label_only_when_there_is_overflow() -> None:
+    tracker = banner.SlotTracker()
+    assert tracker.update(snap([at(1, "p1")])).more_label is None
+    view = tracker.update(snap([at(i, f"p{i}") for i in range(7)]))
+    assert view.more_label == "+4 more"
+
+
+def test_unreachable_keeps_last_known_rows_and_replaces_the_more_label() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")], total=2))
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))
+    assert view.unreachable is True
+    assert view.visible is True
+    assert slot_ids(view) == ["p1", "p2", None]
+    assert view.more_label == banner.UNREACHABLE_TEXT
+
+
+def test_unreachable_with_no_rows_stays_hidden() -> None:
+    view = banner.SlotTracker().update(snap([], status="unreachable"))
+    assert view.visible is False
+    assert view.unreachable is True
+
+
+def test_empty_queue_hides_and_the_next_prompt_starts_from_slot_zero() -> None:
+    tracker = banner.SlotTracker()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    empty = tracker.update(snap([]))
+    assert empty.visible is False
+    assert slot_ids(empty) == [None, None, None]
+    assert slot_ids(tracker.update(snap([at(3, "p3")]))) == ["p3", None, None]
+
+
+# --- ghost slots: a decided row lingers to show its outcome note ---------------------
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_settled_row_persists_across_a_poll_that_no_longer_lists_it() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1", cmd="first"), at(2, "p2")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2")]))  # p1 left /pending
+    assert slot_ids(view) == ["p1", "p2", None]
+    assert view.ghosts == frozenset({"p1"})
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "first"  # last-known data
+
+
+def test_a_ghost_frees_its_slot_after_note_seconds() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now = 100.0 + banner.NOTE_SECONDS  # exactly NOTE_SECONDS since settle
+    view = tracker.update(snap([at(2, "p2")]))
+    assert slot_ids(view) == [None, "p2", None]
+    assert view.ghosts == frozenset()
+
+
+def test_a_ghost_blocks_reuse_of_its_slot_and_new_rows_overflow_to_more() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4"), at(5, "p5")]))
+    assert slot_ids(view) == ["p1", "p2", "p3"]  # p4 may not take the ghost's slot
+    assert view.more == 2  # p4 and p5
+    clock.now += banner.NOTE_SECONDS
+    assert slot_ids(tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4")]))) == [
+        "p4",
+        "p2",
+        "p3",
+    ]
+
+
+def test_a_settled_row_that_is_still_listed_uses_fresh_data_and_stays_a_ghost() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1", cmd="old")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([at(1, "p1", cmd="new")]))
+    assert view.ghosts == frozenset({"p1"})
+    assert view.slots[0] is not None
+    assert view.slots[0].command == "new"
+
+
+def test_the_last_ghost_keeps_the_banner_visible_until_it_expires() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1")]))
+    tracker.settle("p1")
+    assert tracker.update(snap([])).visible is True
+    clock.now += banner.NOTE_SECONDS
+    assert tracker.update(snap([])).visible is False
+
+
+def test_settling_an_unknown_id_is_ignored() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1")]))
+    tracker.settle("nope")
+    assert tracker.update(snap([at(1, "p1")])).ghosts == frozenset()
+
+
+def test_settling_twice_does_not_extend_the_ghost_deadline() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now = 100.0 + banner.NOTE_SECONDS - 1
+    tracker.settle("p1")  # must not restart the timer
+    clock.now = 100.0 + banner.NOTE_SECONDS
+    view = tracker.update(snap([at(2, "p2")]))
+    assert slot_ids(view) == [None, "p2", None]
+    assert view.ghosts == frozenset()
+
+
+def test_settling_a_queued_row_that_has_no_slot_is_ignored() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    rows = [at(1, "p1"), at(2, "p2"), at(3, "p3"), at(4, "p4")]
+    tracker.update(snap(rows))  # p4 is queued under +N
+    tracker.settle("p4")
+    view = tracker.update(snap(rows))
+    assert view.ghosts == frozenset()
+    assert slot_ids(view) == ["p1", "p2", "p3"]
+    assert view.more == 1  # still queued, not hidden
+
+
+def test_settling_an_already_hidden_id_is_a_no_op() -> None:
+    _clock, tracker = _expired_ghost()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))  # p1 is hidden now
+    tracker.settle("p1")
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    assert view.ghosts == frozenset()
+    assert slot_ids(view) == [None, "p2", None]
+
+
+def test_more_does_not_count_a_hidden_id_that_is_still_listed() -> None:
+    _clock, tracker = _expired_ghost()
+    stale = [at(1, "p1"), at(2, "p2"), at(3, "p3"), at(4, "p4"), at(5, "p5")]
+    view = tracker.update(snap(stale, total=5))  # p1 is hidden: 4 eligible rows
+    assert slot_ids(view) == ["p3", "p2", "p4"]
+    assert view.more == 1  # p5 only; without the hidden-id correction this would be 2
+
+
+def test_an_expired_ghost_listed_in_a_later_ok_poll_stays_hidden() -> None:
+    clock, tracker = _expired_ghost()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))  # expiry is processed here
+    clock.now += 60.0
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    assert slot_ids(view) == [None, "p2", None]
+    assert view.ghosts == frozenset()
+
+
+# --- settled ids: an expired ghost must not come back from a stale poll ---------------
+
+
+def _expired_ghost() -> tuple[FakeClock, banner.SlotTracker]:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    clock.now = 100.0 + banner.NOTE_SECONDS
+    return clock, tracker
+
+
+def test_after_expiry_a_stale_ok_snapshot_still_listing_the_id_does_not_bring_it_back() -> None:
+    _clock, tracker = _expired_ghost()
+    stale = snap([at(1, "p1"), at(2, "p2")])
+    assert slot_ids(tracker.update(stale)) == [None, "p2", None]
+    assert slot_ids(tracker.update(stale)) == [None, "p2", None]  # and it stays hidden
+
+
+def test_after_expiry_an_unreachable_snapshot_listing_the_id_does_not_bring_it_back() -> None:
+    _clock, tracker = _expired_ghost()
+    view = tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))
+    assert slot_ids(view) == [None, "p2", None]
+
+
+def test_an_ok_snapshot_that_omits_the_id_makes_the_tracker_forget_it() -> None:
+    _clock, tracker = _expired_ghost()
+    tracker.update(snap([at(1, "p1"), at(2, "p2")], status="unreachable"))  # still hidden
+    assert slot_ids(tracker.update(snap([at(2, "p2")]))) == [None, "p2", None]  # forgotten here
+    assert slot_ids(tracker.update(snap([at(1, "p1"), at(2, "p2")]))) == ["p1", "p2", None]
+
+
+# --- approve URL, request body, transport --------------------------------------------
+
+PENDING_URL = "http://127.0.0.1:4111/pending"
+POST_URL = "http://127.0.0.1:4111/approve_pending"
+
+
+@pytest.mark.parametrize(
+    ("pending", "expected"),
+    [
+        (PENDING_URL, POST_URL),
+        ("https://host.example:8443/some/path?x=1", "https://host.example:8443/approve_pending"),
+        ("http://user:pw@127.0.0.1:4111/pending", POST_URL),
+        ("http://[::1]:4111/pending", "http://[::1]:4111/approve_pending"),
+        ("http://localhost/pending", "http://localhost/approve_pending"),
+    ],
+)
+def test_approve_url_is_scheme_host_port_plus_the_approve_path(pending: str, expected: str) -> None:
+    assert banner.approve_url(pending) == expected
+
+
+@pytest.mark.parametrize(
+    "pending",
+    ["127.0.0.1:4111/pending", "http:///x", "ftp://h/x", "http://user@/x", "http://:80/pending"],
+)
+def test_approve_url_rejects_non_http_schemes_and_hostless_urls(pending: str) -> None:
+    with pytest.raises(ValueError, match="unsupported URL scheme|URL has no host"):
+        banner.approve_url(pending)
+
+
+def test_approve_url_lowercases_the_scheme() -> None:
+    result = banner.approve_url("HTTP://H:1/pending")
+    assert result == "http://H:1/approve_pending"
+    assert result.startswith("http://")
+
+
+def test_once_request_has_no_promotion_tier() -> None:
+    assert banner.build_request("p1", "approve_once") == {
+        "prompt_id": "p1",
+        "decision": "approve_once",
+        "approver_agent_id": "primary",
+        "reason": "banner:once",
+    }
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("approve_template", "banner:template"), ("approve_template_global", "banner:global")],
+)
+def test_template_requests_promote_to_tier_2(decision: str, reason: str) -> None:
+    body = banner.build_request("p1", decision)
+    assert body["promote_to_tier"] == 2
+    assert body["reason"] == reason
+    assert body["approver_agent_id"] == "primary"
+
+
+def test_deny_request_has_no_promotion_tier() -> None:
+    body = banner.build_request("p1", "deny")
+    assert "promote_to_tier" not in body
+    assert body["reason"] == "banner:deny"
+
+
+class _FakeResponse:
+    """Serves `body` through read1; `fail` is raised by read1 instead; records close()."""
+
+    def __init__(self, status: int = 200, body: bytes = b"", fail: Exception | None = None) -> None:
+        self.status = status
+        self._body = body
+        self._pos = 0
+        self._fail = fail
+        self.closed = False
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self.close()
+        return False
+
+    def close(self) -> None:
+        self.closed = True
+
+    def read1(self, size: int = -1) -> bytes:
+        if self._fail is not None:
+            raise self._fail
+        end = len(self._body) if size < 0 else self._pos + size
+        chunk = self._body[self._pos : end]
+        self._pos += len(chunk)
+        return chunk
+
+
+class _RecordingBody(io.BytesIO):
+    """An HTTPError body that remembers whether close() was called."""
+
+    def __init__(self, body: bytes) -> None:
+        super().__init__(body)
+        self.close_called = False
+
+    def close(self) -> None:
+        self.close_called = True
+        super().close()
+
+
+class _DripResponse:
+    """Yields one byte per read1 and advances the fake clock by one second each time."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        self.status = 200
+        self.clock = clock
+        self.reads = 0
+
+    def __enter__(self) -> _DripResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def read1(self, size: int = -1) -> bytes:
+        self.reads += 1
+        self.clock.now += 1.0
+        return b"x"
+
+
+class FakeOpener:
+    """Stands in for the proxy-free opener: records (request, timeout) and returns or raises."""
+
+    def __init__(self, response: Any = None, raises: Exception | None = None) -> None:
+        self.response = response
+        self.raises = raises
+        self.calls: list[tuple[Any, float]] = []
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        self.calls.append((request, timeout))
+        if self.raises is not None:
+            raise self.raises
+        return self.response
+
+
+def test_post_json_posts_json_and_returns_status_and_body() -> None:
+    opener = FakeOpener(_FakeResponse(200, b'{"applied": true}'))
+    result = banner.post_json(POST_URL, b'{"a": 1}', 5.0, opener=opener, clock=FakeClock())
+    assert result == (200, b'{"applied": true}')
+    [(request, timeout)] = opener.calls
+    assert request.full_url == POST_URL
+    assert request.get_method() == "POST"
+    assert request.data == b'{"a": 1}'
+    assert request.get_header("Content-type") == "application/json"
+    assert timeout == 5.0
+
+
+def test_post_json_closes_the_success_response() -> None:
+    response = _FakeResponse(200, b"ok")
+    banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+    assert response.closed is True
+
+
+def test_post_json_returns_the_error_status_and_body_of_an_http_error() -> None:
+    body = _RecordingBody(b'{"detail": "no way"}')
+    error = urllib.error.HTTPError(POST_URL, 403, "Forbidden", {}, body)
+    opener = FakeOpener(raises=error)
+    result = banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
+    assert result == (403, b'{"detail": "no way"}')
+    assert body.close_called is True
+
+
+def test_post_json_lets_connection_errors_propagate() -> None:
+    opener = FakeOpener(raises=urllib.error.URLError("refused"))
+    with pytest.raises(OSError, match="refused"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
+
+
+def test_post_json_rejects_non_http_schemes() -> None:
+    with pytest.raises(ValueError, match="unsupported URL scheme"):
+        banner.post_json("file:///etc/passwd", b"{}", 5.0)
+
+
+def test_default_opener_has_no_proxy_handler_so_environment_proxies_are_ignored() -> None:
+    # build_opener drops the environment-reading default ProxyHandler, and an empty
+    # ProxyHandler registers nothing, so no ProxyHandler is left in the opener.
+    handlers = banner._PROXY_FREE_OPENER.handlers
+    assert not any(isinstance(handler, urllib.request.ProxyHandler) for handler in handlers)
+
+
+def test_success_body_over_the_cap_raises_value_error() -> None:
+    oversize = _FakeResponse(200, b"x" * (banner.MAX_BODY_BYTES + 1))
+    with pytest.raises(ValueError, match="response too large"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(oversize), clock=FakeClock())
+
+
+def test_success_body_exactly_at_the_cap_is_accepted() -> None:
+    exact = _FakeResponse(200, b"x" * banner.MAX_BODY_BYTES)
+    status, body = banner.post_json(
+        POST_URL, b"{}", 5.0, opener=FakeOpener(exact), clock=FakeClock()
+    )
+    assert status == 200
+    assert len(body) == banner.MAX_BODY_BYTES
+
+
+def test_http_error_body_over_the_cap_raises_value_error() -> None:
+    body = _RecordingBody(b"x" * (banner.MAX_BODY_BYTES + 1))
+    error = urllib.error.HTTPError(POST_URL, 500, "Internal", {}, body)
+    with pytest.raises(ValueError, match="response too large"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(raises=error), clock=FakeClock())
+    assert body.close_called is True
+
+
+def test_read_failure_still_closes_the_response() -> None:
+    response = _FakeResponse(200, fail=OSError("connection reset"))
+    with pytest.raises(OSError, match="connection reset"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+    assert response.closed is True
+
+
+def test_http_exception_on_open_is_mapped_to_oserror() -> None:
+    opener = FakeOpener(raises=http.client.BadStatusLine("garbage"))
+    with pytest.raises(OSError, match="HTTP protocol error") as info:
+        banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
+    assert isinstance(info.value.__cause__, http.client.HTTPException)
+
+
+def test_http_exception_while_reading_is_mapped_to_oserror() -> None:
+    response = _FakeResponse(200, fail=http.client.IncompleteRead(b"", 10))
+    with pytest.raises(OSError, match="HTTP protocol error") as info:
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+    assert isinstance(info.value.__cause__, http.client.HTTPException)
+
+
+def test_deadline_bounds_a_slow_drip_body() -> None:
+    clock = FakeClock()  # starts at 100.0; the 5 s deadline is 105.0
+    drip = _DripResponse(clock)
+    with pytest.raises(OSError, match="timed out"):
+        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(drip), clock=clock)
+    assert drip.reads == 5
+
+
+# --- approve client outcomes (fake HTTP) ---------------------------------------------
+
+O = banner.Outcome  # noqa: E741,N817  (short alias keeps the parametrize tables readable)
+
+
+class FakeSend:
+    """Stands in for post_json: records calls, replies with a status/body or raises."""
+
+    def __init__(
+        self, status: int = 200, payload: Any = None, raises: Exception | None = None
+    ) -> None:
+        self.status = status
+        self.body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.raises = raises
+        self.calls: list[tuple[str, bytes, float]] = []
+
+    def __call__(self, url: str, body: bytes, timeout: float) -> tuple[int, bytes]:
+        self.calls.append((url, body, timeout))
+        if self.raises is not None:
+            raise self.raises
+        return self.status, self.body
+
+
+def run(decision: str, send: FakeSend) -> banner.ApproveResult:
+    return banner.approve(POST_URL, "p1", decision, send=send)
+
+
+APPLIED_BODY = {"applied": True, "approve_token": "SECRET", "template_promoted": False}
+PROMOTED_BODY = {"applied": True, "approve_token": "SECRET", "template_promoted": True}
+
+
+@pytest.mark.parametrize("decision", ["approve_once", "deny"])
+def test_applied_for_once_and_deny(decision: str) -> None:
+    assert run(decision, FakeSend(200, APPLIED_BODY)) == banner.ApproveResult(O.APPLIED)
+
+
+@pytest.mark.parametrize("decision", ["approve_template", "approve_template_global"])
+def test_applied_for_template_decisions_when_promoted(decision: str) -> None:
+    assert run(decision, FakeSend(200, PROMOTED_BODY)) == banner.ApproveResult(O.APPLIED)
+
+
+@pytest.mark.parametrize("decision", ["approve_template", "approve_template_global"])
+def test_downgraded_when_the_template_was_not_promoted(decision: str) -> None:
+    body = {**APPLIED_BODY, "scope_warning": "template has <abs_path>"}
+    result = run(decision, FakeSend(200, body))
+    assert result == banner.ApproveResult(O.DOWNGRADED, "template has <abs_path>")
+
+
+def test_downgraded_without_a_scope_warning_has_no_note() -> None:
+    assert run("approve_template", FakeSend(200, APPLIED_BODY)) == banner.ApproveResult(
+        O.DOWNGRADED
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (404, {"detail": "Prompt not found"}),
+        (409, {"detail": "already consumed or expired"}),
+        (200, {"applied": False, "approve_token": None, "template_promoted": False}),
+    ],
+)
+def test_gone_for_404_409_and_200_applied_false(status: int, payload: Any) -> None:
+    assert run("deny", FakeSend(status, payload)).outcome is O.GONE
+
+
+def test_refused_on_403_carries_the_server_detail() -> None:
+    result = run("approve_once", FakeSend(403, {"detail": "approver not allowed"}))
+    assert result == banner.ApproveResult(O.REFUSED, "approver not allowed")
+
+
+def test_refused_without_a_json_body_has_no_detail() -> None:
+    assert run("approve_once", FakeSend(403, b"<html>")) == banner.ApproveResult(O.REFUSED)
+
+
+def test_error_400_carries_the_json_detail() -> None:
+    result = run("approve_template", FakeSend(400, {"detail": "promote_to_tier must be 3"}))
+    assert result == banner.ApproveResult(O.ERROR, "promote_to_tier must be 3")
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (422, {"detail": [{"loc": ["body"], "msg": "bad"}]}),  # list detail is not shown
+        (500, {"error": "boom"}),
+        (503, b"upstream down"),
+        (201, {"applied": True}),
+        (200, b"<html>not json</html>"),
+        (200, ["not", "an", "object"]),
+        (200, {"applied": "yes"}),
+        (200, {"approve_token": None}),
+    ],
+)
+def test_error_for_everything_else(status: int, payload: Any) -> None:
+    result = run("approve_once", FakeSend(status, payload))
+    assert result == banner.ApproveResult(O.ERROR)
+
+
+def test_error_when_a_template_decision_reports_no_template_promoted_flag() -> None:
+    assert run("approve_template", FakeSend(200, {"applied": True})).outcome is O.ERROR
+
+
+def test_error_when_template_promoted_is_not_a_bool() -> None:
+    body = {"applied": True, "template_promoted": "yes"}
+    assert run("approve_template", FakeSend(200, body)).outcome is O.ERROR
+
+
+@pytest.mark.parametrize(
+    ("failure", "detail"),
+    [
+        (TimeoutError("secret-host timed out"), "timed out"),
+        (OSError("timed out"), "timed out"),
+        (urllib.error.URLError("refused by 10.0.0.9"), "unreachable"),
+        (OSError("HTTP protocol error: BadStatusLine('x')"), "unreachable"),
+        (http.client.IncompleteRead(b""), "unreachable"),
+        (ValueError("unsupported URL scheme"), "bad response"),
+    ],
+)
+def test_error_when_the_request_itself_fails_has_a_fixed_detail(
+    failure: Exception, detail: str
+) -> None:
+    result = run("approve_once", FakeSend(raises=failure))
+    assert result == banner.ApproveResult(O.ERROR, detail)
+
+
+def test_transport_failure_log_has_the_exception_type_and_no_body_or_token(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    send = FakeSend(200, APPLIED_BODY, raises=urllib.error.URLError("refused"))
+    run("approve_once", send)
+    err = capsys.readouterr().err
+    assert "URLError" in err
+    assert "SECRET" not in err
+    assert "approve_token" not in err
+    assert err.startswith("shell-runner-banner: ")
+
+
+def test_success_path_logs_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    run("approve_once", FakeSend(200, APPLIED_BODY))
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("raw", [b"\xff\xfe", b"[" * 100000, b"null", b"", b'"str"', b"[1]"])
+def test_error_for_undecodable_or_non_object_200_bodies(raw: bytes) -> None:
+    assert run("approve_once", FakeSend(200, raw)) == banner.ApproveResult(O.ERROR)
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"), [(403, O.REFUSED), (404, O.GONE), (409, O.GONE), (400, O.ERROR)]
+)
+@pytest.mark.parametrize("raw", [b"null", b"[1]", b'"detail"', b"\xff\xfe"])
+def test_non_dict_error_bodies_give_the_outcome_without_detail(
+    status: int, outcome: banner.Outcome, raw: bytes
+) -> None:
+    assert run("approve_once", FakeSend(status, raw)) == banner.ApproveResult(outcome)
+
+
+def test_detail_is_truncated_and_control_characters_are_removed() -> None:
+    result = run("approve_once", FakeSend(403, {"detail": "a\x00b\x1b[31m" + "x" * 500}))
+    assert result.detail is not None
+    assert len(result.detail) <= banner.DETAIL_LIMIT + 1
+    assert result.detail.endswith("…")
+    assert "\x00" not in result.detail
+    assert "\x1b" not in result.detail
+
+
+def test_approve_result_is_frozen() -> None:
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        banner.ApproveResult(O.APPLIED).outcome = O.ERROR  # type: ignore[misc]
+
+
+def test_request_goes_to_the_url_with_the_built_body_and_the_five_second_timeout() -> None:
+    send = FakeSend(200, PROMOTED_BODY)
+    run("approve_template_global", send)
+    [(url, body, timeout)] = send.calls
+    assert url == POST_URL
+    assert body == json.dumps(banner.build_request("p1", "approve_template_global")).encode()
+    assert timeout == 5.0
+
+
+def test_never_retries() -> None:
+    send = FakeSend(500, {"error": "boom"})
+    run("approve_once", send)
+    assert len(send.calls) == 1
+
+
+def test_unknown_decision_is_a_programming_error_and_sends_nothing() -> None:
+    send = FakeSend(200, APPLIED_BODY)
+    with pytest.raises(ValueError, match="unknown decision"):
+        banner.approve(POST_URL, "p1", "approve_verb", send=send)
+    assert send.calls == []
+
+
+def test_unexpected_responses_are_logged_without_the_response_body(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run("approve_once", FakeSend(500, {"approve_token": "SECRET"}))
+    err = capsys.readouterr().err
+    assert err.startswith("shell-runner-banner: ")
+    assert "500" in err
+    assert "SECRET" not in err
+
+
+def test_log_escapes_newlines_so_input_cannot_forge_journal_lines(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    banner.log("a\nshell-runner-banner: forged")
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+@pytest.mark.parametrize(
+    ("result", "text"),
+    [
+        (banner.ApproveResult(O.APPLIED), "✓"),
+        (banner.ApproveResult(O.GONE), "gone"),
+        (banner.ApproveResult(O.REFUSED, "approver not allowed"), "approver not allowed"),
+        (banner.ApproveResult(O.REFUSED), "refused"),
+        (banner.ApproveResult(O.ERROR, "promote_to_tier must be 3"), "promote_to_tier must be 3"),
+        (banner.ApproveResult(O.ERROR), "error"),
+        (
+            banner.ApproveResult(O.DOWNGRADED, "template has <abs_path>"),
+            "approved once: template has <abs_path>",
+        ),
+        (banner.ApproveResult(O.DOWNGRADED), "approved once, template not saved"),
+        (banner.ApproveResult(O.DOWNGRADED, ""), "approved once, template not saved"),
+    ],
+)
+def test_result_note_text(result: banner.ApproveResult, text: str) -> None:
+    assert banner.result_note(result) == text
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "approve_template downgraded to a one-shot approval: has <abs_path>",
+        "  APPROVE_TEMPLATE Downgraded To A One-Shot Approval:   has <abs_path>  ",
+    ],
+)
+def test_downgrade_note_strips_the_server_prefix(detail: str) -> None:
+    result = banner.ApproveResult(O.DOWNGRADED, detail)
+    assert banner.result_note(result) == "approved once: has <abs_path>"
+
+
+def test_downgrade_note_with_only_the_prefix_has_no_reason() -> None:
+    detail = "approve_template downgraded to a one-shot approval:"
+    result = banner.ApproveResult(O.DOWNGRADED, detail)
+    assert banner.result_note(result) == "approved once, template not saved"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        banner.ApproveResult(O.REFUSED, "r" * 300),
+        banner.ApproveResult(O.ERROR, "e" * 300),
+        banner.ApproveResult(O.DOWNGRADED, "d" * 300),
+    ],
+)
+def test_result_note_is_capped_to_the_note_limit(result: banner.ApproveResult) -> None:
+    note = banner.result_note(result)
+    assert banner.NOTE_LIMIT == 80
+    assert len(note) == banner.NOTE_LIMIT
+    assert note.endswith("…")
+
+
+def test_result_note_leaves_short_notes_alone() -> None:
+    assert banner.result_note(banner.ApproveResult(O.REFUSED, "r" * 80)) == "r" * 80
+
+
+def test_only_applied_downgraded_and_gone_settle_a_row() -> None:
+    assert frozenset({O.APPLIED, O.DOWNGRADED, O.GONE}) == banner.SETTLING_OUTCOMES
+    assert O.REFUSED not in banner.SETTLING_OUTCOMES
+    assert O.ERROR not in banner.SETTLING_OUTCOMES
+
+
+# --- module guards ---------------------------------------------------------------------
+
+
+def _banner_tree() -> ast.Module:
+    return ast.parse(Path(banner.__file__).read_text())
+
+
+def test_banner_module_imports_no_gi_anywhere() -> None:
+    for node in ast.walk(_banner_tree()):
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] != "gi" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert (node.module or "").split(".")[0] != "gi"
+
+
+def test_banner_module_imports_only_stdlib_and_the_notifier() -> None:
+    for node in ast.walk(_banner_tree()):
+        if isinstance(node, ast.Import):
+            assert {alias.name.split(".")[0] for alias in node.names} <= sys.stdlib_module_names
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0
+            assert node.module
+            if node.module.split(".")[0] == "shell_runner":
+                assert node.module == "shell_runner.notifier"
+            else:
+                assert node.module.split(".")[0] in sys.stdlib_module_names
+
+
+def test_importing_banner_does_not_load_the_normalizer() -> None:
+    src = str(Path(banner.__file__).resolve().parents[1])
+    code = (
+        "import sys; import shell_runner.banner; "
+        "assert 'shell_runner.normalizer' not in sys.modules, sorted(sys.modules)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env={"PYTHONPATH": src},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
