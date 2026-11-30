@@ -26,10 +26,28 @@ def test_gui_module_never_calls_the_approve_endpoint(name: str) -> None:
     assert "shell=True" not in source
 
 
+def _defined_functions(path: Path) -> dict[str, ast.FunctionDef]:
+    tree = ast.parse(path.read_text())
+    return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+
 def test_banner_is_the_module_that_holds_the_approve_call() -> None:
-    source = (SRC / "banner.py").read_text()
-    assert "approve_pending" in source
+    path = SRC / "banner.py"
+    source = path.read_text()
     assert "shell=True" not in source
+    functions = _defined_functions(path)
+    # The endpoint path, the URL built from it and the call that sends the decision
+    # must all live in banner.py, not merely the path constant.
+    assert banner.APPROVE_PATH == "/approve_pending"
+    assert {"approve_url", "post_json", "approve"} <= functions.keys()
+    used_in_url = {n.id for n in ast.walk(functions["approve_url"]) if isinstance(n, ast.Name)}
+    assert "APPROVE_PATH" in used_in_url
+    sends = [
+        n
+        for n in ast.walk(functions["approve"])
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "send"
+    ]
+    assert sends, "approve() must perform the send itself"
 
 
 def _imports_gi(node: ast.AST) -> bool:

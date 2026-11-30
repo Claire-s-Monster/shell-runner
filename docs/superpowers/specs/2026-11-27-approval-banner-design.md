@@ -67,7 +67,7 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
   - `APPLIED`: ✓ (ghost).
   - `GONE`: "gone" (ghost).
   - `REFUSED` / `ERROR`: reason in red, buttons re-enabled.
-- **Templ. / Glob.:** opens a small dialog transient for the banner showing the full command, `normalized_template`, "→ T2", and for Glob. "applies in every project". Buttons: Confirm / Cancel.
+- **Templ. / Glob.:** opens a small dialog transient for the banner showing the full command, `normalized_template`, "→ T2", for Templ. the prompt's agent, and for Glob. "applies in every project and to every agent" (a global template is not scoped to the prompt's agent). Buttons: Confirm / Cancel.
   - If the prompt resolves elsewhere while the dialog is open, the next poll closes it with "resolved elsewhere".
   - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for the 10 s ghost linger.
 - **Session label:** each row starts with a plain-text label `<cwd basename> · <agent_id>` built from the prompt's `cwd` and `agent_id` (a UUID-shaped agent_id shows its first 8 characters; a missing part is left out; the whole label is cut to 28 characters). The server exposes no session id, so this is the closest identification of where a prompt came from.

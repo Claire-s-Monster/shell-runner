@@ -978,6 +978,112 @@ def test_blank_slots_and_hide_stop_pans_and_reset_the_scroll(
     assert ban.slots[0].scroller.adjustment.value == 0
 
 
+def test_a_slot_reused_by_another_prompt_stops_its_pan_and_resets_the_scroll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    slot = ban.slots[0]
+    callback, argv = slot.events.handlers["enter-notify-event"]
+    callback(slot.events, None, *argv)
+    slot.scroller.adjustment.value = 9.0
+    ban.view = _full_view(_row("p2"))  # p1 left and p2 took the slot in the same update
+    ban._render()
+    assert slot.pan_timer is None
+    assert ban.glib.timeouts == {}
+    assert slot.scroller.adjustment.value == 0
+    assert slot.row_id == "p2"
+
+
+def test_a_failed_strut_write_is_retried_on_the_next_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, strut_calls = _make_banner(monkeypatch, allocated=94)
+    results = iter([False, True])
+    monkeypatch.setattr(
+        banner_ui, "set_strut", lambda x, v: strut_calls.append(("set", x, v)) or next(results)
+    )
+    ban.view = _view(True)
+    ban._render()
+    assert ban.strut_height == 0  # not cached: the write did not land
+    ban._on_allocate(None, SimpleNamespace(height=94))
+    assert ban.strut_height == 94
+    assert len(strut_calls) == 2
+
+
+def test_a_raising_strut_write_is_logged_and_not_cached(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch, allocated=94)
+
+    def boom(_xid: int, _values: tuple[int, ...]) -> bool:
+        raise RuntimeError("x gone")
+
+    monkeypatch.setattr(banner_ui, "set_strut", boom)
+    ban.view = _view(True)
+    ban._render()
+    assert ban.strut_height == 0
+    assert "writing the strut failed" in capsys.readouterr().err
+
+
+def test_hiding_still_hides_when_the_strut_clear_raises_or_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ban, window, _calls = _make_banner(monkeypatch)
+    ban.view = _view(True)
+    ban._render()
+
+    def boom(_xid: int) -> bool:
+        raise RuntimeError("x gone")
+
+    monkeypatch.setattr(banner_ui, "clear_strut", boom)
+    ban.view = _view(False)
+    ban._render()
+    assert not ban.shown
+    assert window.calls[-1] == "hide"
+    assert "clearing the strut failed" in capsys.readouterr().err
+    ban.view = _view(True)
+    ban._render()
+    monkeypatch.setattr(banner_ui, "clear_strut", lambda _xid: False)
+    ban.view = _view(False)
+    ban._render()
+    assert not ban.shown
+    assert "could not clear the strut" in capsys.readouterr().err
+
+
+def test_a_monitor_layout_change_moves_the_banner_and_rewrites_the_strut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, window, strut_calls = _make_banner(monkeypatch, allocated=94)
+    ban.view = _view(True)
+    ban._render()
+    geometry = SimpleNamespace(x=1920, width=1280, y=24)
+    monitor = SimpleNamespace(get_geometry=lambda: geometry)
+    ban.gdk.Display.get_default.return_value = SimpleNamespace(
+        get_primary_monitor=lambda: monitor, get_monitor=lambda _i: monitor
+    )
+    ban._on_monitors_changed()
+    assert ban.geo == (2240, 640, 24)
+    assert window.placed[-1] == ("move", 2240, 24)
+    assert strut_calls[-1] == ("set", 42, banner_ui.strut_partial(2240, 640, 24 + 94))
+
+
+def test_a_monitor_layout_change_while_hidden_does_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, window, strut_calls = _make_banner(monkeypatch)
+    ban._on_monitors_changed()
+    assert window.placed == []
+    assert strut_calls == []
+
+
+def test_the_banner_follows_monitor_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    screen = ban.gdk.Screen.get_default.return_value
+    screen.connect.assert_called_once_with("monitors-changed", ban._on_monitors_changed)
+
+
 def test_slots_grow_shrink_and_reset_on_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
     ban, _window, _calls = _make_banner(monkeypatch)
     ban.notes = {"p1": ("n1", False), "p2": ("n2", False)}
@@ -1389,6 +1495,14 @@ def test_the_worker_never_touches_a_widget(monkeypatch: pytest.MonkeyPatch) -> N
         object.__setattr__(self, name, value)
 
     monkeypatch.setattr(FakeWidget, "__setattr__", spy_set, raising=False)
+
+    def spy_get(self: Any, name: str) -> Any:
+        if not name.startswith("__"):  # plain attribute reads count too
+            touched.append(threading.current_thread())
+        return object.__getattribute__(self, name)
+
+    for cls in (FakeWidget, FakeDialog):
+        monkeypatch.setattr(cls, "__getattribute__", spy_get, raising=False)
     _fake_approve(monkeypatch, APPLIED)
     _click(ban, 0, banner.APPROVE_ONCE)
     _drain_one(ban)
@@ -1601,11 +1715,18 @@ def test_the_global_dialog_warns_and_cancel_sends_nothing(
     ban, dialogs = _live(monkeypatch, _prompt("p1"))
     calls = _fake_approve(monkeypatch, APPLIED)
     _click(ban, 0, banner.APPROVE_GLOBAL)
-    assert "Applies in every project" in dialogs[0].texts()
+    assert "Applies in every project and to every agent" in dialogs[0].texts()
     dialogs[0].response(ban.gtk.ResponseType.CANCEL)
     assert calls == []
     assert ban.glib.idle.empty()
     assert ban.dialog is None
+
+
+def test_the_scoped_dialog_names_the_prompts_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = "agent-7"
+    ban, dialogs = _live(monkeypatch, {**_prompt("p1"), "agent_id": agent})
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    assert f"Agent: {agent}" in dialogs[0].texts()
 
 
 def test_only_one_dialog_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1636,6 +1757,34 @@ def test_a_prompt_resolved_elsewhere_closes_the_dialog_once_after_a_delay(
     assert dialog.destroyed
     assert ban.dialog_timer is None
     assert calls == []  # closing counts as Cancel
+
+
+def test_a_prompt_missing_from_a_capped_page_does_not_close_the_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    capped = notifier.Snapshot(prompts=(_prompt("p2"),), status="ok", total=5)
+    ban._apply(capped)
+    assert ban.glib.timeouts == {}  # no close timer: p1 may still be pending
+    assert ban.dialog is dialogs[0]
+    assert "may still be pending" in ban.dialog_note.text
+    assert not ban.dialog_confirm.sensitive
+
+
+def test_a_prompt_that_reappears_cancels_the_pending_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    _click(ban, 0, banner.APPROVE_TEMPLATE)
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p2"),), status="ok"))
+    assert len(ban.glib.timeouts) == 1
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p1"), _prompt("p2")), status="ok"))
+    assert ban.glib.timeouts == {}
+    assert ban.dialog_timer is None
+    assert ban.dialog is dialogs[0]
+    assert ban.dialog_confirm.sensitive
+    assert ban.dialog_note.text == ""
 
 
 def test_closing_a_dialog_removes_its_timer(monkeypatch: pytest.MonkeyPatch) -> None:
