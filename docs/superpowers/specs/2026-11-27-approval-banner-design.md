@@ -1,6 +1,6 @@
 # Desktop approval banner — design
 
-> Amended 2026-11-27 during plan review: ghost slots (a decided row lingers for 5 s showing its note; see Data flow and the "+N more" formula).
+> Amended 2026-11-27 during plan review: ghost slots (a decided row lingers for 10 s showing its note; see Data flow and the "+N more" formula).
 
 **Date:** 2026-11-27
 **Status:** approved in brainstorm, pending spec review
@@ -50,7 +50,7 @@ Separate process with its own systemd user unit (crash-isolated from the tray).
 
 - `main()`: `Notifier(fetch=http_fetch(url), on_update=...)` on the existing `run_loop` thread (3 s interval, backoff to 60 s). Updates are marshalled to GTK with `GLib.idle_add`. Approve calls run off the GTK thread.
 - **CLI:** own argparse parser (prog `shell-runner-banner`) with `--url` (default `notifier.DEFAULT_PENDING_URL`), `--ui-url` (default `notifier.DEFAULT_UI_URL`) and `--interval` (default the notifier's 3 s); it does not reuse `notifier.parse_args`, which is tray-specific.
-- **Window:** type hint `DOCK`, top edge, full width, window and strut always sized for 3 rows while visible, even when 1-2 prompts are pending (unused slots are blank), so maximized windows reflow only when the banner appears or hides. "+N more" sits at the right end of the third slot's line (or of the bottom slot area) and is shown only when N > 0. Strut reserved via `_NET_WM_STRUT_PARTIAL` set through `ctypes` on libX11 (no python-xlib).
+- **Window:** type hint `DOCK`, top edge, half the monitor width and centred (the strut spans only the banner), window and strut sized to the occupied rows: one row minimum, growing to three as prompts arrive and shrinking as they go (the strut follows the allocated height, so maximized windows reflow when the row count changes). The unreachable state never changes the row count. "+N more" sits at the right end of the third slot's line and is shown only when N > 0; that slot stays visible whenever N > 0. Strut reserved via `_NET_WM_STRUT_PARTIAL` set through `ctypes` on libX11 (no python-xlib).
   - Risk: unverified that this works on the target WM. Plan Task 1 is a throwaway spike to confirm before building on it.
 - "+N more" opens the Streamlit Pending_Prompts page (same URL the tray's Open item uses, default `:8511/Pending_Prompts`). The tray has no remote-control channel, so the banner cannot open the tray menu.
 
@@ -63,13 +63,14 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
 - Poll → view model → render.
 - Rows keep their slot (keyed by `row["id"]`) while pending; new prompts fill free slots, oldest `created_at` first (banner.py re-sorts; `Snapshot.prompts` arrives sorted by `expires_at`). Buttons never shift under the cursor.
 - **Once / Deny:** one click; row buttons disable and show "…".
-  - After a non-error outcome the row lingers as a **ghost** for `NOTE_SECONDS` (5 s) showing its note, with its buttons disabled, even after the prompt has left /pending. Ghosts occupy their slot (new prompts take other free slots or go to "+N more"); when the 5 s end the slot frees. Once a ghost has expired its id stays hidden until an ok snapshot no longer lists it, so a stale poll cannot bring the row back.
+  - After a non-error outcome the row lingers as a **ghost** for `NOTE_SECONDS` (10 s) showing its note, with its buttons disabled, even after the prompt has left /pending. Ghosts occupy their slot (new prompts take other free slots or go to "+N more"); when the 10 s end the slot frees. Once a ghost has expired its id stays hidden until an ok snapshot no longer lists it, so a stale poll cannot bring the row back.
   - `APPLIED`: ✓ (ghost).
   - `GONE`: "gone" (ghost).
   - `REFUSED` / `ERROR`: reason in red, buttons re-enabled.
-- **Templ. / Glob.:** opens a small dialog transient for the banner showing the full command, `normalized_template`, "→ T2", and for Glob. "applies in every project". Buttons: Confirm / Cancel.
+- **Templ. / Glob.:** opens a small dialog transient for the banner showing the full command, `normalized_template`, "→ T2", for Templ. the prompt's agent, and for Glob. "applies in every project and to every agent" (a global template is not scoped to the prompt's agent). Buttons: Confirm / Cancel.
   - If the prompt resolves elsewhere while the dialog is open, the next poll closes it with "resolved elsewhere".
-  - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for the 5 s ghost linger.
+  - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for the 10 s ghost linger.
+- **Session label:** each row starts with a plain-text label `<cwd basename> · <agent_id>` built from the prompt's `cwd` and `agent_id` (a UUID-shaped agent_id shows its first 8 characters; a missing part is left out; the whole label is cut to 28 characters, with the longer text, up to 200 characters, as hover text). A UUID-shaped agent_id whose session name resolves (from the Claude session registry or title sidecar; the newest file wins) is shown as that name alone, and the label above is the fallback. The server exposes no session id, so this is the closest identification of where a prompt came from.
 - **Long commands:** cut off at row width; hover pans the text; tooltip shows the full command; the dialog always shows it in full.
 - **Empty queue:** the banner hides completely and releases the strut once no live rows remain and the last ghost has expired; it reappears on the first prompt.
 - **Server unreachable:** if the banner is showing rows, keep the last-known rows greyed out with all action buttons disabled and replace "+N more" with "shell-runner unreachable — retrying"; strut unchanged. If the banner was hidden (no rows), it stays hidden; the tray already reports unreachability. Buttons re-enable on the next good poll. If a Templ./Glob. confirm dialog is open when a poll comes back unreachable, its Confirm button is disabled with the note "shell-runner unreachable"; Cancel still works; Confirm re-enables on the next good poll.

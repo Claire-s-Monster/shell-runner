@@ -320,7 +320,9 @@ def open_detached(argv: list[str]) -> None:
     )
 
     def reap() -> None:
-        proc.wait()
+        status = proc.wait()
+        if status != 0:  # fixed text only: the argv may carry a URL
+            print(f"shell-runner: {argv[0]} exited with status {status}", file=sys.stderr)
 
     spawn_daemon(reap)  # reap the child so it does not linger as a zombie
 
@@ -341,6 +343,7 @@ def _http_url(value: str) -> str:
     try:
         parts = urllib.parse.urlsplit(value)
         host = parts.hostname
+        _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
     except ValueError:
         host = None
         parts = None

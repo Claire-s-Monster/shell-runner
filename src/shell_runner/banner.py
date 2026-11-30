@@ -11,15 +11,19 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import re
+import stat
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from shell_runner.notifier import Snapshot, clean
@@ -75,6 +79,178 @@ class BannerRow:
     scope_warning: str | None
     can_reuse: bool
     reuse_block_reason: str | None
+    source: str = ""  # "<cwd basename> · <agent_id>"; the server exposes no session id
+    source_full: str = ""  # the same label before the LABEL_LIMIT cut (hover text)
+    # (agent_id, cwd) as sent, kept so a row can be labelled by session name lazily
+    label_args: tuple[object, object] = field(default=(None, None), compare=False, repr=False)
+
+
+LABEL_LIMIT = 28  # longest session label before the ellipsis
+LABEL_SEPARATOR = " · "
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+NAME_TTL_S = 30.0  # how long a resolved (or missing) session name is cached
+_SESSION_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+NAME_CACHE_MAX = 256  # entries kept in _name_cache; the oldest are dropped first
+MAX_JSON_BYTES = 64 * 1024  # larger session/title files are ignored
+_name_cache: dict[tuple[str, str], tuple[float, str | None]] = {}
+# home -> (built at, session id -> name) from the live registry, rebuilt at most once per TTL
+_sessions_index: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+MAX_SESSION_FILES = 64  # session files read per index rebuild
+MAX_PROJECT_DIRS = 512  # project directories looked at for one title sidecar
+
+
+def _read_json(path: Path) -> Any:
+    """Parse a small regular file; symlinks, FIFOs and other special files are ignored."""
+    fd = -1
+    try:
+        # O_NONBLOCK: opening a FIFO must never wait for a writer; O_NOFOLLOW: no symlinks.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1  # the file object owns the descriptor now
+            raw = handle.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            return None
+        return json.loads(raw)
+    except (OSError, ValueError, RecursionError):  # unreadable, malformed, too deep: ignore
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _non_empty(value: object) -> str | None:
+    if isinstance(value, str):
+        text = clean(value).strip()
+        return text or None
+    return None
+
+
+def _build_sessions_index(home: Path) -> dict[str, str]:
+    """session id -> name from sessions/*.json; at most MAX_SESSION_FILES files are read.
+
+    When several files name the same session, the most recently modified one wins
+    (file name breaks a tie), so a stale record never hides the current name.
+    """
+    names: list[tuple[float, str]] = []
+    try:
+        with os.scandir(home / "sessions") as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    names.append((_mtime(entry.path), entry.name))
+                    if len(names) >= MAX_SESSION_FILES:
+                        break
+    except OSError:
+        return {}
+    index: dict[str, str] = {}
+    for _stamp, file_name in sorted(names, reverse=True):  # newest first: first seen wins
+        data = _read_json(home / "sessions" / file_name)
+        if not isinstance(data, dict):
+            continue
+        session_id, name = data.get("sessionId"), _non_empty(data.get("name"))
+        if isinstance(session_id, str) and name:
+            index.setdefault(session_id, name)
+    return index
+
+
+def _mtime(path: str | Path) -> float:
+    try:
+        return os.stat(path, follow_symlinks=False).st_mtime
+    except OSError:
+        return 0.0
+
+
+def _lookup_session_name(agent_id: str, home: Path, now: float) -> str | None:
+    """Registry name first, then the title sidecar; `agent_id` is a strict lowercase UUID."""
+    key = str(home)
+    built = _sessions_index.get(key)
+    if built is None or now - built[0] >= NAME_TTL_S:
+        built = (now, _build_sessions_index(home))
+        _sessions_index[key] = built
+    name = built[1].get(agent_id)
+    if name:
+        return name
+    newest: tuple[float, str] | None = None  # the most recently written sidecar wins
+    try:  # index miss: one targeted lookup for this uuid in each project directory
+        with os.scandir(home / "projects") as entries:
+            for count, entry in enumerate(entries):
+                if count >= MAX_PROJECT_DIRS:
+                    break
+                path = Path(entry.path) / agent_id / "custom-title.json"
+                data = _read_json(path)
+                title = _non_empty(data.get("customTitle")) if isinstance(data, dict) else None
+                if title:
+                    candidate = (_mtime(path), title)
+                    if newest is None or candidate[0] > newest[0]:
+                        newest = candidate
+    except OSError:
+        pass
+    return newest[1] if newest else None
+
+
+def _remember(key: tuple[str, str], now: float, name: str | None) -> None:
+    for old in [k for k, (stamp, _n) in _name_cache.items() if now - stamp >= NAME_TTL_S]:
+        del _name_cache[old]
+    _name_cache.pop(key, None)  # re-insert so insertion order is age order
+    _name_cache[key] = (now, name)
+    while len(_name_cache) > NAME_CACHE_MAX:
+        del _name_cache[next(iter(_name_cache))]
+
+
+def resolve_session_name(
+    agent_id: object,
+    claude_home: Path | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> str | None:
+    """The user's name for the session `agent_id`, or None; never raises.
+
+    Only a canonical lowercase UUID is looked up (so no other value reaches a path).
+    Results, including None, are cached per agent for NAME_TTL_S seconds.
+    """
+    if not isinstance(agent_id, str) or not _SESSION_UUID.fullmatch(agent_id):
+        return None
+    try:
+        home = claude_home if claude_home is not None else Path.home() / ".claude"
+        key = (str(home), agent_id)
+        now = clock()
+        cached = _name_cache.get(key)
+        if cached is not None and now - cached[0] < NAME_TTL_S:
+            return cached[1]
+        name = _lookup_session_name(agent_id, home, now)
+        _remember(key, now, name)
+    except Exception:  # best-effort cosmetics: nothing here may crash the GTK loop
+        return None
+    return name
+
+
+def session_label(agent_id: object, cwd: object, limit: int = LABEL_LIMIT) -> str:
+    """Plain-text row label from the prompt's cwd and agent_id; missing parts are left out.
+
+    A UUID agent_id with a known session name is labelled by that name alone. Otherwise
+    the cwd shows as its last path component, a UUID-shaped agent_id as its first 8
+    characters. The whole label is cleaned and cut to `limit` (LABEL_LIMIT) characters;
+    the hover text uses a larger limit.
+    """
+    return _compose_label(resolve_session_name(agent_id), agent_id, cwd, limit)
+
+
+def _compose_label(name: str | None, agent_id: object, cwd: object, limit: int) -> str:
+    if name:
+        return clean(name, limit)
+    parts: list[str] = []
+    if isinstance(cwd, str):
+        text = clean(cwd).strip()
+        name = text.rstrip("/").rsplit("/", 1)[-1]
+        parts.append(name or text[:1])  # "/" has no name; show the root itself
+    if isinstance(agent_id, str):
+        text = clean(agent_id).strip()
+        parts.append(text[:8] if _UUID.fullmatch(text) else text)
+    return clean(LABEL_SEPARATOR.join(p for p in parts if p), limit)
 
 
 def _created_key(value: object) -> tuple[int, float]:
@@ -90,7 +266,20 @@ def _created_key(value: object) -> tuple[int, float]:
         return (1, 0.0)
 
 
-def _row(raw: Mapping[str, Any]) -> BannerRow | None:
+def named_row(row: BannerRow) -> BannerRow:
+    """`row` relabelled with its session name (one lookup); unchanged when it has none."""
+    agent_id, cwd = row.label_args
+    name = resolve_session_name(agent_id)
+    if not name:
+        return row
+    return replace(
+        row,
+        source=_compose_label(name, agent_id, cwd, LABEL_LIMIT),
+        source_full=_compose_label(name, agent_id, cwd, DETAIL_LIMIT),
+    )
+
+
+def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
     prompt_id = raw.get("id")
     if not isinstance(prompt_id, str) or not prompt_id:
         return None
@@ -102,7 +291,8 @@ def _row(raw: Mapping[str, Any]) -> BannerRow | None:
     warning = raw.get("scope_warning")
     reason = reuse_block_reason(warning, template)
     stripped_warning = warning.strip() if isinstance(warning, str) else ""
-    return BannerRow(
+    agent_id, cwd = raw.get("agent_id"), raw.get("cwd")
+    row = BannerRow(
         id=prompt_id,
         command=clean(command) if isinstance(command, str) else "",
         tier=tier_text,
@@ -110,15 +300,23 @@ def _row(raw: Mapping[str, Any]) -> BannerRow | None:
         scope_warning=stripped_warning or None,
         can_reuse=reason is None,
         reuse_block_reason=clean(reason) if reason else None,
+        source=_compose_label(None, agent_id, cwd, LABEL_LIMIT),
+        source_full=_compose_label(None, agent_id, cwd, DETAIL_LIMIT),
+        label_args=(agent_id, cwd),
     )
+    return named_row(row) if resolve else row
 
 
-def ordered_rows(prompts: Iterable[Mapping[str, Any]]) -> list[BannerRow]:
-    """Rows sorted oldest `created_at` first (stable); rows without a usable id are dropped."""
+def ordered_rows(prompts: Iterable[Mapping[str, Any]], resolve: bool = True) -> list[BannerRow]:
+    """Rows sorted oldest `created_at` first (stable); rows without a usable id are dropped.
+
+    With `resolve=False` rows carry the plain label and no session name is looked up
+    (`named_row` adds it later, for the rows that are actually shown).
+    """
     keyed: list[tuple[tuple[int, float], BannerRow]] = []
     seen: set[str] = set()
     for raw in prompts:
-        row = _row(raw)
+        row = _row(raw, resolve)
         if row is None or row.id in seen:
             continue
         seen.add(row.id)
@@ -152,7 +350,8 @@ class BannerView:
         return f"+{self.more} more" if self.more > 0 else None
 
 
-NOTE_SECONDS = 5.0  # how long a decided row lingers in its slot showing its outcome note
+NOTE_SECONDS = 10.0  # how long a decided row lingers in its slot showing its outcome note
+DROPPED_MAX = 16  # rows remembered after a poll dropped them, for a late approve response
 
 
 class SlotTracker:
@@ -180,17 +379,29 @@ class SlotTracker:
         # Ids of expired ghosts: hidden until an ok snapshot no longer lists them, so a
         # stale poll that still carries the just-decided prompt cannot bring it back.
         self._hidden: set[str] = set()
+        # Rows a poll took out of the view, newest last: an approve response can arrive
+        # after the poll that dropped the prompt and must still leave its outcome note.
+        self._dropped: dict[str, BannerRow] = {}
 
     def settle(self, prompt_id: str) -> None:
+        if prompt_id in self._ghosts or prompt_id in self._hidden:
+            return
         row = self._shown.get(prompt_id)
-        if row is not None and prompt_id not in self._ghosts:
-            self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
+        if row is None:
+            row = self._dropped.pop(prompt_id, None)
+            if row is None:
+                return
+            if prompt_id not in self._ids:  # give the dropped row a free slot back, if any
+                if None not in self._ids:
+                    return
+                self._ids[self._ids.index(None)] = prompt_id
+        self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
 
     def update(self, snapshot: Snapshot) -> BannerView:
         now = self._clock()
         self._hidden |= {k for k, v in self._ghosts.items() if v[1] <= now}
         self._ghosts = {k: v for k, v in self._ghosts.items() if v[1] > now}
-        listed = ordered_rows(snapshot.prompts)
+        listed = ordered_rows(snapshot.prompts, resolve=False)
         if snapshot.status == "ok":  # only a reachable poll proves the server dropped the id
             self._hidden &= {row.id for row in listed}
         listed_hidden = sum(1 for row in listed if row.id in self._hidden)
@@ -202,8 +413,19 @@ class SlotTracker:
             if slot_id is None and queue:
                 ids[index] = queue.pop(0).id
         self._ids = ids
+        for slot_id in ids:  # session names only for the rows that fill the slots
+            if slot_id is not None and slot_id in by_id:
+                by_id[slot_id] = named_row(by_id[slot_id])
         slots = tuple(self._row_for(slot_id, by_id) for slot_id in ids)
-        self._shown = {row.id: row for row in slots if row is not None}
+        shown = {row.id: row for row in slots if row is not None}
+        for gone_id, gone_row in self._shown.items():
+            if gone_id not in shown and gone_id not in self._hidden:
+                self._dropped[gone_id] = gone_row
+        for shown_id in shown:
+            self._dropped.pop(shown_id, None)
+        while len(self._dropped) > DROPPED_MAX:
+            del self._dropped[next(iter(self._dropped))]
+        self._shown = shown
         absent = sum(
             1 for i in ids if i is not None and i not in by_id
         )  # ghosts gone from /pending
@@ -319,6 +541,8 @@ def post_json(
     """
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("unsupported URL scheme (only http and https are allowed)")
+    if len(body) > MAX_BODY_BYTES:
+        raise ValueError("request too large")
     request = urllib.request.Request(
         url,
         data=body,
@@ -445,7 +669,10 @@ def _transport_detail(exc: Exception) -> str:
 
 
 NOTE_LIMIT = 80  # longest row note; keeps it on one narrow banner row
-DOWNGRADE_PREFIX = "approve_template downgraded to a one-shot approval:"
+# The server prefixes the reason with the decision name: approve_template or ..._global.
+DOWNGRADE_PREFIX = re.compile(
+    r"approve_template(?:_global)? downgraded to a one-shot approval:", re.IGNORECASE
+)
 
 
 def _cap(text: str) -> str:
@@ -454,8 +681,9 @@ def _cap(text: str) -> str:
 
 def _downgrade_note(detail: str | None) -> str:
     reason = (detail or "").strip()
-    if reason.lower().startswith(DOWNGRADE_PREFIX):
-        reason = reason[len(DOWNGRADE_PREFIX) :].strip()
+    prefix = DOWNGRADE_PREFIX.match(reason)
+    if prefix:
+        reason = reason[prefix.end() :].strip()
     return f"approved once: {reason}" if reason else "approved once, template not saved"
 
 

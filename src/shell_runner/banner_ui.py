@@ -28,13 +28,60 @@ from shell_runner.notifier import (
     Snapshot,
     _http_url,
     _positive_interval,
+    clean,
     http_fetch,
     open_detached,
     run_loop,
 )
 
-ROW_H = 30
-BANNER_H = banner.MAX_ROWS * ROW_H  # only the window's minimum size request, never the strut
+ROW_H = 30  # the window's minimum size request (one row); it grows per pending prompt
+# Dark theme (Catppuccin Mocha); the one place to tweak colours.
+BG = "#1e1e2e"
+ROW_ALT_BG = "#24273a"
+FG = "#cdd6f4"
+SOURCE_FG = "#cba6f7"
+COMMAND_FG = "#89b4fa"
+TIER_FG = "#fab387"
+BUTTON_BG = "#313244"
+BUTTON_BORDER = "#45475a"
+BUTTON_HOVER_BG = "#45475a"
+ONCE_FG = "#a6e3a1"
+DENY_FG = "#f38ba8"
+REUSE_FG = "#f9e2af"
+NOTE_FG = "#94e2d5"
+ERROR_FG = "#f38ba8"
+MORE_FG = "#89dceb"
+MUTED_FG = "#6c7086"
+BUTTON_CLASSES = {
+    banner.APPROVE_ONCE: "banner-once",
+    banner.DENY: "banner-deny",
+    banner.APPROVE_TEMPLATE: "banner-templ",
+    banner.APPROVE_GLOBAL: "banner-glob",
+}
+CSS = f"""
+.banner-root {{ background-color: {BG}; color: {FG}; }}
+.banner-root box {{ background-color: transparent; }}
+.banner-root box.banner-alt {{ background-color: {ROW_ALT_BG}; }}
+.banner-source {{ color: {SOURCE_FG}; font-weight: bold; }}
+.banner-cmd {{ color: {COMMAND_FG}; font-weight: 600; }}
+.banner-tier {{ color: {TIER_FG}; font-weight: bold; }}
+.banner-note {{ color: {NOTE_FG}; }}
+.banner-error {{ color: #c00000; }}
+.banner-root .banner-error {{ color: {ERROR_FG}; font-weight: bold; }}
+.banner-root .banner-unreachable label {{ color: {MUTED_FG}; }}
+.banner-root label.banner-status {{ color: {MUTED_FG}; }}
+.banner-root button {{
+  background-image: none; background-color: {BUTTON_BG}; border: 1px solid {BUTTON_BORDER};
+  border-radius: 4px; font-weight: bold; box-shadow: none; text-shadow: none;
+}}
+.banner-root button:hover {{ background-color: {BUTTON_HOVER_BG}; }}
+.banner-root button:disabled {{ color: {MUTED_FG}; }}
+.banner-once {{ color: {ONCE_FG}; }}
+.banner-deny {{ color: {DENY_FG}; }}
+.banner-templ, .banner-glob {{ color: {REUSE_FG}; }}
+.banner-root button.banner-more {{ color: {MORE_FG}; background-color: transparent; border: none; }}
+.banner-root button.banner-more:disabled {{ color: {MUTED_FG}; }}
+"""
 XA_CARDINAL = 6
 PROP_MODE_REPLACE = 0
 STRUT_PROPERTY = b"_NET_WM_STRUT_PARTIAL"
@@ -48,6 +95,7 @@ BUTTON_LABELS = dict(ACTIONS)
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
 APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
+NOTE_MAX_CHARS = 36  # natural width cap of the outcome note; the full text is in its tooltip
 RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 
 
@@ -187,11 +235,14 @@ class _Slot:
     events: Any
     scroller: Any
     tier: Any
+    source: Any  # session label: "<cwd basename> · <agent_id>"
     command: Any
     note: Any
     buttons: dict[str, Any]
-    more: Any  # only the last slot has the "+N more" / unreachable button
+    more: Any  # only the last slot has the "+N more" button
+    status: Any  # "unreachable" message; shown on the last visible slot only
     pan_timer: int | None = None
+    row_id: str | None = None  # the prompt this slot last rendered
 
 
 class _Banner:
@@ -214,6 +265,7 @@ class _Banner:
         self.xid = 0
         self.no_xid_logged = False
         self.strut_height = 0  # allocated window height the strut currently reserves
+        self.shown_slots: int | None = None  # slot boxes visible at the last render
         self.geo = (0, 0, 0)  # x, width, y of the monitor the banner is shown on
         self.busy: set[str] = set()  # prompt ids with an approve call in flight
         # GLib source id of the "resolved elsewhere" close timer
@@ -231,10 +283,17 @@ class _Banner:
     def _build_window(self) -> None:
         gtk, gdk = self.gtk, self.gdk
         css = gtk.CssProvider()
-        css.load_from_data(b".banner-error { color: #c00000; }")
-        gtk.StyleContext.add_provider_for_screen(
-            gdk.Screen.get_default(), css, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+        try:
+            css.load_from_data(CSS.encode())
+            gtk.StyleContext.add_provider_for_screen(
+                gdk.Screen.get_default(), css, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        except Exception as exc:  # GLib.Error on bad CSS: run unstyled rather than not at all
+            banner.log(f"banner CSS not applied, running unstyled: {exc!r}")
+        try:
+            gdk.Screen.get_default().connect("monitors-changed", self._on_monitors_changed)
+        except Exception as exc:  # cosmetic: without it the banner keeps its first placement
+            banner.log(f"monitor changes will not be followed: {exc!r}")
         window = gtk.Window(type=gtk.WindowType.TOPLEVEL)
         window.set_title("shell-runner approvals")
         window.set_type_hint(gdk.WindowTypeHint.DOCK)
@@ -242,7 +301,9 @@ class _Banner:
         window.set_keep_above(True)
         window.stick()
         window.connect("size-allocate", self._on_allocate)
+        window.get_style_context().add_class("banner-root")
         box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=0)
+        box.get_style_context().add_class("banner-root")
         window.add(box)
         for index in range(banner.MAX_ROWS):
             slot = self._build_slot(index)
@@ -255,9 +316,17 @@ class _Banner:
         gtk = self.gtk
         box = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=6)
         box.set_size_request(-1, ROW_H)
+        if index % 2:
+            box.get_style_context().add_class("banner-alt")
         content = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=6)
         tier = gtk.Label(label="")
+        tier.get_style_context().add_class("banner-tier")
+        source = gtk.Label(label="", xalign=0.0)
+        source.get_style_context().add_class("banner-source")
+        source.set_max_width_chars(banner.LABEL_LIMIT + 1)
+        source.set_ellipsize(self.pango.EllipsizeMode.END)
         command = gtk.Label(label="", xalign=0.0)
+        command.get_style_context().add_class("banner-cmd")
         scroller = gtk.ScrolledWindow()
         scroller.set_policy(gtk.PolicyType.EXTERNAL, gtk.PolicyType.NEVER)  # clipped, no bar
         scroller.add(command)
@@ -266,24 +335,41 @@ class _Banner:
             self.gdk.EventMask.ENTER_NOTIFY_MASK | self.gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         events.add(scroller)
-        note = gtk.Label(label="")
-        content.pack_start(tier, False, False, 6)
+        note = gtk.Label(
+            label=""
+        )  # capped at NOTE_MAX_CHARS wide: ellipsized, full text in tooltip
+        note.get_style_context().add_class("banner-note")
+        note.set_max_width_chars(NOTE_MAX_CHARS)
+        note.set_ellipsize(self.pango.EllipsizeMode.END)
+        content.pack_start(source, False, False, 6)
+        content.pack_start(tier, False, False, 0)
         content.pack_start(events, True, True, 0)
         content.pack_start(note, False, False, 0)
         buttons: dict[str, Any] = {}
         for decision, label in ACTIONS:
             button = gtk.Button(label=label)
+            button.get_style_context().add_class(BUTTON_CLASSES[decision])
             button.connect("clicked", self._on_clicked, index, decision)
             content.pack_start(button, False, False, 0)
             buttons[decision] = button
         more = None
         if index == banner.MAX_ROWS - 1:
             more = gtk.Button(label="")
+            more.get_style_context().add_class("banner-more")
             more.set_relief(gtk.ReliefStyle.NONE)
             more.connect("clicked", self._on_more)
             box.pack_end(more, False, False, 6)
+        status = gtk.Label(label=banner.UNREACHABLE_TEXT)
+        status.get_style_context().add_class("banner-status")
+        box.pack_end(status, False, False, 6)
         box.pack_start(content, True, True, 0)
-        slot = _Slot(box, content, events, scroller, tier, command, note, buttons, more)
+        # The window's show_all() must not map every row: _render decides which slots show.
+        # Show the row's own children now; the box, "+N more" and status are set per render.
+        content.show_all()
+        box.set_no_show_all(True)
+        slot = _Slot(
+            box, content, events, scroller, tier, source, command, note, buttons, more, status
+        )
         events.connect("enter-notify-event", self._pan_start, slot)
         events.connect("leave-notify-event", self._pan_stop, slot)
         return slot
@@ -395,8 +481,11 @@ class _Banner:
         dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
         confirm = dialog.add_button("Confirm", gtk.ResponseType.OK)
         lines = [f"Command: {row.command}", f"Template: {row.template}", "→ T2"]
+        agent_id = row.label_args[0]
         if decision == banner.APPROVE_GLOBAL:
-            lines.append("Applies in every project")
+            lines.append("Applies in every project and to every agent")
+        elif isinstance(agent_id, str) and agent_id:
+            lines.append(f"Agent: {clean(agent_id, banner.DETAIL_LIMIT)}")
         area = dialog.get_content_area()
         for text in lines:
             label = gtk.Label(label=text, xalign=0.0)
@@ -437,15 +526,31 @@ class _Banner:
         if self.dialog is None:
             return
         if self.dialog_id not in ids:
-            self.dialog_note.set_text("resolved elsewhere")
             self.dialog_confirm.set_sensitive(False)
+            if self._page_is_capped():
+                # /pending omits rows past its cap: absent is not proof that it resolved
+                self._cancel_dialog_timer()
+                self.dialog_note.set_text("not in the latest list; it may still be pending")
+                return
+            self.dialog_note.set_text("resolved elsewhere")
             if self.dialog_timer is None:  # schedule the close once, however many polls pass
                 self.dialog_timer = self.glib.timeout_add(
                     RESOLVED_CLOSE_MS, self._close_dialog, self.dialog
                 )
             return
+        self._cancel_dialog_timer()  # the prompt is listed again: keep the dialog open
         self.dialog_confirm.set_sensitive(not view.unreachable)
         self.dialog_note.set_text(banner.UNREACHABLE_NOTE if view.unreachable else "")
+
+    def _page_is_capped(self) -> bool:
+        """True when the last good poll listed fewer prompts than the server holds."""
+        snapshot = self.snapshot
+        return (
+            snapshot is not None
+            and snapshot.status == "ok"
+            and snapshot.total is not None
+            and snapshot.total > len(snapshot.prompts)
+        )
 
     def _cancel_dialog_timer(self) -> None:
         if self.dialog_timer is not None:
@@ -513,32 +618,64 @@ class _Banner:
         ids = {row.id for row in view.slots if row is not None}
         self.notes = {key: note for key, note in self.notes.items() if key in ids}
         self._sync_dialog(ids, view)
+        # Only occupied slots show, but slot 0 always (the window hides itself when empty),
+        # and the last one whenever "+N more" must be shown (it carries that button).
+        flags = [row is not None or index == 0 for index, row in enumerate(view.slots)]
+        if view.more > 0:
+            flags[-1] = True
+        if view.visible:  # right before the window maps, so a 1-row banner never shows 3
+            for slot, flag in zip(self.slots, flags, strict=True):
+                slot.box.set_visible(flag)
         if view.visible and not self.shown:
             self._show()
         elif not view.visible and self.shown:
             self._hide()
         if not view.visible:
             return
-        for slot, row in zip(self.slots, view.slots, strict=True):
+        shown = sum(flags)
+        last_visible = max(index for index, flag in enumerate(flags) if flag)
+        for index, (slot, row) in enumerate(zip(self.slots, view.slots, strict=True)):
+            slot.box.set_visible(flags[index])
             self._render_slot(slot, row, view)
+            # The unreachable message sits on the last visible slot: the banner never grows.
+            slot.status.set_visible(view.unreachable and index == last_visible)
         self._render_more(view)
+        if self.shown_slots is not None and shown != self.shown_slots:
+            # Shrink as well as grow: drop the size left from the taller content.
+            self.window.resize(self.geo[1], 1)
+        self.shown_slots = shown
 
     def _render_slot(
         self, slot: _Slot, row: banner.BannerRow | None, view: banner.BannerView
     ) -> None:
-        slot.content.set_visible(row is not None)  # a blank slot keeps its height
+        slot.content.set_visible(row is not None)
         # The last slot's box also holds the "+N more" button, so dim it even when blank.
         slot.box.set_opacity(0.5 if view.unreachable else 1.0)
+        context = slot.box.get_style_context()
+        if view.unreachable:
+            context.add_class("banner-unreachable")
+        else:
+            context.remove_class("banner-unreachable")
+        if row is None or row.id != slot.row_id:
+            # a blank or reused slot starts clean: no stale pan timer or scroll offset
+            self._pan_stop(None, None, slot)
+            slot.row_id = row.id if row is not None else None
         if row is None:
-            self._pan_stop(None, None, slot)  # no stale pan timer or scroll offset on reuse
+            slot.source.set_text("")
+            slot.source.set_tooltip_text(None)
+            slot.note.set_tooltip_text(None)
             return
         busy = row.id in self.busy
         locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
+        slot.source.set_text(row.source)  # plain text, never markup
+        cut = row.source_full not in ("", row.source)  # only when the label was truncated
+        slot.source.set_tooltip_text(row.source_full if cut else None)
         slot.tier.set_text(row.tier)
         slot.command.set_text(row.command)
         slot.events.set_tooltip_text(row.command)
         text, is_error = self.notes.get(row.id, ("", False))
         slot.note.set_text(text)
+        slot.note.set_tooltip_text(text if len(text) > NOTE_MAX_CHARS else None)
         context = slot.note.get_style_context()
         if is_error:
             context.add_class("banner-error")
@@ -551,22 +688,43 @@ class _Banner:
             button.set_tooltip_text(row.reuse_block_reason if blocked else None)
 
     def _render_more(self, view: banner.BannerView) -> None:
+        # "+N more" lives on the last slot, which _render keeps visible whenever N > 0
+        # (even if filtering left fewer rows). While unreachable the status label replaces it.
         more = self.slots[-1].more
-        label = view.more_label
+        label = None if view.unreachable else view.more_label
         more.set_visible(label is not None)
         if label is not None:
             more.set_label(label)
-            more.set_sensitive(not view.unreachable)
 
-    def _show(self) -> None:
+    def _place(self) -> None:
+        """Size and position the window on the primary monitor (half its width, centred)."""
         display = self.gdk.Display.get_default()
         monitor = display.get_primary_monitor() or display.get_monitor(0)
         geo = monitor.get_geometry()
-        self.geo = (geo.x, geo.width, geo.y)
+        width = geo.width // 2
+        x = geo.x + (geo.width - width) // 2
+        self.geo = (x, width, geo.y)
+        self.window.set_size_request(width, ROW_H)  # a minimum only: one row
+        self.window.resize(width, 1)  # shrinks to the content, never below the request
+        self.window.move(x, geo.y)
+
+    def _on_monitors_changed(self, *_args: Any) -> None:
+        """Re-place the banner and rewrite its strut when the monitor layout changes."""
+        if not self.shown:
+            return
+        try:
+            self._place()
+        except Exception as exc:  # e.g. no monitor during a hot-unplug: keep the old place
+            banner.log(f"could not re-place the banner: {exc!r}")
+            return
+        self.strut_height = 0  # the x range changed, so the old strut is stale
+        self.shown_slots = None
+        self._apply_strut(self.window.get_allocated_height())
+
+    def _show(self) -> None:
         self.strut_height = 0
-        self.window.set_size_request(geo.width, BANNER_H)  # a minimum only
-        self.window.resize(geo.width, 1)  # shrinks to the content, never below the request
-        self.window.move(geo.x, geo.y)
+        self.shown_slots = None  # the first render after show_all sets it without a resize
+        self._place()
         self.window.show_all()
         self.xid = self._fetch_xid()
         self.shown = True
@@ -588,20 +746,32 @@ class _Banner:
         if not self.shown or not self.xid or height < ROW_H or height == self.strut_height:
             return
         x, width, y = self.geo
-        self.strut_height = height
-        set_strut(self.xid, strut_partial(x, width, y + height))
+        try:
+            written = set_strut(self.xid, strut_partial(x, width, y + height))
+        except Exception as exc:  # a GTK callback must not die; the next allocation retries
+            banner.log(f"writing the strut failed: {exc!r}")
+            return
+        if written:  # cache only a write that landed, so a failed one is retried
+            self.strut_height = height
 
     def _on_allocate(self, _window: Any, allocation: Any) -> None:
         self._apply_strut(allocation.height)
 
     def _hide(self) -> None:
         if self.xid:
-            clear_strut(self.xid)
+            try:
+                cleared = clear_strut(self.xid)
+            except Exception as exc:  # the banner must still hide
+                banner.log(f"clearing the strut failed: {exc!r}")
+            else:
+                if cleared is False:
+                    banner.log("could not clear the strut")
         self.window.hide()
         for slot in self.slots:
             self._pan_stop(None, None, slot)  # a hidden window must not keep pan timers
         self.shown = False
         self.strut_height = 0
+        self.shown_slots = None
 
     def _on_signal(self) -> bool:
         self.stop.set()
