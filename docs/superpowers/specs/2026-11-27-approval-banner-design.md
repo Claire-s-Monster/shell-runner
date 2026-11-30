@@ -1,6 +1,6 @@
 # Desktop approval banner — design
 
-> Amended 2026-11-27 during plan review: ghost slots (a decided row lingers for 10 s showing its note; see Data flow and the "+N more" formula).
+> Amended 2026-11-27 during plan review: ghost slots (a decided row lingers for 10 s showing its note while another row is still pending; see Data flow and the "+N more" formula). Amended 2026-11-30: once every visible row is decided, all ghosts expire immediately (except when one is a DOWNGRADED warning).
 
 **Date:** 2026-11-27
 **Status:** approved in brainstorm, pending spec review
@@ -63,16 +63,16 @@ Modelled on `scripts/shell-runner-notify.service.example`. `ExecStart` is `pytho
 - Poll → view model → render.
 - Rows keep their slot (keyed by `row["id"]`) while pending; new prompts fill free slots, oldest `created_at` first (banner.py re-sorts; `Snapshot.prompts` arrives sorted by `expires_at`). Buttons never shift under the cursor.
 - **Once / Deny:** one click; row buttons disable and show "…".
-  - After a non-error outcome the row lingers as a **ghost** for `NOTE_SECONDS` (10 s) showing its note, with its buttons disabled, even after the prompt has left /pending. Ghosts occupy their slot (new prompts take other free slots or go to "+N more"); when the 10 s end the slot frees. Once a ghost has expired its id stays hidden until an ok snapshot no longer lists it, so a stale poll cannot bring the row back.
+  - After a non-error outcome the row lingers as a **ghost** for `NOTE_SECONDS` (10 s) showing its note, with its buttons disabled, even after the prompt has left /pending, as long as another visible row is still pending. Ghosts occupy their slot (new prompts take other free slots or go to "+N more"); when the 10 s end the slot frees. As soon as every occupied slot is a ghost (no pending row visible), all ghosts expire at once: with no overflow the banner hides immediately, otherwise the queued prompts fill the freed slots. Exception: if any of those ghosts is a `DOWNGRADED` warning, the set keeps the full 10 s linger, and the immediate expiry applies afterwards. Once a ghost has expired its id stays hidden until an ok snapshot no longer lists it, so a stale poll cannot bring the row back.
   - `APPLIED`: ✓ (ghost).
   - `GONE`: "gone" (ghost).
   - `REFUSED` / `ERROR`: reason in red, buttons re-enabled.
 - **Templ. / Glob.:** opens a small dialog transient for the banner showing the full command, `normalized_template`, "→ T2", for Templ. the prompt's agent, and for Glob. "applies in every project and to every agent" (a global template is not scoped to the prompt's agent). Buttons: Confirm / Cancel.
   - If the prompt resolves elsewhere while the dialog is open, the next poll closes it with "resolved elsewhere".
-  - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for the 10 s ghost linger.
+  - `DOWNGRADED`: row shows "approved once (template not saved: <note>)" for the 10 s ghost linger (never cut short when it is the last visible row, so the warning is seen).
 - **Session label:** each row starts with a plain-text label `<cwd basename> · <agent_id>` built from the prompt's `cwd` and `agent_id` (a UUID-shaped agent_id shows its first 8 characters; a missing part is left out; the whole label is cut to 28 characters, with the longer text, up to 200 characters, as hover text). A UUID-shaped agent_id whose session name resolves (from the Claude session registry or title sidecar; the newest file wins) is shown as that name alone, and the label above is the fallback. The server exposes no session id, so this is the closest identification of where a prompt came from.
 - **Long commands:** cut off at row width; hover pans the text; tooltip shows the full command; the dialog always shows it in full.
-- **Empty queue:** the banner hides completely and releases the strut once no live rows remain and the last ghost has expired; it reappears on the first prompt.
+- **Empty queue:** the banner hides completely and releases the strut once no live rows remain and every visible row is decided (a `DOWNGRADED` ghost lingers its 10 s first); it reappears on the first prompt.
 - **Server unreachable:** if the banner is showing rows, keep the last-known rows greyed out with all action buttons disabled and replace "+N more" with "shell-runner unreachable — retrying"; strut unchanged. If the banner was hidden (no rows), it stays hidden; the tray already reports unreachability. Buttons re-enable on the next good poll. If a Templ./Glob. confirm dialog is open when a poll comes back unreachable, its Confirm button is disabled with the note "shell-runner unreachable"; Cancel still works; Confirm re-enables on the next good poll.
 
 ## Error handling

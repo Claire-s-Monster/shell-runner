@@ -455,7 +455,9 @@ class _Banner:
         if settles and self.snapshot is not None:
             # A decided row becomes a ghost: it keeps its slot and shows its note (even
             # after /pending drops the prompt) for NOTE_SECONDS, with its buttons off.
-            self.tracker.settle(prompt_id)
+            self.tracker.settle(
+                prompt_id, lingers=result.outcome is banner.Outcome.DOWNGRADED
+            )
             self.view = self.tracker.update(self.snapshot)
             self.glib.timeout_add(int(banner.NOTE_SECONDS * 1000) + 100, self._expire)
         self._render()

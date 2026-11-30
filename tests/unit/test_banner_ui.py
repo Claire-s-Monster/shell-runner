@@ -1637,7 +1637,7 @@ def test_a_second_click_on_a_busy_row_sends_nothing(monkeypatch: pytest.MonkeyPa
 def test_settling_outcomes_settle_the_row_and_clear_busy(
     monkeypatch: pytest.MonkeyPatch, outcome: banner.Outcome
 ) -> None:
-    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))  # p2 keeps p1 a lingering ghost
     _fake_approve(monkeypatch, banner.ApproveResult(outcome, "scope"))
     _click(ban, 0, banner.APPROVE_ONCE)
     _drain_one(ban)
@@ -1647,6 +1647,32 @@ def test_settling_outcomes_settle_the_row_and_clear_busy(
     assert ban.slots[0].note.text
     assert not ban.slots[0].buttons[banner.APPROVE_ONCE].sensitive
     assert ban.glib.timeouts  # the ghost-expiry re-feed is scheduled
+
+
+def test_deciding_the_last_visible_row_hides_the_banner_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    ban.shown, ban.xid = True, 42
+    _fake_approve(monkeypatch, banner.ApproveResult(banner.Outcome.APPLIED, ""))
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _drain_one(ban)
+    assert ban.view is not None
+    assert not ban.view.visible
+    assert not ban.shown
+
+
+def test_a_downgraded_last_row_keeps_the_banner_up_for_its_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    ban.shown, ban.xid = True, 42
+    _fake_approve(monkeypatch, banner.ApproveResult(banner.Outcome.DOWNGRADED, "scope"))
+    _click(ban, 0, banner.APPROVE_ONCE)
+    _drain_one(ban)
+    assert ban.view is not None
+    assert ban.view.ghosts == frozenset({"p1"})
+    assert ban.shown
 
 
 @pytest.mark.parametrize("outcome", [banner.Outcome.REFUSED, banner.Outcome.ERROR])
