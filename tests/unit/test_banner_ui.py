@@ -736,6 +736,33 @@ def test_the_full_outcome_note_is_its_tooltip_and_resets(monkeypatch: pytest.Mon
     assert ban.slots[0].note.tooltip is None
 
 
+def test_a_short_outcome_note_has_no_tooltip(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    ban.notes["p1"] = ("n" * banner_ui.NOTE_MAX_CHARS, True)  # exactly at the cap: not cut
+    ban._render()
+    assert ban.slots[0].note.tooltip is None
+
+
+def test_a_long_outcome_note_tooltip_is_the_full_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    long_note = "n" * (banner_ui.NOTE_MAX_CHARS + 1)
+    ban.notes["p1"] = (long_note, True)
+    ban._render()
+    assert ban.slots[0].note.tooltip == long_note
+
+
+def test_the_note_tooltip_resets_when_a_slot_goes_from_long_to_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    ban.notes["p1"] = ("n" * (banner_ui.NOTE_MAX_CHARS + 1), True)
+    ban._render()
+    assert ban.slots[0].note.tooltip
+    ban.notes["p1"] = ("ok", False)
+    ban._render()
+    assert ban.slots[0].note.tooltip is None
+
+
 def test_non_x11_window_runs_without_a_strut_and_warns_once(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

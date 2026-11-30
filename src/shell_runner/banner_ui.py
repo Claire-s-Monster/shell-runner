@@ -48,7 +48,7 @@ BUTTON_LABELS = dict(ACTIONS)
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
 APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
-NOTE_MAX_CHARS = 24  # natural width cap of the outcome note; the full text is in its tooltip
+NOTE_MAX_CHARS = 36  # natural width cap of the outcome note; the full text is in its tooltip
 RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 
 
@@ -271,7 +271,9 @@ class _Banner:
             self.gdk.EventMask.ENTER_NOTIFY_MASK | self.gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         events.add(scroller)
-        note = gtk.Label(label="")  # up to NOTE_LIMIT characters: ellipsized, full text in tooltip
+        note = gtk.Label(
+            label=""
+        )  # capped at NOTE_MAX_CHARS wide: ellipsized, full text in tooltip
         note.set_max_width_chars(NOTE_MAX_CHARS)
         note.set_ellipsize(self.pango.EllipsizeMode.END)
         content.pack_start(source, False, False, 6)
@@ -553,7 +555,7 @@ class _Banner:
         slot.events.set_tooltip_text(row.command)
         text, is_error = self.notes.get(row.id, ("", False))
         slot.note.set_text(text)
-        slot.note.set_tooltip_text(text or None)
+        slot.note.set_tooltip_text(text if len(text) > NOTE_MAX_CHARS else None)
         context = slot.note.get_style_context()
         if is_error:
             context.add_class("banner-error")
