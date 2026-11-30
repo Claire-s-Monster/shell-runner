@@ -689,22 +689,89 @@ def test_a_ghost_blocks_reuse_of_its_slot_and_new_rows_overflow_to_more() -> Non
 
 def test_a_settled_row_that_is_still_listed_uses_fresh_data_and_stays_a_ghost() -> None:
     tracker = banner.SlotTracker(clock=FakeClock())
-    tracker.update(snap([at(1, "p1", cmd="old")]))
+    tracker.update(snap([at(1, "p1", cmd="old"), at(2, "p2")]))
     tracker.settle("p1")
-    view = tracker.update(snap([at(1, "p1", cmd="new")]))
+    view = tracker.update(snap([at(1, "p1", cmd="new"), at(2, "p2")]))
     assert view.ghosts == frozenset({"p1"})
     assert view.slots[0] is not None
     assert view.slots[0].command == "new"
 
 
-def test_the_last_ghost_keeps_the_banner_visible_until_it_expires() -> None:
+def test_the_last_decided_row_hides_the_banner_at_once() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1")]))
+    tracker.settle("p1")
+    view = tracker.update(snap([]))
+    assert view.visible is False
+    assert view.ghosts == frozenset()
+
+
+def test_a_downgraded_last_row_lingers_for_note_seconds() -> None:
     clock = FakeClock()
     tracker = banner.SlotTracker(clock=clock)
     tracker.update(snap([at(1, "p1")]))
-    tracker.settle("p1")
+    tracker.settle("p1", lingers=True)
+    view = tracker.update(snap([]))
+    assert view.visible is True
+    assert view.ghosts == frozenset({"p1"})
+    clock.now += banner.NOTE_SECONDS - 1
     assert tracker.update(snap([])).visible is True
+    clock.now += 1
+    assert tracker.update(snap([])).visible is False
+
+
+def test_all_visible_decided_pulls_the_queued_rows_in() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    rows = [at(i, f"p{i}") for i in range(1, 6)]
+    tracker.update(snap(rows))  # p4, p5 queued
+    for pid in ("p1", "p2", "p3"):
+        tracker.settle(pid)
+    view = tracker.update(snap(rows))
+    assert slot_ids(view) == ["p4", "p5", None]
+    assert view.ghosts == frozenset()
+    assert view.more == 0
+
+
+def test_a_ghost_lingers_while_another_row_is_pending_then_all_go_at_once() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1"), at(2, "p2"), at(3, "p3")]))
+    tracker.settle("p1")
+    tracker.settle("p2")
+    view = tracker.update(snap([at(3, "p3")]))
+    assert view.ghosts == frozenset({"p1", "p2"})
+    assert view.visible is True
+    tracker.settle("p3")
+    view = tracker.update(snap([]))
+    assert view.visible is False
+    assert view.ghosts == frozenset()
+
+
+def test_the_pending_row_vanishing_from_a_poll_expires_the_remaining_ghosts() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1")
+    assert tracker.update(snap([at(2, "p2")])).ghosts == frozenset({"p1"})
+    assert tracker.update(snap([])).visible is False
+
+
+def test_a_downgraded_ghost_expires_with_the_rest_once_its_linger_is_over() -> None:
+    clock = FakeClock()
+    tracker = banner.SlotTracker(clock=clock)
+    tracker.update(snap([at(1, "p1"), at(2, "p2")]))
+    tracker.settle("p1", lingers=True)
+    tracker.settle("p2")
+    assert tracker.update(snap([])).ghosts == frozenset({"p1", "p2"})
     clock.now += banner.NOTE_SECONDS
     assert tracker.update(snap([])).visible is False
+
+
+def test_an_instantly_expired_ghost_listed_in_a_later_ok_poll_stays_hidden() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    stale = snap([at(1, "p1")])
+    tracker.update(stale)
+    tracker.settle("p1")
+    assert tracker.update(stale).visible is False
+    assert tracker.update(stale).visible is False  # a stale poll cannot bring it back
 
 
 def test_settling_after_a_poll_dropped_the_row_still_leaves_a_ghost() -> None:

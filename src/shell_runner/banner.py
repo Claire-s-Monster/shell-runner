@@ -357,10 +357,13 @@ DROPPED_MAX = 16  # rows remembered after a poll dropped them, for a late approv
 class SlotTracker:
     """Turns Snapshots into BannerViews; a row keeps its slot while it stays pending.
 
-    `settle(prompt_id)` marks a decided row as a "ghost": for NOTE_SECONDS it keeps its
-    slot (and its last-known data) even after /pending no longer lists it, so its
-    outcome note can be read. Ghost slots count as occupied: new prompts take other
-    free slots or go to "+N more".
+    `settle(prompt_id)` marks a decided row as a "ghost": while another visible row is
+    still pending it keeps its slot (and its last-known data) for NOTE_SECONDS, even
+    after /pending no longer lists it, so its outcome note can be read. Ghost slots
+    count as occupied: new prompts take other free slots or go to "+N more". As soon
+    as every occupied slot is a ghost, all of them expire at once (queued rows fill
+    the freed slots), unless one was settled with `lingers=True` (DOWNGRADED: its
+    warning note must be seen), which keeps the whole set for NOTE_SECONDS.
 
     `settle` is ONLY for outcomes that remove the prompt: those in SETTLING_OUTCOMES
     (APPLIED, DOWNGRADED and GONE). Callers must NOT settle on REFUSED or ERROR: the row must stay actionable so the user can retry. Settling an id with
@@ -379,11 +382,13 @@ class SlotTracker:
         # Ids of expired ghosts: hidden until an ok snapshot no longer lists them, so a
         # stale poll that still carries the just-decided prompt cannot bring it back.
         self._hidden: set[str] = set()
+        # Ghosts (DOWNGRADED) that keep the full NOTE_SECONDS linger even when decided alone.
+        self._lingering: set[str] = set()
         # Rows a poll took out of the view, newest last: an approve response can arrive
         # after the poll that dropped the prompt and must still leave its outcome note.
         self._dropped: dict[str, BannerRow] = {}
 
-    def settle(self, prompt_id: str) -> None:
+    def settle(self, prompt_id: str, *, lingers: bool = False) -> None:
         if prompt_id in self._ghosts or prompt_id in self._hidden:
             return
         row = self._shown.get(prompt_id)
@@ -396,23 +401,43 @@ class SlotTracker:
                     return
                 self._ids[self._ids.index(None)] = prompt_id
         self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
+        if lingers:
+            self._lingering.add(prompt_id)
+
+    def _expire_all_decided(self) -> bool:
+        """Hide every ghost at once when no pending row is visible (and none must linger)."""
+        occupied = [i for i in self._ids if i is not None]
+        if not occupied or any(i not in self._ghosts for i in occupied):
+            return False
+        if any(i in self._lingering for i in occupied):
+            return False
+        self._hidden |= set(occupied)
+        for i in occupied:
+            del self._ghosts[i]
+        self._ids = [None] * MAX_ROWS
+        return True
 
     def update(self, snapshot: Snapshot) -> BannerView:
         now = self._clock()
         self._hidden |= {k for k, v in self._ghosts.items() if v[1] <= now}
         self._ghosts = {k: v for k, v in self._ghosts.items() if v[1] > now}
+        self._lingering &= self._ghosts.keys()
         listed = ordered_rows(snapshot.prompts, resolve=False)
         if snapshot.status == "ok":  # only a reachable poll proves the server dropped the id
             self._hidden &= {row.id for row in listed}
-        listed_hidden = sum(1 for row in listed if row.id in self._hidden)
-        rows = [row for row in listed if row.id not in self._hidden]
-        by_id = {row.id: row for row in rows}
-        ids = [i if i in by_id or i in self._ghosts else None for i in self._ids]
-        queue = [row for row in rows if row.id not in ids]
-        for index, slot_id in enumerate(ids):
-            if slot_id is None and queue:
-                ids[index] = queue.pop(0).id
-        self._ids = ids
+        while True:
+            listed_hidden = sum(1 for row in listed if row.id in self._hidden)
+            rows = [row for row in listed if row.id not in self._hidden]
+            by_id = {row.id: row for row in rows}
+            ids = [i if i in by_id or i in self._ghosts else None for i in self._ids]
+            queue = [row for row in rows if row.id not in ids]
+            for index, slot_id in enumerate(ids):
+                if slot_id is None and queue:
+                    ids[index] = queue.pop(0).id
+            self._ids = ids
+            if not self._expire_all_decided():
+                break
+        ids = self._ids
         for slot_id in ids:  # session names only for the rows that fill the slots
             if slot_id is not None and slot_id in by_id:
                 by_id[slot_id] = named_row(by_id[slot_id])
