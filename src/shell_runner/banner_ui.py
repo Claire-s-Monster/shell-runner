@@ -363,6 +363,10 @@ class _Banner:
         status.get_style_context().add_class("banner-status")
         box.pack_end(status, False, False, 6)
         box.pack_start(content, True, True, 0)
+        # The window's show_all() must not map every row: _render decides which slots show.
+        # Show the row's own children now; the box, "+N more" and status are set per render.
+        content.show_all()
+        box.set_no_show_all(True)
         slot = _Slot(
             box, content, events, scroller, tier, source, command, note, buttons, more, status
         )
@@ -614,14 +618,17 @@ class _Banner:
         ids = {row.id for row in view.slots if row is not None}
         self.notes = {key: note for key, note in self.notes.items() if key in ids}
         self._sync_dialog(ids, view)
+        # Only occupied slots show, but slot 0 always (the window hides itself when empty).
+        flags = [row is not None or index == 0 for index, row in enumerate(view.slots)]
+        if view.visible:  # right before the window maps, so a 1-row banner never shows 3
+            for slot, flag in zip(self.slots, flags, strict=True):
+                slot.box.set_visible(flag)
         if view.visible and not self.shown:
             self._show()
         elif not view.visible and self.shown:
             self._hide()
         if not view.visible:
             return
-        # Only occupied slots show, but slot 0 always (the window hides itself when empty).
-        flags = [row is not None or index == 0 for index, row in enumerate(view.slots)]
         shown = sum(flags)
         last_visible = max(index for index, flag in enumerate(flags) if flag)
         for index, (slot, row) in enumerate(zip(self.slots, view.slots, strict=True)):

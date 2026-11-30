@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -97,15 +99,29 @@ _name_cache: dict[tuple[str, str], tuple[float, str | None]] = {}
 _sessions_index: dict[str, tuple[float, dict[str, str]]] = {}
 
 
+MAX_SESSION_FILES = 64  # session files read per index rebuild
+MAX_PROJECT_DIRS = 512  # project directories looked at for one title sidecar
+
+
 def _read_json(path: Path) -> Any:
+    """Parse a small regular file; symlinks, FIFOs and other special files are ignored."""
+    fd = -1
     try:
-        with path.open("rb") as handle:
+        # O_NONBLOCK: opening a FIFO must never wait for a writer; O_NOFOLLOW: no symlinks.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1  # the file object owns the descriptor now
             raw = handle.read(MAX_JSON_BYTES + 1)
         if len(raw) > MAX_JSON_BYTES:
             return None
         return json.loads(raw)
     except (OSError, ValueError, RecursionError):  # unreadable, malformed, too deep: ignore
         return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _non_empty(value: object) -> str | None:
@@ -116,14 +132,20 @@ def _non_empty(value: object) -> str | None:
 
 
 def _build_sessions_index(home: Path) -> dict[str, str]:
-    """session id -> name from sessions/*.json; the first file (sorted) wins per id."""
+    """session id -> name from sessions/*.json; at most MAX_SESSION_FILES files are read."""
     index: dict[str, str] = {}
+    names: list[str] = []
     try:
-        paths = sorted((home / "sessions").glob("*.json"))
+        with os.scandir(home / "sessions") as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    names.append(entry.name)
+                    if len(names) >= MAX_SESSION_FILES:
+                        break
     except OSError:
         return index
-    for path in paths:
-        data = _read_json(path)
+    for file_name in sorted(names):
+        data = _read_json(home / "sessions" / file_name)
         if not isinstance(data, dict):
             continue
         session_id, name = data.get("sessionId"), _non_empty(data.get("name"))
@@ -143,11 +165,14 @@ def _lookup_session_name(agent_id: str, home: Path, now: float) -> str | None:
     if name:
         return name
     try:  # index miss: one targeted glob for this uuid only
-        for path in sorted((home / "projects").glob(f"*/{agent_id}/custom-title.json")):
-            data = _read_json(path)
-            title = _non_empty(data.get("customTitle")) if isinstance(data, dict) else None
-            if title:
-                return title
+        with os.scandir(home / "projects") as entries:
+            for count, entry in enumerate(entries):
+                if count >= MAX_PROJECT_DIRS:
+                    break
+                data = _read_json(Path(entry.path) / agent_id / "custom-title.json")
+                title = _non_empty(data.get("customTitle")) if isinstance(data, dict) else None
+                if title:
+                    return title
     except OSError:
         return None
     return None

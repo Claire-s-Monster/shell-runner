@@ -996,6 +996,32 @@ def test_a_slot_reused_by_another_prompt_stops_its_pan_and_resets_the_scroll(
     assert slot.row_id == "p2"
 
 
+def test_slot_visibility_is_right_when_the_window_is_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, window, _calls = _make_banner(monkeypatch)
+    seen: list[list[bool]] = []
+    window.show_all = lambda: seen.append([slot.box.visible for slot in ban.slots])  # type: ignore[method-assign]
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert seen == [[True, False, False]]  # one row: the others are hidden before mapping
+    for slot in ban.slots:  # show_all must not re-show a row the render hid
+        assert ("set_no_show_all", (True,)) in slot.box.recorded
+
+
+def test_a_poll_between_the_click_and_the_result_still_leaves_the_outcome_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))
+    _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_ONCE)
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p2"),), status="ok"))  # p1 dropped
+    _drain_one(ban)  # the worker's result arrives after the poll
+    assert ban.view is not None
+    assert ban.view.ghosts == frozenset({"p1"})
+    assert ban.slots[0].note.text == "✓"
+
+
 def test_a_failed_strut_write_is_retried_on_the_next_allocation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

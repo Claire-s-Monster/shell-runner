@@ -263,6 +263,52 @@ def test_deeply_nested_and_oversized_files_give_none_and_never_raise(tmp_path: P
     assert banner.resolve_session_name(UUID, home) is None
 
 
+def test_a_symlinked_session_file_is_ignored(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"sessionId": UUID, "name": "escaped"}), encoding="utf-8")
+    (home / "sessions" / "link.json").symlink_to(outside)
+    assert banner._read_json(home / "sessions" / "link.json") is None
+    assert banner.resolve_session_name(UUID, home) is None
+
+
+def test_a_fifo_is_ignored_and_does_not_block(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    os.mkfifo(home / "sessions" / "pipe.json")
+    folder = home / "projects" / "p" / UUID
+    folder.mkdir(parents=True)
+    os.mkfifo(folder / "custom-title.json")
+    assert banner._read_json(home / "sessions" / "pipe.json") is None
+    assert banner.resolve_session_name(UUID, home) is None
+
+
+def test_a_regular_file_is_still_read(tmp_path: Path) -> None:
+    path = tmp_path / "ok.json"
+    path.write_text('{"a": 1}', encoding="utf-8")
+    assert banner._read_json(path) == {"a": 1}
+
+
+def test_the_sessions_index_reads_at_most_the_capped_number_of_files(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    for number in range(banner.MAX_SESSION_FILES + 10):
+        _registry(home, f"s{number:03}", f"{number:08}-0000-0000-0000-000000000000", f"n{number}")
+    assert len(banner._build_sessions_index(home)) == banner.MAX_SESSION_FILES
+
+
+def test_the_sidecar_scan_stops_after_the_project_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _claude_home(tmp_path)
+    for number in range(8):
+        (home / "projects" / f"p{number}").mkdir(parents=True)
+    monkeypatch.setattr(banner, "MAX_PROJECT_DIRS", 3)
+    reads: list[Path] = []
+    monkeypatch.setattr(banner, "_read_json", lambda path: reads.append(path))
+    assert banner.resolve_session_name(UUID, home) is None
+    sidecar_reads = [p for p in reads if p.name == "custom-title.json"]
+    assert len(sidecar_reads) == 3
+
+
 def test_an_unexpected_error_in_the_lookup_gives_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
