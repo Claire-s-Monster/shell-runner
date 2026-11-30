@@ -618,8 +618,11 @@ class _Banner:
         ids = {row.id for row in view.slots if row is not None}
         self.notes = {key: note for key, note in self.notes.items() if key in ids}
         self._sync_dialog(ids, view)
-        # Only occupied slots show, but slot 0 always (the window hides itself when empty).
+        # Only occupied slots show, but slot 0 always (the window hides itself when empty),
+        # and the last one whenever "+N more" must be shown (it carries that button).
         flags = [row is not None or index == 0 for index, row in enumerate(view.slots)]
+        if view.more > 0:
+            flags[-1] = True
         if view.visible:  # right before the window maps, so a 1-row banner never shows 3
             for slot, flag in zip(self.slots, flags, strict=True):
                 slot.box.set_visible(flag)
@@ -685,8 +688,8 @@ class _Banner:
             button.set_tooltip_text(row.reuse_block_reason if blocked else None)
 
     def _render_more(self, view: banner.BannerView) -> None:
-        # "+N more" lives on the last slot. N > 0 means the three slots are all occupied,
-        # so that slot is shown. While unreachable the status label replaces it.
+        # "+N more" lives on the last slot, which _render keeps visible whenever N > 0
+        # (even if filtering left fewer rows). While unreachable the status label replaces it.
         more = self.slots[-1].more
         label = None if view.unreachable else view.more_label
         more.set_visible(label is not None)

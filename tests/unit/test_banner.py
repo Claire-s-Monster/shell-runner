@@ -397,6 +397,24 @@ def test_a_traversal_looking_agent_id_touches_no_file(
     assert banner.resolve_session_name(agent, home) is None
 
 
+def test_duplicate_registry_records_resolve_to_the_newest_file(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    _registry(home, "a-new", UUID, "current")
+    _registry(home, "b-old", UUID, "stale")
+    os.utime(home / "sessions" / "a-new.json", (2000, 2000))
+    os.utime(home / "sessions" / "b-old.json", (1000, 1000))
+    assert banner.resolve_session_name(UUID, home) == "current"
+
+
+def test_duplicate_sidecars_resolve_to_the_newest_file(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    _sidecar(home, UUID, "stale", project="a")
+    _sidecar(home, UUID, "current", project="b")
+    os.utime(home / "projects" / "a" / UUID / "custom-title.json", (1000, 1000))
+    os.utime(home / "projects" / "b" / UUID / "custom-title.json", (2000, 2000))
+    assert banner.resolve_session_name(UUID, home) == "current"
+
+
 def test_the_name_cache_expires_after_the_ttl_and_caches_misses(tmp_path: Path) -> None:
     home = _claude_home(tmp_path)
     clock = Clock()

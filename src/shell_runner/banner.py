@@ -132,19 +132,23 @@ def _non_empty(value: object) -> str | None:
 
 
 def _build_sessions_index(home: Path) -> dict[str, str]:
-    """session id -> name from sessions/*.json; at most MAX_SESSION_FILES files are read."""
-    index: dict[str, str] = {}
-    names: list[str] = []
+    """session id -> name from sessions/*.json; at most MAX_SESSION_FILES files are read.
+
+    When several files name the same session, the most recently modified one wins
+    (file name breaks a tie), so a stale record never hides the current name.
+    """
+    names: list[tuple[float, str]] = []
     try:
         with os.scandir(home / "sessions") as entries:
             for entry in entries:
                 if entry.name.endswith(".json"):
-                    names.append(entry.name)
+                    names.append((_mtime(entry.path), entry.name))
                     if len(names) >= MAX_SESSION_FILES:
                         break
     except OSError:
-        return index
-    for file_name in sorted(names):
+        return {}
+    index: dict[str, str] = {}
+    for _stamp, file_name in sorted(names, reverse=True):  # newest first: first seen wins
         data = _read_json(home / "sessions" / file_name)
         if not isinstance(data, dict):
             continue
@@ -152,6 +156,13 @@ def _build_sessions_index(home: Path) -> dict[str, str]:
         if isinstance(session_id, str) and name:
             index.setdefault(session_id, name)
     return index
+
+
+def _mtime(path: str | Path) -> float:
+    try:
+        return os.stat(path, follow_symlinks=False).st_mtime
+    except OSError:
+        return 0.0
 
 
 def _lookup_session_name(agent_id: str, home: Path, now: float) -> str | None:
@@ -164,18 +175,22 @@ def _lookup_session_name(agent_id: str, home: Path, now: float) -> str | None:
     name = built[1].get(agent_id)
     if name:
         return name
-    try:  # index miss: one targeted glob for this uuid only
+    newest: tuple[float, str] | None = None  # the most recently written sidecar wins
+    try:  # index miss: one targeted lookup for this uuid in each project directory
         with os.scandir(home / "projects") as entries:
             for count, entry in enumerate(entries):
                 if count >= MAX_PROJECT_DIRS:
                     break
-                data = _read_json(Path(entry.path) / agent_id / "custom-title.json")
+                path = Path(entry.path) / agent_id / "custom-title.json"
+                data = _read_json(path)
                 title = _non_empty(data.get("customTitle")) if isinstance(data, dict) else None
                 if title:
-                    return title
+                    candidate = (_mtime(path), title)
+                    if newest is None or candidate[0] > newest[0]:
+                        newest = candidate
     except OSError:
-        return None
-    return None
+        pass
+    return newest[1] if newest else None
 
 
 def _remember(key: tuple[str, str], now: float, name: str | None) -> None:

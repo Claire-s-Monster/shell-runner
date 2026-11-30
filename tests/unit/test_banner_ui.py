@@ -1199,6 +1199,16 @@ def test_a_blank_first_slot_stays_visible_and_a_lingering_row_counts(
     assert _visible_boxes(ban) == [True, True, False]
 
 
+def test_the_more_button_keeps_its_slot_visible_when_fewer_rows_remain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"), more=3)  # the server total outran the rows left
+    ban._render()
+    assert _visible_boxes(ban) == [True, False, True]
+    assert ban.slots[-1].more.visible
+
+
 def _status(ban: banner_ui._Banner) -> list[bool]:
     return [slot.status.visible for slot in ban.slots]
 
@@ -1276,6 +1286,11 @@ def _css(ban: banner_ui._Banner) -> str:
 def test_the_css_carries_the_palette(monkeypatch: pytest.MonkeyPatch) -> None:
     ban, _window, _calls = _make_banner(monkeypatch)
     css = _css(ban)
+    # the provider must also be registered, or the palette never reaches the screen
+    ban.gtk.StyleContext.add_provider_for_screen.assert_called_once()
+    assert ban.gtk.StyleContext.add_provider_for_screen.call_args.args[1] is (
+        ban.gtk.CssProvider.return_value
+    )
     for colour in (
         banner_ui.BG,
         banner_ui.ROW_ALT_BG,
