@@ -13,7 +13,9 @@ import ctypes.util
 import functools
 import signal
 import threading
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +38,17 @@ BANNER_H = banner.MAX_ROWS * ROW_H  # only the window's minimum size request, ne
 XA_CARDINAL = 6
 PROP_MODE_REPLACE = 0
 STRUT_PROPERTY = b"_NET_WM_STRUT_PARTIAL"
+ACTIONS = (
+    (banner.APPROVE_ONCE, "Once"),
+    (banner.DENY, "Deny"),
+    (banner.APPROVE_TEMPLATE, "Templ."),
+    (banner.APPROVE_GLOBAL, "Glob."),
+)
+BUTTON_LABELS = dict(ACTIONS)
+PAN_STEP_PX = 3
+PAN_INTERVAL_MS = 40
+APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
+RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -165,6 +178,22 @@ def approve_safely(
 # and returns False.
 
 
+@dataclass
+class _Slot:
+    """The widgets of one banner line."""
+
+    box: Any
+    content: Any
+    events: Any
+    scroller: Any
+    tier: Any
+    command: Any
+    note: Any
+    buttons: dict[str, Any]
+    more: Any  # only the last slot has the "+N more" / unreachable button
+    pan_timer: int | None = None
+
+
 class _Banner:
     """Owns the dock window, the GLib loop and the poll worker."""
 
@@ -189,8 +218,9 @@ class _Banner:
         self.busy: set[str] = set()  # prompt ids with an approve call in flight
         # GLib source id of the "resolved elsewhere" close timer
         self.dialog_timer: int | None = None
+        self.approvals: list[threading.Thread] = []  # approve workers, joined briefly at exit
         self.notes: dict[str, tuple[str, bool]] = {}  # prompt id -> (text, is_error)
-        self.slots: list[Any] = []
+        self.slots: list[_Slot] = []
         self.dialog: Any = None
         self.dialog_id = ""
         self.dialog_confirm: Any = None
@@ -214,8 +244,220 @@ class _Banner:
         window.connect("size-allocate", self._on_allocate)
         box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=0)
         window.add(box)
+        for index in range(banner.MAX_ROWS):
+            slot = self._build_slot(index)
+            self.slots.append(slot)
+            box.pack_start(slot.box, False, False, 0)
         self.window = window
         self.box = box
+
+    def _build_slot(self, index: int) -> _Slot:
+        gtk = self.gtk
+        box = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_size_request(-1, ROW_H)
+        content = gtk.Box(orientation=gtk.Orientation.HORIZONTAL, spacing=6)
+        tier = gtk.Label(label="")
+        command = gtk.Label(label="", xalign=0.0)
+        scroller = gtk.ScrolledWindow()
+        scroller.set_policy(gtk.PolicyType.EXTERNAL, gtk.PolicyType.NEVER)  # clipped, no bar
+        scroller.add(command)
+        events = gtk.EventBox()
+        events.add_events(
+            self.gdk.EventMask.ENTER_NOTIFY_MASK | self.gdk.EventMask.LEAVE_NOTIFY_MASK
+        )
+        events.add(scroller)
+        note = gtk.Label(label="")
+        content.pack_start(tier, False, False, 6)
+        content.pack_start(events, True, True, 0)
+        content.pack_start(note, False, False, 0)
+        buttons: dict[str, Any] = {}
+        for decision, label in ACTIONS:
+            button = gtk.Button(label=label)
+            button.connect("clicked", self._on_clicked, index, decision)
+            content.pack_start(button, False, False, 0)
+            buttons[decision] = button
+        more = None
+        if index == banner.MAX_ROWS - 1:
+            more = gtk.Button(label="")
+            more.set_relief(gtk.ReliefStyle.NONE)
+            more.connect("clicked", self._on_more)
+            box.pack_end(more, False, False, 6)
+        box.pack_start(content, True, True, 0)
+        slot = _Slot(box, content, events, scroller, tier, command, note, buttons, more)
+        events.connect("enter-notify-event", self._pan_start, slot)
+        events.connect("leave-notify-event", self._pan_stop, slot)
+        return slot
+
+    # Hover pans a clipped long command; the tooltip and the confirm dialog show it in full.
+    def _pan_start(self, _widget: Any, _event: Any, slot: _Slot) -> bool:
+        if slot.pan_timer is None:
+            slot.pan_timer = self.glib.timeout_add(PAN_INTERVAL_MS, self._pan_step, slot)
+        return False
+
+    def _pan_step(self, slot: _Slot) -> bool:
+        adjustment = slot.scroller.get_hadjustment()
+        limit = adjustment.get_upper() - adjustment.get_page_size()
+        value = min(adjustment.get_value() + PAN_STEP_PX, limit)
+        adjustment.set_value(value)
+        if value >= limit:
+            slot.pan_timer = None  # the source removes itself by returning False
+            return False
+        return True
+
+    def _pan_stop(self, _widget: Any, _event: Any, slot: _Slot) -> bool:
+        if slot.pan_timer is not None:
+            self.glib.source_remove(slot.pan_timer)
+            slot.pan_timer = None
+        slot.scroller.get_hadjustment().set_value(0)
+        return False
+
+    def _on_more(self, _button: Any) -> None:
+        open_ui(self.args.ui_url)
+
+    # --- actions ------------------------------------------------------------------------
+
+    def _row_at(self, index: int) -> banner.BannerRow | None:
+        """The row in slot `index` if it can be acted on right now."""
+        view = self.view
+        if view is None or view.unreachable:
+            return None
+        row = view.slots[index]
+        if row is None or row.id in self.busy or row.id in view.ghosts:
+            return None
+        return row
+
+    @staticmethod
+    def _reusable(row: banner.BannerRow) -> bool:
+        return row.can_reuse and row.reuse_block_reason is None
+
+    def _on_clicked(self, _button: Any, index: int, decision: str) -> None:
+        row = self._row_at(index)
+        if row is None:
+            return
+        if decision in banner.TEMPLATE_DECISIONS:
+            if self._reusable(row):  # also gated here: sensitivity alone is not a guard
+                self._open_dialog(row, decision)
+            return
+        self._start(row.id, decision)
+
+    def _start(self, prompt_id: str, decision: str) -> None:
+        self.busy.add(prompt_id)
+        self.notes.pop(prompt_id, None)
+        try:
+            self._render()
+            thread = threading.Thread(target=self._send, args=(prompt_id, decision), daemon=True)
+            thread.start()
+        except Exception as exc:  # no worker will ever post _done, so unlock the row here
+            banner.log(f"could not start the approve call: {type(exc).__name__}: {exc}")
+            self.busy.discard(prompt_id)
+            self.notes[prompt_id] = ("could not send", True)
+            self._render()
+            return
+        self.approvals = [t for t in self.approvals if t.is_alive()]
+        self.approvals.append(thread)
+
+    # Worker thread: the approve call can block for up to 5 s, so it never runs on GTK.
+    # It touches no widget or UI state; only the result crosses back through idle_add.
+    def _send(self, prompt_id: str, decision: str) -> None:
+        result = approve_safely(self.post_url, prompt_id, decision)
+        self.glib.idle_add(self._done, prompt_id, result)
+
+    def _done(self, prompt_id: str, result: banner.ApproveResult) -> bool:
+        self.busy.discard(prompt_id)
+        settles = result.outcome in banner.SETTLING_OUTCOMES
+        self.notes[prompt_id] = (banner.result_note(result), not settles)
+        if settles and self.snapshot is not None:
+            # A decided row becomes a ghost: it keeps its slot and shows its note (even
+            # after /pending drops the prompt) for NOTE_SECONDS, with its buttons off.
+            self.tracker.settle(prompt_id)
+            self.view = self.tracker.update(self.snapshot)
+            self.glib.timeout_add(int(banner.NOTE_SECONDS * 1000) + 100, self._expire)
+        self._render()
+        return False
+
+    def _expire(self) -> bool:
+        """Re-feed the last poll so the tracker drops ghosts whose note time is over."""
+        if self.snapshot is not None:
+            self.view = self.tracker.update(self.snapshot)
+            self._render()
+        return False
+
+    # --- confirm dialog for the reusable grants -------------------------------------------
+
+    def _open_dialog(self, row: banner.BannerRow, decision: str) -> None:
+        if self.dialog is not None:
+            return
+        self._cancel_dialog_timer()  # never inherit a timer from an earlier dialog
+        gtk = self.gtk
+        dialog = gtk.Dialog(
+            title="Confirm reusable approval", transient_for=self.window, modal=True
+        )
+        dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
+        confirm = dialog.add_button("Confirm", gtk.ResponseType.OK)
+        lines = [f"Command: {row.command}", f"Template: {row.template}", "→ T2"]
+        if decision == banner.APPROVE_GLOBAL:
+            lines.append("Applies in every project")
+        area = dialog.get_content_area()
+        for text in lines:
+            label = gtk.Label(label=text, xalign=0.0)
+            label.set_line_wrap(True)
+            label.set_line_wrap_mode(self.pango.WrapMode.WORD_CHAR)
+            label.set_max_width_chars(90)
+            label.set_selectable(True)
+            area.pack_start(label, False, False, 6)
+        note = gtk.Label(label="", xalign=0.0)
+        note.get_style_context().add_class("banner-error")
+        area.pack_start(note, False, False, 6)
+        dialog.connect("response", self._on_response, row.id, decision)
+        self.dialog, self.dialog_id = dialog, row.id
+        self.dialog_confirm, self.dialog_note = confirm, note
+        dialog.show_all()
+
+    def _current_row(self, prompt_id: str) -> banner.BannerRow | None:
+        view = self.view
+        if view is None or view.unreachable or prompt_id in view.ghosts:
+            return None
+        return next((r for r in view.slots if r is not None and r.id == prompt_id), None)
+
+    def _on_response(self, dialog: Any, response: Any, prompt_id: str, decision: str) -> None:
+        if dialog is not self.dialog:
+            return
+        confirmed = response == self.gtk.ResponseType.OK
+        self._cancel_dialog_timer()
+        dialog.destroy()
+        self.dialog = None
+        self.dialog_id = ""
+        self.dialog_confirm = self.dialog_note = None
+        row = self._current_row(prompt_id)
+        if confirmed and row is not None and row.id not in self.busy and self._reusable(row):
+            self._start(prompt_id, decision)
+
+    def _sync_dialog(self, ids: set[str], view: banner.BannerView) -> None:
+        """Called on every render: close the dialog when its prompt resolved elsewhere."""
+        if self.dialog is None:
+            return
+        if self.dialog_id not in ids:
+            self.dialog_note.set_text("resolved elsewhere")
+            self.dialog_confirm.set_sensitive(False)
+            if self.dialog_timer is None:  # schedule the close once, however many polls pass
+                self.dialog_timer = self.glib.timeout_add(
+                    RESOLVED_CLOSE_MS, self._close_dialog, self.dialog
+                )
+            return
+        self.dialog_confirm.set_sensitive(not view.unreachable)
+        self.dialog_note.set_text(banner.UNREACHABLE_NOTE if view.unreachable else "")
+
+    def _cancel_dialog_timer(self) -> None:
+        if self.dialog_timer is not None:
+            self.glib.source_remove(self.dialog_timer)
+            self.dialog_timer = None
+
+    def _close_dialog(self, dialog: Any) -> bool:
+        """Timer callback bound to ONE dialog: a stale timer can never close a newer one."""
+        if dialog is not None and self.dialog is dialog:
+            self.dialog_timer = None  # this source ends by returning False below
+            dialog.response(self.gtk.ResponseType.CANCEL)
+        return False
 
     def run(self) -> int:
         for signum in (signal.SIGTERM, signal.SIGINT):
@@ -231,8 +473,15 @@ class _Banner:
                     clear_strut(self.xid)
                 except Exception as exc:  # best effort; must not mask the original error
                     banner.log(f"clearing the strut failed: {exc!r}")
+            self._join_approvals()
             worker.join(timeout=self.args.interval + 6)
         return self.code
+
+    def _join_approvals(self) -> None:
+        """Give in-flight approve calls a short, total-bounded chance to finish."""
+        deadline = time.monotonic() + APPROVE_JOIN_S
+        for thread in self.approvals:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     # Worker thread: http_fetch can block for about 5 s, so it never runs on GTK.
     def _work(self) -> None:
@@ -261,10 +510,53 @@ class _Banner:
         view = self.view
         if view is None:
             return
+        ids = {row.id for row in view.slots if row is not None}
+        self.notes = {key: note for key, note in self.notes.items() if key in ids}
+        self._sync_dialog(ids, view)
         if view.visible and not self.shown:
             self._show()
         elif not view.visible and self.shown:
             self._hide()
+        if not view.visible:
+            return
+        for slot, row in zip(self.slots, view.slots, strict=True):
+            self._render_slot(slot, row, view)
+        self._render_more(view)
+
+    def _render_slot(
+        self, slot: _Slot, row: banner.BannerRow | None, view: banner.BannerView
+    ) -> None:
+        slot.content.set_visible(row is not None)  # a blank slot keeps its height
+        # The last slot's box also holds the "+N more" button, so dim it even when blank.
+        slot.box.set_opacity(0.5 if view.unreachable else 1.0)
+        if row is None:
+            self._pan_stop(None, None, slot)  # no stale pan timer or scroll offset on reuse
+            return
+        busy = row.id in self.busy
+        locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
+        slot.tier.set_text(row.tier)
+        slot.command.set_text(row.command)
+        slot.events.set_tooltip_text(row.command)
+        text, is_error = self.notes.get(row.id, ("", False))
+        slot.note.set_text(text)
+        context = slot.note.get_style_context()
+        if is_error:
+            context.add_class("banner-error")
+        else:
+            context.remove_class("banner-error")
+        for decision, button in slot.buttons.items():
+            blocked = decision in banner.TEMPLATE_DECISIONS and not row.can_reuse
+            button.set_sensitive(not locked and not blocked)
+            button.set_label("…" if busy else BUTTON_LABELS[decision])
+            button.set_tooltip_text(row.reuse_block_reason if blocked else None)
+
+    def _render_more(self, view: banner.BannerView) -> None:
+        more = self.slots[-1].more
+        label = view.more_label
+        more.set_visible(label is not None)
+        if label is not None:
+            more.set_label(label)
+            more.set_sensitive(not view.unreachable)
 
     def _show(self) -> None:
         display = self.gdk.Display.get_default()
@@ -306,6 +598,8 @@ class _Banner:
         if self.xid:
             clear_strut(self.xid)
         self.window.hide()
+        for slot in self.slots:
+            self._pan_stop(None, None, slot)  # a hidden window must not keep pan timers
         self.shown = False
         self.strut_height = 0
 
