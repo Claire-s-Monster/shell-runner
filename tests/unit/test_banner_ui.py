@@ -923,10 +923,9 @@ def test_unreachable_greys_every_row_and_labels_the_more_button(
     for slot in ban.slots[:2]:
         assert slot.box.opacity == 0.5
         assert not any(b.sensitive for b in slot.buttons.values())
-    more = ban.slots[-1].more
-    assert more.visible
-    assert not more.sensitive
-    assert more.label == banner.UNREACHABLE_TEXT
+    assert ban.slots[1].status.visible
+    assert ban.slots[1].status.label == banner.UNREACHABLE_TEXT
+    assert not ban.slots[-1].more.visible
 
 
 def test_the_more_button_shows_the_overflow_count_and_hides_without_one(
@@ -1068,16 +1067,41 @@ def test_a_blank_first_slot_stays_visible_and_a_lingering_row_counts(
     assert _visible_boxes(ban) == [True, True, False]
 
 
-def test_unreachable_keeps_the_status_slot_visible(monkeypatch: pytest.MonkeyPatch) -> None:
-    ban, _window, _calls = _make_banner(monkeypatch)
-    ban.view = _full_view(_row("p1"), unreachable=True)
+def _status(ban: banner_ui._Banner) -> list[bool]:
+    return [slot.status.visible for slot in ban.slots]
+
+
+@pytest.mark.parametrize(
+    ("count", "boxes", "status"),
+    [
+        (1, [True, False, False], [True, False, False]),
+        (2, [True, True, False], [False, True, False]),
+        (3, [True, True, True], [False, False, True]),
+    ],
+)
+def test_unreachable_never_grows_the_banner_and_labels_the_last_visible_slot(
+    monkeypatch: pytest.MonkeyPatch, count: int, boxes: list[bool], status: list[bool]
+) -> None:
+    ban, window, _calls = _make_banner(monkeypatch)
+    rows = [_row(f"p{n}") for n in range(count)]
+    ban.view = _full_view(*rows, more=2 if count == 3 else 0)
     ban._render()
-    assert _visible_boxes(ban) == [True, False, True]
-    assert ban.slots[-1].more.visible
+    assert _status(ban) == [False, False, False]
+    resizes = len(_resizes(window))
+    ban.view = _full_view(*rows, unreachable=True)
+    ban._render()
+    assert _visible_boxes(ban) == boxes
+    assert _status(ban) == status
+    assert not ban.slots[-1].more.visible
     assert "banner-unreachable" in ban.slots[0].box.classes
-    ban.view = _full_view(_row("p1"))
+    assert len(_resizes(window)) == resizes  # the row count did not change
+    ban.view = _full_view(*rows, more=2 if count == 3 else 0)
     ban._render()
+    assert _visible_boxes(ban) == boxes
+    assert _status(ban) == [False, False, False]
+    assert ban.slots[-1].more.visible is (count == 3)
     assert "banner-unreachable" not in ban.slots[0].box.classes
+    assert len(_resizes(window)) == resizes  # recovery does not resize either
 
 
 def test_going_from_three_to_one_hides_slots_and_resizes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1172,6 +1196,7 @@ def test_hiding_and_showing_again_restores_the_slot_visibility(
         window.calls.append("show_all")
         for slot in ban.slots:
             slot.box.set_visible(True)
+            slot.status.set_visible(True)
             if slot.more is not None:
                 slot.more.set_visible(True)
 
@@ -1186,6 +1211,7 @@ def test_hiding_and_showing_again_restores_the_slot_visibility(
     assert ban.shown
     assert _visible_boxes(ban) == [True, False, False]
     assert not ban.slots[-1].more.visible
+    assert _status(ban) == [False, False, False]
 
 
 def test_the_widgets_carry_their_style_classes(monkeypatch: pytest.MonkeyPatch) -> None:

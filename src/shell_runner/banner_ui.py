@@ -68,6 +68,7 @@ CSS = f"""
 .banner-error {{ color: #c00000; }}
 .banner-root .banner-error {{ color: {ERROR_FG}; font-weight: bold; }}
 .banner-root .banner-unreachable label {{ color: {MUTED_FG}; }}
+.banner-root label.banner-status {{ color: {MUTED_FG}; }}
 .banner-root button {{
   background-image: none; background-color: {BUTTON_BG}; border: 1px solid {BUTTON_BORDER};
   border-radius: 4px; font-weight: bold; box-shadow: none; text-shadow: none;
@@ -237,7 +238,8 @@ class _Slot:
     command: Any
     note: Any
     buttons: dict[str, Any]
-    more: Any  # only the last slot has the "+N more" / unreachable button
+    more: Any  # only the last slot has the "+N more" button
+    status: Any  # "unreachable" message; shown on the last visible slot only
     pan_timer: int | None = None
 
 
@@ -351,8 +353,13 @@ class _Banner:
             more.set_relief(gtk.ReliefStyle.NONE)
             more.connect("clicked", self._on_more)
             box.pack_end(more, False, False, 6)
+        status = gtk.Label(label=banner.UNREACHABLE_TEXT)
+        status.get_style_context().add_class("banner-status")
+        box.pack_end(status, False, False, 6)
         box.pack_start(content, True, True, 0)
-        slot = _Slot(box, content, events, scroller, tier, source, command, note, buttons, more)
+        slot = _Slot(
+            box, content, events, scroller, tier, source, command, note, buttons, more, status
+        )
         events.connect("enter-notify-event", self._pan_start, slot)
         events.connect("leave-notify-event", self._pan_stop, slot)
         return slot
@@ -588,15 +595,15 @@ class _Banner:
             self._hide()
         if not view.visible:
             return
-        last = len(self.slots) - 1
-        shown = 0
+        # Only occupied slots show, but slot 0 always (the window hides itself when empty).
+        flags = [row is not None or index == 0 for index, row in enumerate(view.slots)]
+        shown = sum(flags)
+        last_visible = max(index for index, flag in enumerate(flags) if flag)
         for index, (slot, row) in enumerate(zip(self.slots, view.slots, strict=True)):
-            # Only occupied slots show, but slot 0 always (the window hides itself when
-            # empty). Unreachable also keeps the last slot, which holds the status label.
-            visible = row is not None or index == 0 or (index == last and view.unreachable)
-            slot.box.set_visible(visible)
-            shown += visible
+            slot.box.set_visible(flags[index])
             self._render_slot(slot, row, view)
+            # The unreachable message sits on the last visible slot: the banner never grows.
+            slot.status.set_visible(view.unreachable and index == last_visible)
         self._render_more(view)
         if self.shown_slots is not None and shown != self.shown_slots:
             # Shrink as well as grow: drop the size left from the taller content.
@@ -644,13 +651,12 @@ class _Banner:
 
     def _render_more(self, view: banner.BannerView) -> None:
         # "+N more" lives on the last slot. N > 0 means the three slots are all occupied,
-        # so that slot is shown; the unreachable label keeps the slot shown (see _render).
+        # so that slot is shown. While unreachable the status label replaces it.
         more = self.slots[-1].more
-        label = view.more_label
+        label = None if view.unreachable else view.more_label
         more.set_visible(label is not None)
         if label is not None:
             more.set_label(label)
-            more.set_sensitive(not view.unreachable)
 
     def _show(self) -> None:
         display = self.gdk.Display.get_default()
