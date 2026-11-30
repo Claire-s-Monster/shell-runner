@@ -669,10 +669,11 @@ async def _run_with_inline_budget(
 
 
 _UNPINNABLE_MESSAGE = (
-    "script path can't be pinned; rerun with a literal script path "
+    "script or executable path can't be pinned; rerun with a literal script path or "
+    "executable path "
     "(no variables, globs, command substitution or unidentified stdin producer; the "
-    "script must be a readable regular file): the command runs a script whose content "
-    "cannot be bound to an approval (issue #95)"
+    "file must be readable, regular, and within the supported size limit): the command "
+    "runs code whose content cannot be bound to an approval (issue #95)"
 )
 
 

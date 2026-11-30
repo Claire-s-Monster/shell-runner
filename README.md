@@ -440,7 +440,9 @@ file burns the approval and issues a fresh prompt. Such commands are never promo
   command substitution, `eval`, `xargs`, an unknown stdin producer, unparseable wrapper
   chains, unknown launchers that name an interpreter such as `ssh host bash`) is
   *unpinnable*: `shell_approve_pending` refuses every `approve_*` decision for it
-  ("script path can't be pinned; rerun with a literal script path"). Deny still works.
+  ("script or executable path can't be pinned; rerun with a literal script path or
+  executable path"). Deny still works. Directly executed ELF files are pinned by their
+  full content hash, including symlink targets, within a separate bounded size budget.
 - **Unlisted heads.** Only known launcher heads (`tmux`, `screen`, `script`, `watch`,
   `parallel`, `ssh`, `su`, `runuser`, `chroot`, `unshare`, `nsenter`, `firejail`, `bwrap`,
   `strace`, `ltrace`, `fakeroot`, `busybox`, `trap`, `alias`, `at`, `batch`, ...) are

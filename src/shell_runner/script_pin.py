@@ -46,10 +46,13 @@ MISSING = "missing"
 UNREADABLE = "unreadable"
 _UNHASHED = frozenset({MISSING, UNREADABLE})
 MAX_SCRIPT_BYTES = 64 << 20  # larger files are treated as unreadable (bounded hashing)
+# Directly executed native tools can be substantially larger than text scripts.  Keep
+# their hashing bounded too, but high enough for current self-contained Codex binaries.
+MAX_ELF_BYTES = 512 << 20
 _WARNINGS_LOCK = threading.Lock()
 _MAX_DEPTH = 3  # nested `-c` bodies
 _MAX_WRAP = 12
-MAX_TOTAL_BYTES = 64 << 20  # total bytes hashed per command
+MAX_TOTAL_BYTES = 64 << 20  # total non-large-ELF bytes hashed per command
 MAX_FILES = 32  # existing files hashed per command; over budget the command is unpinnable
 MAX_MISSING_FILES = 256  # absent candidates pinned as MISSING per command (bounds stat work)
 _UNRESOLVABLE_CHARS = "$`*?[{\n\0"
@@ -1764,6 +1767,8 @@ class ScriptRef:
     # False for a runner's manifest/makefile (make, pixi run, ...): pinned for one-shot
     # approvals, but template/verb approvals of the runner stay honoured
     script: bool = True
+    # A literal command path may name a large native executable rather than a text script.
+    direct_executable: bool = False
 
 
 @dataclass
@@ -2269,11 +2274,20 @@ class _Analyzer:
         else:
             self.plan.refs.append(ref)
 
-    def add_file(self, operand: str, *, script: bool = True) -> None:
+    def add_file(
+        self, operand: str, *, script: bool = True, direct_executable: bool = False
+    ) -> None:
         if not _literal(operand):
             self.unpin(f"script path {operand!r} is not a literal path")
             return
-        self.emit(ScriptRef(operand, tuple(self.bases), script=script))
+        self.emit(
+            ScriptRef(
+                operand,
+                tuple(self.bases),
+                script=script,
+                direct_executable=direct_executable,
+            )
+        )
 
     def _ref(self, operand: str, kind: str, names: tuple[str, ...]) -> None:
         """A runner's manifest/makefile search (pinned, but not a script run)."""
@@ -2416,7 +2430,7 @@ class _Analyzer:
             self.source(args)
         else:
             if "/" in head and posixpath.dirname(head) not in trusted_bin_dirs():
-                self.add_file(head)
+                self.add_file(head, direct_executable=True)
             self.dispatch(posixpath.basename(head), args, cmd, depth)
 
     def dispatch(self, base: str, args: list[str], cmd: _Simple, depth: int) -> None:
@@ -3440,10 +3454,13 @@ def _ref_paths(ref: ScriptRef, cwd: str) -> list[str]:
     return sorted(out)
 
 
-def _file_sha256(path: str, budget: list[int]) -> str:
+def _file_sha256(
+    path: str, budget: list[int], *, large_elf_budget: list[int] | None = None
+) -> str:
     """sha256 of a regular file, MISSING, or UNREADABLE (FIFO, device, directory, huge).
 
-    `budget` is the remaining total bytes for the command; going over it gives _OVER_BUDGET.
+    `budget` is the remaining ordinary-file bytes for the command. Direct executable refs
+    may additionally use `large_elf_budget`; going over either gives _OVER_BUDGET.
     """
     try:
         fd, opened = _open_regular(path)
@@ -3452,16 +3469,24 @@ def _file_sha256(path: str, budget: list[int]) -> str:
     except (OSError, ValueError):  # ValueError: embedded NUL
         return UNREADABLE
     try:
-        if opened.st_size > MAX_SCRIPT_BYTES:
+        active_budget = budget
+        limit = MAX_SCRIPT_BYTES
+        if opened.st_size > MAX_SCRIPT_BYTES and large_elf_budget is not None:
+            if opened.st_size > MAX_ELF_BYTES or os.read(fd, 4) != b"\x7fELF":
+                return UNREADABLE
+            os.lseek(fd, 0, os.SEEK_SET)
+            active_budget = large_elf_budget
+            limit = MAX_ELF_BYTES
+        elif opened.st_size > MAX_SCRIPT_BYTES:
             return UNREADABLE
-        budget[0] -= opened.st_size
-        if budget[0] < 0:
+        active_budget[0] -= opened.st_size
+        if active_budget[0] < 0:
             return _OVER_BUDGET
         digest = hashlib.sha256()
         total = 0
         while chunk := os.read(fd, 1 << 16):
             total += len(chunk)
-            if total > MAX_SCRIPT_BYTES:
+            if total > limit:
                 return UNREADABLE
             digest.update(chunk)
     except OSError:
@@ -3499,13 +3524,18 @@ def _hash_refs(refs: list[ScriptRef], cwd: str) -> tuple[dict[str, str], bool] |
     """Hash every candidate path of `refs`: (paths, ok), or None when over the file/byte caps."""
     paths: dict[str, str] = {}
     budget = [MAX_TOTAL_BYTES]
+    large_elf_budget = [MAX_ELF_BYTES]
     ok = True
     existing = missing = 0
     for ref in refs:
         candidates = _ref_paths(ref, cwd)
         for path in candidates:
             if path not in paths:
-                digest = paths[path] = _file_sha256(path, budget)
+                digest = paths[path] = _file_sha256(
+                    path,
+                    budget,
+                    large_elf_budget=large_elf_budget if ref.direct_executable else None,
+                )
                 if digest == MISSING:
                     missing += 1
                 else:

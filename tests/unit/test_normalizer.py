@@ -85,6 +85,11 @@ ENV = {"HOME": "/home/test"}
         ("cat ./foo/../../../etc/passwd", "cat <file_arg>"),
         # Unknown verb
         ("xxd ./binary", "xxd <cwd_path>"),
+        # Scoped npm package names are part of a path, not token separators.
+        (
+            "/opt/node_modules/@openai/codex/bin/codex --version",
+            "/opt/node_modules/@openai/codex/bin/codex --version",
+        ),
         # --- Safe-domain expansion: CI-log artifact hosts ---
         # Azure Blob Storage (GitHub Actions / conda-forge log artifacts)
         (
