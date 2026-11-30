@@ -1118,7 +1118,9 @@ def _normalize_internal(
         # Extend wordchars to keep common tokens together:
         # - + and % for format strings: `date +%s` → tokens `date`, `+%s`
         # - , for comma-separated values: `--json number,title` stays as one token
-        lex.wordchars += "+%,"
+        # Scoped npm package paths contain `@`; without it shlex splits
+        # `node_modules/@openai/...` into three tokens.
+        lex.wordchars += "+%,@"
         tokens = list(lex)
     except ValueError:
         state.warn("unbalanced_quotes")

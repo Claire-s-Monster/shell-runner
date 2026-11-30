@@ -192,6 +192,68 @@ def test_unchanged_script_tokenless_retry_executes(
     assert len(calls) == 1
 
 
+def test_large_literal_elf_is_pinned_and_approve_once_executes(
+    client: TestClient,
+    calls: list[Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binary = tmp_path / "codex"
+    binary.write_bytes(b"\x7fELF" + b"native-binary")
+    binary.chmod(0o755)
+    monkeypatch.setattr(script_pin, "MAX_SCRIPT_BYTES", 8)
+    monkeypatch.setattr(script_pin, "MAX_ELF_BYTES", 64)
+    command = f'{shlex.quote(str(binary))} exec -m model -s read-only "Reply: ok"'
+
+    pin = _pin(command, tmp_path)
+    assert pin.sha256 == hashlib.sha256(binary.read_bytes()).hexdigest()
+    assert not pin.unpinnable
+    prompt = _execute(client, command, tmp_path)["prompt"]
+    _approve(client, prompt["id"])
+    assert _execute(client, command, tmp_path)["decision"] == "executed"
+    assert len(calls) == 1
+
+
+def test_large_elf_symlink_pins_resolved_target(
+    client: TestClient,
+    calls: list[Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binary = tmp_path / "codex-target"
+    binary.write_bytes(b"\x7fELF" + b"native-binary")
+    binary.chmod(0o755)
+    link = tmp_path / "codex"
+    link.symlink_to(binary)
+    monkeypatch.setattr(script_pin, "MAX_SCRIPT_BYTES", 8)
+    monkeypatch.setattr(script_pin, "MAX_ELF_BYTES", 64)
+    command = f"{shlex.quote(str(link))} --version"
+
+    pin = _pin(command, tmp_path)
+    assert pin.paths == {str(binary.resolve()): hashlib.sha256(binary.read_bytes()).hexdigest()}
+    prompt = _execute(client, command, tmp_path)["prompt"]
+    _approve(client, prompt["id"])
+    assert _execute(client, command, tmp_path)["decision"] == "executed"
+    assert len(calls) == 1
+
+
+def test_oversized_non_elf_refusal_explains_size_limit(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool = tmp_path / "tool"
+    tool.write_bytes(b"not-an-elf-binary")
+    tool.chmod(0o755)
+    monkeypatch.setattr(script_pin, "MAX_SCRIPT_BYTES", 8)
+    command = f"{shlex.quote(str(tool))} --version"
+
+    prompt = _execute(client, command, tmp_path)["prompt"]
+    resp = _approve_raw(client, prompt["id"], "approve_once")
+    assert resp.status_code >= 400
+    assert "supported size limit" in resp.text
+
+
 def test_rewritten_script_tokenless_retry_reprompts_and_burns(
     client: TestClient, calls: list[Any], script: Path, tmp_path: Path
 ) -> None:
