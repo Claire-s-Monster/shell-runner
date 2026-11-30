@@ -179,6 +179,211 @@ def test_session_label_is_cwd_basename_then_agent(agent: object, cwd: object, la
     assert banner.session_label(agent, cwd) == label
 
 
+@pytest.fixture(autouse=True)
+def _isolated_session_names(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Never read the real ~/.claude and never share the name cache between tests."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "nohome"))
+    banner._name_cache.clear()
+    banner._sessions_index.clear()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _claude_home(tmp_path: Path) -> Path:
+    home = tmp_path / "claude"
+    (home / "sessions").mkdir(parents=True)
+    return home
+
+
+def _registry(home: Path, name: str, session_id: str, title: object) -> None:
+    (home / "sessions" / f"{name}.json").write_text(
+        json.dumps({"sessionId": session_id, "name": title}), encoding="utf-8"
+    )
+
+
+def _sidecar(home: Path, session_id: str, title: object, project: str = "p1") -> None:
+    folder = home / "projects" / project / session_id
+    folder.mkdir(parents=True)
+    (folder / "custom-title.json").write_text(json.dumps({"customTitle": title}), encoding="utf-8")
+
+
+def test_session_name_from_the_live_registry(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    _registry(home, "other", "11111111-1111-1111-1111-111111111111", "nope")
+    _registry(home, "123", UUID, "my session")
+    assert banner.resolve_session_name(UUID, home) == "my session"
+
+
+def test_session_name_from_the_title_sidecar_without_a_registry_entry(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    _registry(home, "123", UUID, "")  # empty name: fall through
+    _sidecar(home, UUID, "sidecar title")
+    assert banner.resolve_session_name(UUID, home) == "sidecar title"
+
+
+def test_the_registry_wins_over_the_sidecar(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    _registry(home, "123", UUID, "live")
+    _sidecar(home, UUID, "sidecar")
+    assert banner.resolve_session_name(UUID, home) == "live"
+
+
+def test_malformed_files_are_ignored(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    (home / "sessions" / "bad.json").write_text("{not json", encoding="utf-8")
+    (home / "sessions" / "list.json").write_text("[1, 2]", encoding="utf-8")
+    _registry(home, "num", UUID, 7)
+    folder = home / "projects" / "p" / UUID
+    folder.mkdir(parents=True)
+    (folder / "custom-title.json").write_bytes(b"\xff\xfe\x00")
+    assert banner.resolve_session_name(UUID, home) is None
+
+
+def test_deeply_nested_and_oversized_files_give_none_and_never_raise(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    depth = banner.MAX_JSON_BYTES - 10
+    (home / "sessions" / "deep.json").write_text("[" * depth, encoding="utf-8")
+    folder = home / "projects" / "p" / UUID
+    folder.mkdir(parents=True)
+    padding = " " * banner.MAX_JSON_BYTES
+    (folder / "custom-title.json").write_text(
+        f'{{"customTitle": "big"{padding}}}', encoding="utf-8"
+    )
+    assert banner.resolve_session_name(UUID, home) is None
+    big = home / "sessions" / "big.json"
+    big.write_text(f'{{"sessionId": "{UUID}", "name": "big"{padding}}}', encoding="utf-8")
+    banner._name_cache.clear()
+    banner._sessions_index.clear()
+    assert banner.resolve_session_name(UUID, home) is None
+
+
+def test_an_unexpected_error_in_the_lookup_gives_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_a: object) -> None:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(banner, "_build_sessions_index", boom)
+    assert banner.resolve_session_name(UUID, _claude_home(tmp_path)) is None
+
+
+def test_the_sessions_index_is_rebuilt_only_after_the_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _claude_home(tmp_path)
+    other = "22222222-2222-2222-2222-222222222222"
+    _registry(home, "a", UUID, "alpha")
+    _registry(home, "b", other, "beta")
+    builds: list[Path] = []
+    real = banner._build_sessions_index
+    monkeypatch.setattr(banner, "_build_sessions_index", lambda h: builds.append(h) or real(h))
+    clock = Clock()
+    assert banner.resolve_session_name(UUID, home, clock) == "alpha"
+    clock.now += 5
+    assert banner.resolve_session_name(other, home, clock) == "beta"
+    assert banner.resolve_session_name("33333333-3333-3333-3333-333333333333", home, clock) is None
+    assert len(builds) == 1
+    clock.now += banner.NAME_TTL_S
+    assert banner.resolve_session_name(other, home, clock) == "beta"
+    assert len(builds) == 2
+
+
+def test_the_name_cache_drops_expired_entries_and_is_capped(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    clock = Clock()
+    ids = [f"{n:08x}-0000-0000-0000-000000000000" for n in range(banner.NAME_CACHE_MAX + 10)]
+    for agent in ids:
+        banner.resolve_session_name(agent, home, clock)
+    assert len(banner._name_cache) == banner.NAME_CACHE_MAX
+    assert (str(home), ids[0]) not in banner._name_cache  # the oldest went first
+    assert (str(home), ids[-1]) in banner._name_cache
+    clock.now += banner.NAME_TTL_S + 1
+    banner.resolve_session_name(UUID, home, clock)
+    assert list(banner._name_cache) == [(str(home), UUID)]  # expired entries pruned
+
+
+def test_an_update_resolves_names_only_for_the_visible_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    monkeypatch.setattr(
+        banner, "resolve_session_name", lambda agent, *_a: calls.append(agent) or f"n-{agent[:2]}"
+    )
+    agents = [f"{n}{n}111111-1111-1111-1111-111111111111" for n in range(1, 7)]
+    prompts = [{**at(n, f"p{n}"), "agent_id": agents[n - 1]} for n in range(1, 7)]
+    tracker = banner.SlotTracker()
+    view = tracker.update(snap(prompts))
+    assert len(calls) == banner.MAX_ROWS
+    assert [row.source for row in view.slots if row] == ["n-11", "n-22", "n-33"]
+    tracker.update(snap(prompts))
+    assert len(calls) == 2 * banner.MAX_ROWS
+
+
+def test_no_name_when_nothing_exists(tmp_path: Path) -> None:
+    assert banner.resolve_session_name(UUID, tmp_path / "missing") is None
+
+
+def test_a_non_uuid_gets_no_lookup_and_the_old_label(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    _registry(home, "x", "primary", "named")
+    assert banner.resolve_session_name("primary", home) is None
+    assert banner.session_label("primary", "/home/u/proj") == "proj · primary"
+    assert banner.session_label(UUID.upper(), "/x/y") == "y · 3F2B8C1E"
+
+
+@pytest.mark.parametrize("agent", ["../../etc/passwd", "*", UUID + "/../x", UUID.upper(), None])
+def test_a_traversal_looking_agent_id_touches_no_file(
+    agent: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _claude_home(tmp_path)
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("file access")
+
+    monkeypatch.setattr(Path, "glob", boom)
+    monkeypatch.setattr(Path, "read_text", boom)
+    assert banner.resolve_session_name(agent, home) is None
+
+
+def test_the_name_cache_expires_after_the_ttl_and_caches_misses(tmp_path: Path) -> None:
+    home = _claude_home(tmp_path)
+    clock = Clock()
+    assert banner.resolve_session_name(UUID, home, clock) is None
+    _registry(home, "123", UUID, "first")
+    clock.now += banner.NAME_TTL_S - 1
+    assert banner.resolve_session_name(UUID, home, clock) is None  # cached miss
+    clock.now += 2
+    assert banner.resolve_session_name(UUID, home, clock) == "first"
+    _registry(home, "123", UUID, "renamed")
+    assert banner.resolve_session_name(UUID, home, clock) == "first"  # still cached
+    clock.now += banner.NAME_TTL_S
+    assert banner.resolve_session_name(UUID, home, clock) == "renamed"
+
+
+def test_the_label_is_the_session_name_and_is_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".claude"
+    (home / "sessions").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    _registry(home, "123", UUID, "short name")
+    assert banner.session_label(UUID, "/work/proj") == "short name"
+    banner._name_cache.clear()
+    banner._sessions_index.clear()
+    _registry(home, "123", UUID, "n" * 100)
+    label = banner.session_label(UUID, "/work/proj")
+    assert label == "n" * banner.LABEL_LIMIT + "…"
+    [row] = banner.ordered_rows([{**prompt("p1"), "agent_id": UUID, "cwd": "/work/proj"}])
+    assert row.source == label
+    assert row.source_full == "n" * 100  # the hover text keeps the whole name
+
+
 def test_notes_linger_for_ten_seconds() -> None:
     assert banner.NOTE_SECONDS == 10.0
 

@@ -177,9 +177,9 @@ def test_real_libx11_binds_the_data_pointer_and_long_is_64_bit() -> None:
 # --- geometry constants --------------------------------------------------------------
 
 
-def test_banner_height_is_only_a_minimum_of_max_rows_rows() -> None:
+def test_the_minimum_height_is_one_row() -> None:
     assert banner_ui.ROW_H == 30
-    assert banner_ui.BANNER_H == banner.MAX_ROWS * banner_ui.ROW_H
+    assert not hasattr(banner_ui, "BANNER_H")
 
 
 # --- approve catch-all ---------------------------------------------------------------
@@ -456,6 +456,7 @@ class FakeWindow:
         self.allocated = allocated
         self.calls: list[str] = []
         self.placed: list[tuple[str, int, int]] = []  # (set_size_request|resize|move, a, b)
+        self.context = FakeWidget()
 
     def set_size_request(self, width: int, height: int) -> None:
         self.placed.append(("set_size_request", width, height))
@@ -465,6 +466,9 @@ class FakeWindow:
 
     def move(self, x: int, y: int) -> None:
         self.placed.append(("move", x, y))
+
+    def get_style_context(self) -> FakeWidget:
+        return self.context
 
     def get_window(self) -> FakeGdkWindow:
         return self.gdk_window
@@ -489,6 +493,7 @@ def _make_banner(
     allocated: int = 94,
     worker: Callable[[threading.Event], None] | None = None,
     monitor_geo: tuple[int, int, int] = (0, 1920, 0),  # x, width, y
+    css_error: Exception | None = None,
 ) -> tuple[banner_ui._Banner, FakeWindow, list[tuple[str, int, Any]]]:
     strut_calls: list[tuple[str, int, Any]] = []
     monkeypatch.setattr(
@@ -503,6 +508,7 @@ def _make_banner(
     window = FakeWindow(xid, allocated)
     gtk = MagicMock()
     gtk.Window.return_value = window
+    gtk.CssProvider.return_value.load_from_data.side_effect = css_error
     for widget in ("Box", "Label", "ScrolledWindow", "EventBox", "Button"):
         getattr(gtk, widget).side_effect = lambda *_a, **kw: FakeWidget(**kw)
     geometry = SimpleNamespace(x=monitor_geo[0], width=monitor_geo[1], y=monitor_geo[2])
@@ -659,7 +665,7 @@ def test_the_banner_is_half_the_monitor_wide_and_centred(
     ban._render()
     y = monitor_geo[2]
     assert window.placed == [
-        ("set_size_request", width, banner_ui.BANNER_H),  # still only a minimum height
+        ("set_size_request", width, banner_ui.ROW_H),  # still only a minimum height
         ("resize", width, 1),
         ("move", x, y),
     ]
@@ -1022,6 +1028,183 @@ def test_the_more_button_opens_the_pending_prompts_page(
     callback, _argv = ban.slots[-1].more.handlers["clicked"]
     callback(ban.slots[-1].more)
     assert opened == [ban.args.ui_url]
+
+
+# --- one row growing per prompt ----------------------------------------------------------
+
+
+def _visible_boxes(ban: banner_ui._Banner) -> list[bool]:
+    return [slot.box.visible for slot in ban.slots]
+
+
+def _resizes(window: FakeWindow) -> list[tuple[str, int, int]]:
+    return [call for call in window.placed if call[0] == "resize"]
+
+
+def test_one_prompt_shows_one_slot_and_requests_one_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert _visible_boxes(ban) == [True, False, False]
+    assert ("set_size_request", 960, banner_ui.ROW_H) in window.placed
+
+
+def test_three_prompts_show_three_slots_and_the_more_button(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"), _row("p2"), _row("p3"), more=2)
+    ban._render()
+    assert _visible_boxes(ban) == [True, True, True]
+    assert ban.slots[-1].more.visible
+
+
+def test_a_blank_first_slot_stays_visible_and_a_lingering_row_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(None, _row("p2"), ghosts=frozenset({"p2"}))
+    ban._render()
+    assert _visible_boxes(ban) == [True, True, False]
+
+
+def test_unreachable_keeps_the_status_slot_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"), unreachable=True)
+    ban._render()
+    assert _visible_boxes(ban) == [True, False, True]
+    assert ban.slots[-1].more.visible
+    assert "banner-unreachable" in ban.slots[0].box.classes
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert "banner-unreachable" not in ban.slots[0].box.classes
+
+
+def test_going_from_three_to_one_hides_slots_and_resizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, window, _calls = _make_banner(monkeypatch)
+    ban.view = _full_view(_row("p1"), _row("p2"), _row("p3"))
+    ban._render()
+    assert _resizes(window) == [("resize", 960, 1)]  # only the one from _show
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert _visible_boxes(ban) == [True, False, False]
+    assert _resizes(window) == [("resize", 960, 1)] * 2
+    ban._render()  # unchanged: no further resize
+    assert len(_resizes(window)) == 2
+    ban.view = _full_view(_row("p1"), _row("p2"))
+    ban._render()  # growth resizes too
+    assert len(_resizes(window)) == 3
+    assert window.placed[-1] == ("resize", 960, 1)  # the x and width stay put: still centred
+    assert ban.geo == (480, 960, 0)
+
+
+def test_the_strut_follows_the_allocation_on_shrink(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, strut_calls = _make_banner(monkeypatch, allocated=94)
+    ban.view = _full_view(_row("p1"), _row("p2"), _row("p3"))
+    ban._render()
+    assert ban.strut_height == 94
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    ban._on_allocate(None, SimpleNamespace(height=banner_ui.ROW_H))
+    assert ban.strut_height == banner_ui.ROW_H
+    assert strut_calls[-1] == ("set", 42, banner_ui.strut_partial(480, 960, banner_ui.ROW_H))
+
+
+# --- dark theme ------------------------------------------------------------------------
+
+
+def _css(ban: banner_ui._Banner) -> str:
+    return ban.gtk.CssProvider.return_value.load_from_data.call_args.args[0].decode()
+
+
+def test_the_css_carries_the_palette(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    css = _css(ban)
+    for colour in (
+        banner_ui.BG,
+        banner_ui.ROW_ALT_BG,
+        banner_ui.FG,
+        banner_ui.SOURCE_FG,
+        banner_ui.COMMAND_FG,
+        banner_ui.TIER_FG,
+        banner_ui.BUTTON_BG,
+        banner_ui.BUTTON_BORDER,
+        banner_ui.BUTTON_HOVER_BG,
+        banner_ui.ONCE_FG,
+        banner_ui.DENY_FG,
+        banner_ui.REUSE_FG,
+        banner_ui.NOTE_FG,
+        banner_ui.ERROR_FG,
+        banner_ui.MORE_FG,
+        banner_ui.MUTED_FG,
+    ):
+        assert colour in css
+    assert "#1e1e2e" in css
+    assert "background-image: none" in css
+    assert ".banner-error" in css
+
+
+def test_inner_boxes_are_transparent_so_the_zebra_row_shows() -> None:
+    assert ".banner-root box { background-color: transparent; }" in banner_ui.CSS
+    assert f".banner-root box.banner-alt {{ background-color: {banner_ui.ROW_ALT_BG}; }}" in (
+        banner_ui.CSS
+    )
+    assert f".banner-root {{ background-color: {banner_ui.BG}" in banner_ui.CSS
+
+
+def test_a_css_failure_is_logged_and_the_banner_runs_unstyled(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch, css_error=RuntimeError("bad css"))
+    ban.gtk.StyleContext.add_provider_for_screen.assert_not_called()
+    assert "running unstyled" in capsys.readouterr().err
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert ban.shown
+
+
+def test_hiding_and_showing_again_restores_the_slot_visibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, window, _calls = _make_banner(monkeypatch)
+
+    def show_all() -> None:  # GTK's show_all shows every child again, hidden ones included
+        window.calls.append("show_all")
+        for slot in ban.slots:
+            slot.box.set_visible(True)
+            if slot.more is not None:
+                slot.more.set_visible(True)
+
+    window.show_all = show_all  # type: ignore[method-assign]
+    ban.view = _full_view(_row("p1"), _row("p2"), _row("p3"), more=2)
+    ban._render()
+    ban.view = _full_view()
+    ban._render()
+    assert not ban.shown
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert ban.shown
+    assert _visible_boxes(ban) == [True, False, False]
+    assert not ban.slots[-1].more.visible
+
+
+def test_the_widgets_carry_their_style_classes(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, window, _calls = _make_banner(monkeypatch)
+    assert "banner-root" in window.context.classes
+    assert "banner-root" in ban.box.classes
+    slot = ban.slots[0]
+    assert "banner-source" in slot.source.classes
+    assert "banner-cmd" in slot.command.classes
+    assert "banner-tier" in slot.tier.classes
+    assert "banner-note" in slot.note.classes
+    assert {d: b.classes for d, b in slot.buttons.items()} == {
+        banner.APPROVE_ONCE: {"banner-once"},
+        banner.DENY: {"banner-deny"},
+        banner.APPROVE_TEMPLATE: {"banner-templ"},
+        banner.APPROVE_GLOBAL: {"banner-glob"},
+    }
+    assert "banner-more" in ban.slots[-1].more.classes
+    assert ban.slots[0].more is None
 
 
 def test_hovering_pans_the_command_and_leaving_resets_it(
