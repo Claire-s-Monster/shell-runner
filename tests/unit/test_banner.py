@@ -643,6 +643,27 @@ def test_the_last_ghost_keeps_the_banner_visible_until_it_expires() -> None:
     assert tracker.update(snap([])).visible is False
 
 
+def test_settling_after_a_poll_dropped_the_row_still_leaves_a_ghost() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1", cmd="first"), at(2, "p2")]))
+    tracker.update(snap([at(2, "p2")]))  # a poll removed p1 before the approve response
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2")]))
+    assert view.ghosts == frozenset({"p1"})
+    assert "p1" in slot_ids(view)
+    ghost = next(row for row in view.slots if row is not None and row.id == "p1")
+    assert ghost.command == "first"
+
+
+def test_settling_a_dropped_row_with_no_free_slot_is_ignored() -> None:
+    tracker = banner.SlotTracker(clock=FakeClock())
+    tracker.update(snap([at(1, "p1"), at(2, "p2"), at(3, "p3")]))
+    tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4")]))  # p4 took p1's slot
+    tracker.settle("p1")
+    view = tracker.update(snap([at(2, "p2"), at(3, "p3"), at(4, "p4")]))
+    assert view.ghosts == frozenset()
+
+
 def test_settling_an_unknown_id_is_ignored() -> None:
     tracker = banner.SlotTracker(clock=FakeClock())
     tracker.update(snap([at(1, "p1")]))
@@ -912,6 +933,15 @@ def test_default_opener_has_no_proxy_handler_so_environment_proxies_are_ignored(
     # ProxyHandler registers nothing, so no ProxyHandler is left in the opener.
     handlers = banner._PROXY_FREE_OPENER.handlers
     assert not any(isinstance(handler, urllib.request.ProxyHandler) for handler in handlers)
+
+
+def test_post_json_rejects_an_oversized_request_body_before_sending() -> None:
+    opener = FakeOpener(_FakeResponse(200, b"{}"))
+    with pytest.raises(ValueError, match="request too large"):
+        banner.post_json(
+            POST_URL, b"x" * (banner.MAX_BODY_BYTES + 1), 5.0, opener=opener, clock=FakeClock()
+        )
+    assert opener.calls == []
 
 
 def test_success_body_over_the_cap_raises_value_error() -> None:
@@ -1202,6 +1232,7 @@ def test_result_note_text(result: banner.ApproveResult, text: str) -> None:
     [
         "approve_template downgraded to a one-shot approval: has <abs_path>",
         "  APPROVE_TEMPLATE Downgraded To A One-Shot Approval:   has <abs_path>  ",
+        "approve_template_global downgraded to a one-shot approval: has <abs_path>",
     ],
 )
 def test_downgrade_note_strips_the_server_prefix(detail: str) -> None:

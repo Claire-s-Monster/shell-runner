@@ -913,6 +913,30 @@ def test_parse_args_rejects_hostless_urls(flag: str, bad: str) -> None:
         parse_args([flag, bad])
 
 
+@pytest.mark.parametrize("flag", ["--url", "--ui-url"])
+@pytest.mark.parametrize("bad", ["http://h:abc/x", "http://h:99999/x", "http://h:-1/x"])
+def test_parse_args_rejects_invalid_ports(flag: str, bad: str) -> None:
+    with pytest.raises(SystemExit):
+        parse_args([flag, bad])
+
+
+def test_open_detached_reaper_logs_a_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeProc:
+        def wait(self) -> int:
+            return 3
+
+    reapers: list[Any] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: FakeProc())
+    monkeypatch.setattr(notifier, "spawn_daemon", reapers.append)
+    open_detached(["xdg-open", UI_URL])
+    reapers[0]()
+    err = capsys.readouterr().err
+    assert "xdg-open exited with status 3" in err
+    assert UI_URL not in err
+
+
 def test_parse_args_accepts_uppercase_scheme() -> None:
     args = parse_args(["--url", "HTTP://127.0.0.1:4111/pending"])
     assert args.url == "HTTP://127.0.0.1:4111/pending"

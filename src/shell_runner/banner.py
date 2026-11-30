@@ -311,6 +311,7 @@ class BannerView:
 
 
 NOTE_SECONDS = 10.0  # how long a decided row lingers in its slot showing its outcome note
+DROPPED_MAX = 16  # rows remembered after a poll dropped them, for a late approve response
 
 
 class SlotTracker:
@@ -338,11 +339,23 @@ class SlotTracker:
         # Ids of expired ghosts: hidden until an ok snapshot no longer lists them, so a
         # stale poll that still carries the just-decided prompt cannot bring it back.
         self._hidden: set[str] = set()
+        # Rows a poll took out of the view, newest last: an approve response can arrive
+        # after the poll that dropped the prompt and must still leave its outcome note.
+        self._dropped: dict[str, BannerRow] = {}
 
     def settle(self, prompt_id: str) -> None:
+        if prompt_id in self._ghosts or prompt_id in self._hidden:
+            return
         row = self._shown.get(prompt_id)
-        if row is not None and prompt_id not in self._ghosts:
-            self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
+        if row is None:
+            row = self._dropped.pop(prompt_id, None)
+            if row is None:
+                return
+            if prompt_id not in self._ids:  # give the dropped row a free slot back, if any
+                if None not in self._ids:
+                    return
+                self._ids[self._ids.index(None)] = prompt_id
+        self._ghosts[prompt_id] = (row, self._clock() + NOTE_SECONDS)
 
     def update(self, snapshot: Snapshot) -> BannerView:
         now = self._clock()
@@ -364,7 +377,15 @@ class SlotTracker:
             if slot_id is not None and slot_id in by_id:
                 by_id[slot_id] = named_row(by_id[slot_id])
         slots = tuple(self._row_for(slot_id, by_id) for slot_id in ids)
-        self._shown = {row.id: row for row in slots if row is not None}
+        shown = {row.id: row for row in slots if row is not None}
+        for gone_id, gone_row in self._shown.items():
+            if gone_id not in shown and gone_id not in self._hidden:
+                self._dropped[gone_id] = gone_row
+        for shown_id in shown:
+            self._dropped.pop(shown_id, None)
+        while len(self._dropped) > DROPPED_MAX:
+            del self._dropped[next(iter(self._dropped))]
+        self._shown = shown
         absent = sum(
             1 for i in ids if i is not None and i not in by_id
         )  # ghosts gone from /pending
@@ -480,6 +501,8 @@ def post_json(
     """
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("unsupported URL scheme (only http and https are allowed)")
+    if len(body) > MAX_BODY_BYTES:
+        raise ValueError("request too large")
     request = urllib.request.Request(
         url,
         data=body,
@@ -606,7 +629,10 @@ def _transport_detail(exc: Exception) -> str:
 
 
 NOTE_LIMIT = 80  # longest row note; keeps it on one narrow banner row
-DOWNGRADE_PREFIX = "approve_template downgraded to a one-shot approval:"
+# The server prefixes the reason with the decision name: approve_template or ..._global.
+DOWNGRADE_PREFIX = re.compile(
+    r"approve_template(?:_global)? downgraded to a one-shot approval:", re.IGNORECASE
+)
 
 
 def _cap(text: str) -> str:
@@ -615,8 +641,9 @@ def _cap(text: str) -> str:
 
 def _downgrade_note(detail: str | None) -> str:
     reason = (detail or "").strip()
-    if reason.lower().startswith(DOWNGRADE_PREFIX):
-        reason = reason[len(DOWNGRADE_PREFIX) :].strip()
+    prefix = DOWNGRADE_PREFIX.match(reason)
+    if prefix:
+        reason = reason[prefix.end() :].strip()
     return f"approved once: {reason}" if reason else "approved once, template not saved"
 
 
