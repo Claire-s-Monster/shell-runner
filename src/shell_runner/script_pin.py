@@ -46,6 +46,7 @@ UNPINNABLE = "UNPINNABLE"  # script_sha256 sentinel: never matches, never execut
 MISSING = "missing"
 UNREADABLE = "unreadable"
 _UNHASHED = frozenset({MISSING, UNREADABLE})
+LINK_PREFIX = "symlink:"  # key of a pinned head link in ScriptPin.paths: {prefix+path: realpath}
 MAX_SCRIPT_BYTES = 64 << 20  # larger files are treated as unreadable (bounded hashing)
 # Directly executed native tools can be substantially larger than text scripts.  Keep
 # their hashing bounded too, but high enough for current self-contained Codex binaries.
@@ -1770,6 +1771,9 @@ class ScriptRef:
     script: bool = True
     # A literal command path may name a large native executable rather than a text script.
     direct_executable: bool = False
+    # approve_script (#153): the un-resolved path a bare / trusted-dir head was found at.
+    # It is pinned as well as its realpath, so retargeting a link prompts.
+    via: str = ""
 
 
 @dataclass
@@ -1814,6 +1818,19 @@ def _extra_bin_dirs() -> list[str]:
     return [d for d in trusted_bin_dirs() if d not in TRUSTED_SYSTEM_BIN_DIRS]
 
 
+def user_tool_head(head: str) -> str | None:
+    """The path a bare or trusted-bin-dir head is found at when that is a configured user
+    tool dir (~/.local/bin, ...), whatever it links to; None otherwise."""
+    if "/" in head:
+        candidate: str | None = head if posixpath.dirname(head) in trusted_bin_dirs() else None
+    else:
+        candidate = shutil.which(head, path=spawn_path())
+    if candidate is None:
+        return None
+    candidate = os.path.normpath(candidate)
+    return candidate if os.path.dirname(candidate) in _extra_bin_dirs() else None
+
+
 def resolve_head(head: str) -> str | None:
     """The file a bare or trusted-bin-dir command head runs, if approve_script may pin it.
 
@@ -1823,14 +1840,8 @@ def resolve_head(head: str) -> str | None:
     system dir, not the server's own environment) and its realpath is a regular file
     outside the system roots, so /usr/bin tools never become script-approvable.
     """
-    if "/" in head:
-        candidate: str | None = head if posixpath.dirname(head) in trusted_bin_dirs() else None
-    else:
-        candidate = shutil.which(head, path=spawn_path())
+    candidate = user_tool_head(head)
     if candidate is None:
-        return None
-    candidate = os.path.normpath(candidate)
-    if os.path.dirname(candidate) not in _extra_bin_dirs():
         return None
     real = os.path.realpath(candidate)
     if any(_is_under(real, root) for root in _SYSTEM_ROOTS) or not _is_regular(real):
@@ -2274,6 +2285,9 @@ class _Analyzer:
         # [files read, bytes read, include names collected]; awk_spent once it is exceeded
         self.awk_used = [0, 0, 0]
         self.awk_spent = False
+        # approve_script (#153): a sourced file may redefine how a bare head resolves
+        self.sourced = False
+        self.bare_head = False
 
     # -- helpers --
     def unpin(self, reason: str) -> None:
@@ -2312,7 +2326,12 @@ class _Analyzer:
             self.plan.refs.append(ref)
 
     def add_file(
-        self, operand: str, *, script: bool = True, direct_executable: bool = False
+        self,
+        operand: str,
+        *,
+        script: bool = True,
+        direct_executable: bool = False,
+        via: str = "",
     ) -> None:
         if not _literal(operand):
             self.unpin(f"script path {operand!r} is not a literal path")
@@ -2323,6 +2342,7 @@ class _Analyzer:
                 tuple(self.bases),
                 script=script,
                 direct_executable=direct_executable,
+                via=via,
             )
         )
 
@@ -2468,8 +2488,10 @@ class _Analyzer:
         else:
             if "/" in head and posixpath.dirname(head) not in trusted_bin_dirs():
                 self.add_file(head, direct_executable=True)
-            elif self.resolve_heads and (resolved := resolve_head(head)) is not None:
-                self.add_file(resolved, direct_executable=True)
+            elif self.resolve_heads:
+                self.bare_head = self.bare_head or "/" not in head
+                if (resolved := resolve_head(head)) is not None:
+                    self.add_file(resolved, direct_executable=True, via=resolved)
             self.dispatch(posixpath.basename(head), args, cmd, depth)
 
     def dispatch(self, base: str, args: list[str], cmd: _Simple, depth: int) -> None:
@@ -2619,6 +2641,7 @@ class _Analyzer:
     def source(self, args: list[str]) -> None:
         if not args:
             return
+        self.sourced = True
         if "/" not in args[0]:
             self.unpin("`. name` searches PATH first; use a path with a slash")
             return
@@ -3456,6 +3479,10 @@ def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> Plan:
     """
     analyzer = _Analyzer(cwd, resolve_heads=resolve_heads)
     analyzer.run(command, 0)
+    if resolve_heads and analyzer.sourced and analyzer.bare_head:
+        # a sourced file can define functions/aliases or change PATH, so a bare head's
+        # resolution is not fixed by the pinned files alone
+        analyzer.unpin("a sourced file can change how a bare command word resolves")
     return analyzer.plan
 
 
@@ -3585,6 +3612,8 @@ def _hash_refs(refs: list[ScriptRef], cwd: str) -> tuple[dict[str, str], bool] |
                     return None
         if ref.required and all(paths[p] in _UNHASHED for p in candidates):
             ok = False
+        if ref.via and (real := os.path.realpath(ref.via)) != ref.via:
+            paths[f"{LINK_PREFIX}{ref.via}"] = real  # the link chain, not just where it ends
     if _OVER_BUDGET in paths.values():
         return None
     return paths, ok
@@ -3696,27 +3725,62 @@ _OPAQUE_HEADS = frozenset({"xargs", "parallel", "eval", "watch"})
 _FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _INTERPRETER_HEADS = frozenset(
     {"sh", "bash", "dash", "zsh", "ksh", "ash", "fish", "csh", "tcsh", "busybox"}
-    | {"python", "python3", "perl", "ruby", "node"}
+    | {"python", "python3", "perl", "ruby", "node", "nodejs", "php", "lua", "Rscript", "tclsh"}
+    | {"deno", "bun", "pwsh", "osascript"}
 )
-_INLINE_BODY_FLAGS = frozenset({"c", "e"})
+# Short flags that take code (-c, -e, -E, node/php -p/-r): looked for in every option word.
+_INLINE_BODY_FLAGS = frozenset("ceEpr")
+_INLINE_BODY_LONG = ("--eval", "--print", "--command", "--run", "--exec")
 
 
-def _opaque_reason(name: str, words: list[str]) -> str | None:
+def _inline_body_flag(words: list[str]) -> bool:
+    """Whether any word after the interpreter looks like a code-taking option.
+
+    Deliberately not limited to the leading options: `python -W ignore -c CODE` has an
+    option value before the flag. Over-refusing (a `-e` meant for the script) is fine.
+    """
+    for w in words:
+        if w == "--":
+            break
+        if w.startswith("--"):
+            if w.startswith(_INLINE_BODY_LONG):
+                return True
+        elif re.fullmatch(r"-[A-Za-z]+", w) and _INLINE_BODY_FLAGS & set(w[1:]):
+            return True
+    return False
+
+
+def _stdin_program(simple: _Simple) -> bool:
+    """Whether the command's stdin may carry its program: a pipe, heredoc, here-string or
+    `< file` redirect."""
+    if simple.piped_from is not None or simple.pipe_unknown:
+        return True
+    if any(w.startswith(SENTINEL_PREFIX) for w in simple.words):  # heredoc / here-string
+        return True
+    return any(tok.lstrip("0123456789").startswith("<") for tok, _ in simple.redirs)
+
+
+def _opaque_reason(name: str, words: list[str], simple: _Simple | None = None) -> str | None:
     """Why this plain head runs a command the check cannot see, else None."""
     if name in _OPAQUE_HEADS:
         return f"{name!r} runs commands the check cannot see"
     if name == "find" and any(w in _FIND_EXEC_FLAGS for w in words[1:]):
         return "'find -exec' runs commands the check cannot see"
     if name in _INTERPRETER_HEADS or re.fullmatch(r"python\d+(\.\d+)*", name):
-        for w in words[1:]:
-            if not w.startswith("-") or w == "--":
-                break
-            if not w.startswith("--") and _INLINE_BODY_FLAGS & set(w[1:]):
-                return f"{name!r} with an inline command body"
+        if _inline_body_flag([w for w in words[1:] if not w.startswith(SENTINEL_PREFIX)]):
+            return f"{name!r} with an inline command body"
+        if simple is not None and _stdin_program(simple):
+            return f"{name!r} reads its program from a pipe, heredoc, here-string or stdin"
     return None
 
 
-def _segment_env_reason(words: list[str]) -> str | None:
+def _wrapper_in_tool_dir(head: str) -> bool:
+    """Whether a wrapper command word is found in a user tool dir (~/.local/bin, ...): its
+    content is not pinned, so a command using it is never script-approvable."""
+    return user_tool_head(head) is not None
+
+
+def _segment_env_reason(words: list[str], simple: _Simple | None = None) -> str | None:
     """Why one simple command alters its environment or command resolution, else None.
 
     Fails closed: a wrapper chain not seen through to a plain command head is a reason.
@@ -3725,6 +3789,11 @@ def _segment_env_reason(words: list[str]) -> str | None:
         head = words[0]
         if head in _PREFIX:
             words = words[1:]
+            if head == "time":  # the keyword takes only -p (then optionally --)
+                while words and words[0] == "-p":
+                    words = words[1:]
+                if words and words[0].startswith("-"):
+                    return "'time' keyword with an option the check does not model"
             continue
         if _ASSIGN_OR_APPEND_RE.match(head):
             return f"env-assignment prefix {head.partition('=')[0]!r}"
@@ -3733,7 +3802,9 @@ def _segment_env_reason(words: list[str]) -> str | None:
             return f"{name!r} alters the environment or command resolution"
         wrapper = _WRAPPERS.get(name)
         if wrapper is None:
-            return _opaque_reason(name, words)
+            return _opaque_reason(name, words, simple)
+        if _wrapper_in_tool_dir(head):
+            return f"wrapper {name!r} lives in a user tool dir and is not pinned"
         status, rest = _skip_wrapper(wrapper, words[1:])
         if status != "cmd" or rest[0].startswith("-"):
             return f"{name!r} wrapper with an inline command body or unparsed form"
@@ -3752,7 +3823,7 @@ def env_altering_reason(command: str) -> str | None:
     if tokens is None:
         return "the command cannot be parsed"
     for simple in _split_commands(tokens):
-        reason = _segment_env_reason(simple.words)
+        reason = _segment_env_reason(simple.words, simple)
         if reason is not None:
             return reason
     return None

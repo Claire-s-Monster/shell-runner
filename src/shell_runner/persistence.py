@@ -1465,6 +1465,15 @@ class Persistence:
             conn.execute(
                 "UPDATE script_approvals SET revoked_at = ? WHERE id = ?", (now, row["id"])
             )
+            if source:
+                # The source prompt's own one-run grant (token or by-command re-submit)
+                # must not outlive the rule: turn the unconsumed approval into a deny.
+                conn.execute(
+                    "UPDATE pending_prompts SET approve_token = NULL, approve_decision = 'deny' "
+                    "WHERE id = ? AND approve_decision = 'approve_script' "
+                    "AND consumed_at IS NULL",
+                    (source,),
+                )
             conn.execute("COMMIT")
         return {**dict(row), "revoked_at": now}
 
