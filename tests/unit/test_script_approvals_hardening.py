@@ -6,6 +6,7 @@ file, inline code, stdin programs and unpinned wrappers make a command ineligibl
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from shell_runner.persistence import Persistence
 from .test_script_approvals import (  # noqa: F401  (fixtures are imported for use here)
     SCRIPT_CMD,
     _approve_script,
+    _decide,
     _env,
     _execute,
     _fresh_db,
@@ -58,6 +60,34 @@ def test_revoke_leaves_an_already_consumed_prompt_alone(
     row = db.get_pending_prompt(prompt_id)
     assert row is not None
     assert row["approve_decision"] == "approve_script"
+    assert row["consumed_at"] is not None  # still spent: the one-run grant cannot run again
+    # the revocation is recorded as a deny, so a later restore_approval cannot un-consume it
+    assert db.restore_approval(prompt_id, detach_only=False) is False
+    assert _execute(client, SCRIPT_CMD, tmp_path)["decision"] == "prompt_required"
+    assert len(calls) == 1
+
+
+def test_revoke_records_a_deny_for_an_unused_grant(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    approved = _approve_script(client, SCRIPT_CMD, tmp_path)
+    client.post(
+        "/script_approvals/revoke",
+        json={"id": approved["script_approval_id"], "approver_agent_id": "primary"},
+    )
+    with sqlite3.connect(db.db_path) as conn:
+        decisions = [
+            r[0]
+            for r in conn.execute(
+                "SELECT effective_decision FROM prompt_decisions WHERE prompt_id = ? "
+                "ORDER BY rowid",
+                (approved["approved"]["id"],),
+            )
+        ]
+    assert decisions[-1] == "deny"  # the audit matches the prompt row
+    row = db.get_pending_prompt(approved["approved"]["id"])
+    assert row is not None
+    assert row["approve_decision"] == "deny"
 
 
 # --- 2. the link chain is pinned with the realpath --------------------------------------
@@ -106,13 +136,23 @@ def test_source_plus_a_bare_head_is_unpinnable(tool_dir: Path, tmp_path: Path) -
     assert dotted.unpinnable
 
 
-def test_source_with_only_literal_path_heads_stays_pinnable(
-    script: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    "command",
+    [
+        "source ./env.sh && ./x.sh",
+        "source ./env.sh && bash ./x.sh",
+        "source ./env.sh && timeout 5 ./x.sh",
+    ],
+)
+def test_source_before_any_later_command_is_unpinnable(
+    command: str, script: Path, tmp_path: Path
 ) -> None:
-    (tmp_path / "env.sh").write_text("X=1\n")
-    pin = script_pin.approval_pin("source ./env.sh && ./x.sh", str(tmp_path))
+    # the sourced file may cd, change PATH or define functions: fail closed
+    (tmp_path / "env.sh").write_text("cd /elsewhere\n")
+    script.chmod(0o755)
+    pin = script_pin.approval_pin(command, str(tmp_path))
     assert pin is not None
-    assert script_pin.approval_pin_usable(pin)
+    assert not script_pin.approval_pin_usable(pin)
 
 
 # --- 4. inline code and stdin programs --------------------------------------------------
@@ -200,3 +240,97 @@ def test_a_wrapper_in_a_user_tool_dir_is_refused(
 
 def test_a_system_wrapper_is_still_accepted(tool_dir: Path) -> None:
     assert script_pin.env_altering_reason("timeout 5 ./x.sh") is None
+
+
+# --- 7. PR #154 review round 2 ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pypy3 -c 'print(1)' && bash ./x.sh",
+        "pypy -c 'import foo'",
+        "mksh -c 'ls'",
+        "python3 '-cprint(1)' && bash ./x.sh",
+        "lua -e 'print(1)' x.lua",
+        "function stale-artifacts.sh { echo changed; }; stale-artifacts.sh",
+        "foo() { echo changed; }; foo",
+        "trap 'PATH=/other/bin' DEBUG; stale-artifacts.sh",
+        "for PATH in /tmp/x; do stale-artifacts.sh; done",
+        "for LD_PRELOAD in /tmp/x.so; do ./x.sh; done",
+    ],
+)
+def test_review_round2_forms_are_refused(command: str) -> None:
+    assert script_pin.env_altering_reason(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command", ["bash -e ./x.sh", "python3 -E ./x.py", "for f in a b; do ./x.sh; done"]
+)
+def test_harmless_options_on_a_file_run_stay_eligible(command: str) -> None:
+    assert script_pin.env_altering_reason(command) is None
+
+
+def test_a_relative_spawn_path_entry_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad in ("bin:/usr/bin", "/usr/bin::/bin", "/usr/bin:"):
+        monkeypatch.setattr(script_pin, "spawn_path", lambda bad=bad: bad)
+        assert script_pin.env_altering_reason("bash ./x.sh") is not None
+
+
+def test_single_script_pin_digests_the_path_map(script: Path, tmp_path: Path) -> None:
+    pin = script_pin.approval_pin(SCRIPT_CMD, str(tmp_path))
+    assert pin is not None
+    assert pin.sha256 not in pin.paths.values()  # not the bare file digest
+
+
+def test_a_stale_approve_script_does_not_overwrite_a_newer_decision(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    from shell_runner.persistence import PromptChangedError, ScriptApprovalRule
+
+    prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    pin = script_pin.approval_pin(SCRIPT_CMD, str(tmp_path))
+    assert pin is not None
+    stale = ScriptApprovalRule(pin.sha256, pin.paths_json, "primary", None, True)
+    # another approver decides the prompt after the route read it (decision was NULL)
+    db.decide_prompt(prompt_id=prompt["id"], decision="deny", approver_agent_id="primary")
+    with pytest.raises(PromptChangedError):
+        db.decide_prompt(
+            prompt_id=prompt["id"],
+            decision="approve_script",
+            approver_agent_id="primary",
+            script_rule=stale,
+        )
+    assert db.list_script_approvals() == []
+    row = db.get_pending_prompt(prompt["id"])
+    assert row is not None
+    assert row["approve_decision"] == "deny"
+
+
+def test_replacing_a_rule_kills_the_replaced_rules_unused_grant(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    # two agents prompt for the same key before either is approved
+    p_first = _execute(client, SCRIPT_CMD, tmp_path)
+    p_other = _execute(client, SCRIPT_CMD, tmp_path, "focused-ghc-ci-analyzer")
+    assert p_first["decision"] == p_other["decision"] == "prompt_required"
+    first = _decide(client, p_first["prompt"]["id"])
+    assert first.status_code == 200, first.text
+    second = _decide(client, p_other["prompt"]["id"])  # same key: replaces the first rule
+    assert second.status_code == 200, second.text
+    assert second.json()["script_approval_id"] != first.json()["script_approval_id"]
+    old = db.get_pending_prompt(p_first["prompt"]["id"])
+    assert old is not None
+    assert old["approve_decision"] == "deny"
+    assert old["approve_token"] is None
+
+
+def test_the_banner_offers_no_script_action_for_a_refused_prompt(
+    client: TestClient, tmp_path: Path
+) -> None:
+    (tmp_path / "x.sh").write_text("echo hi\n")
+    result = _execute(client, "bash ./x.sh > /etc/shell-runner-test.out", tmp_path)
+    assert result["decision"] == "prompt_required"
+    prompt = result["prompt"]
+    pending = client.post("/pending", json={"prompt_id": prompt["id"]}).json()["prompts"][0]
+    assert pending["script_pinned"] is False

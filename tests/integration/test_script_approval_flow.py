@@ -67,6 +67,8 @@ def test_approve_script_end_to_end(client: TestClient, tmp_path: Path) -> None:
     ).json()["rows"]
     assert {r["approval_rule_id"] for r in rows} == {approval_id}
     assert len(rows) == 2
+    # the global rule, not AGENT_B's ALWAYS_APPROVE cap, ran the other agent's command
+    assert {r["agent_id"] for r in rows} == {AGENT_A, AGENT_B}
 
     script.write_text("echo second-version\n")
     changed = _run(client, tmp_path)

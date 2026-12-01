@@ -226,6 +226,7 @@ class AuditRequest(BaseModel):
             "approve_script",
             "replaced",
             "revoked",
+            "unknown",  # revocations migrated from before causes were recorded
         ]
         | None
     ) = None

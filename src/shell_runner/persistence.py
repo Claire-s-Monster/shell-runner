@@ -52,6 +52,11 @@ class ScriptApprovalRule:
     pin_sha256: str
     script_paths: str
     approved_by: str | None = None
+    # When check_prior is set, decide_prompt refuses (PromptChangedError) unless the
+    # prompt's current approve_decision still equals prior_decision, the value the
+    # approver's pin validation read (a concurrent decision must not be overwritten).
+    prior_decision: str | None = None
+    check_prior: bool = False
 
 
 @dataclass(frozen=True)
@@ -152,6 +157,16 @@ class _DecisionHistory:
     reason: str | None
     requested_decision: str
     effective_decision: str
+
+
+class PromptChangedError(Exception):
+    """An approve_script was refused: the prompt was decided by someone else after the
+    approver's validation read it (issue #153)."""
+
+    def __init__(self, prompt_id: str, current: str | None) -> None:
+        super().__init__(f"prompt {prompt_id} changed to {current!r} since it was read")
+        self.prompt_id = prompt_id
+        self.current = current
 
 
 class PromptClosedError(Exception):
@@ -1134,6 +1149,12 @@ class Persistence:
                     prompt_updated=False,
                     prompt_state=closed_state,
                 )
+            if (
+                script_rule is not None
+                and script_rule.check_prior
+                and row["approve_decision"] != script_rule.prior_decision
+            ):
+                raise PromptChangedError(prompt_id, row["approve_decision"])  # rolls back
             reusable = rule is not None or script_rule is not None
             if reusable and template_has_sentinel(row["normalized_template"]):
                 raise ValueError(  # rolls back, no write (issue #117)
@@ -1394,6 +1415,11 @@ class Persistence:
             conn.execute(
                 "UPDATE script_approvals SET revoked_at = ? WHERE id = ?", (now, old["id"])
             )
+            if old["source_prompt_id"] and old["source_prompt_id"] != source_prompt_id:
+                # the replaced rule's own one-run grant must not outlive it
+                Persistence._deny_script_grant(
+                    conn, old["source_prompt_id"], audit.approver_agent_id, audit.reason
+                )
         cur = conn.execute(
             "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at, "
             "approved_by, source_prompt_id) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1466,16 +1492,45 @@ class Persistence:
                 "UPDATE script_approvals SET revoked_at = ? WHERE id = ?", (now, row["id"])
             )
             if source:
-                # The source prompt's own one-run grant (token or by-command re-submit)
-                # must not outlive the rule: turn the unconsumed approval into a deny.
-                conn.execute(
-                    "UPDATE pending_prompts SET approve_token = NULL, approve_decision = 'deny' "
-                    "WHERE id = ? AND approve_decision = 'approve_script' "
-                    "AND consumed_at IS NULL",
-                    (source,),
-                )
+                self._deny_script_grant(conn, source, approver_agent_id, reason)
             conn.execute("COMMIT")
         return {**dict(row), "revoked_at": now}
+
+    @staticmethod
+    def _deny_script_grant(
+        conn: sqlite3.Connection, prompt_id: str, approver_agent_id: str | None, reason: str | None
+    ) -> None:
+        """Invalidate a prompt's approve_script grant when its rule is revoked or replaced.
+
+        Only a prompt whose CURRENT decision is approve_script is touched (a newer decision
+        stands). An unconsumed grant becomes a deny; a consumed row is left as it is. Either
+        way a deny is appended to prompt_decisions in the caller's transaction, so the audit
+        matches the prompt row and restore_approval never un-consumes a revoked grant.
+        """
+        row = conn.execute(
+            "SELECT approve_decision, consumed_at FROM pending_prompts WHERE id = ?",
+            (prompt_id,),
+        ).fetchone()
+        if row is None or row["approve_decision"] != "approve_script":
+            return
+        if row["consumed_at"] is None:
+            conn.execute(
+                "UPDATE pending_prompts SET approve_token = NULL, approve_decision = 'deny' "
+                "WHERE id = ?",
+                (prompt_id,),
+            )
+            state, updated = "live", True
+        else:
+            state, updated = "consumed", False
+        Persistence._record_decision(
+            conn,
+            _now_utc(),
+            _DecisionHistory(prompt_id, approver_agent_id, reason, "deny", "deny"),
+            "approve_script",
+            state,
+            updated,
+            1,
+        )
 
     def _apply_rule(
         self,

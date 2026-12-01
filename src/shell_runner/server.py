@@ -94,6 +94,7 @@ from .persistence import (
     CatalogWriter,
     Persistence,
     PromotionRule,
+    PromptChangedError,
     PromptClosedError,
     RuleMatch,
     ScriptApprovalRule,
@@ -421,6 +422,16 @@ def _script_approval_refusal(cls: ClassificationResult) -> str | None:
     return None
 
 
+def _no_script_pin(req: ExecuteRequest, cls: ClassificationResult) -> bool:
+    """Whether no approve_script pin may be recorded on this command's prompt.
+
+    A prompt that no script approval can cover (detached, denied, path-guarded,
+    unpinnable, non-durable, sentinel template) records no pin, so the approver UI never
+    offers a Script action the server would refuse.
+    """
+    return req.detach or _script_approval_refusal(cls) is not None
+
+
 _ScriptMatch = tuple[int, tuple[str, dict[str, str]] | None]
 
 
@@ -470,7 +481,7 @@ async def _apply_script_approval(
     """
     if req.detach or _script_approval_refusal(cls) is not None:
         return cls
-    if script_pin.env_altering_reason(req.command) is not None:
+    if await asyncio.to_thread(script_pin.env_altering_reason, req.command) is not None:
         return cls  # env prefixes / env-style wrappers are never looked up
     if PERMISSIVENESS[Tier.AUTO_CAPPED] > _cap_permissiveness(cls.agent_cap):
         return cls
@@ -491,7 +502,7 @@ async def _apply_script_approval(
         req,
         _DispatchContext(
             template=cls.template,
-            command_tier=int(Tier.AUTO_CAPPED),
+            command_tier=int(cls.command_tier),  # the pre-approval classification
             final_tier=int(Tier.AUTO_CAPPED),
             matched_rule_pattern=cls.matched_rule.pattern if cls.matched_rule else None,
             matched_rule_category=cls.matched_rule.category if cls.matched_rule else None,
@@ -540,7 +551,7 @@ async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> Scr
 
     if prompt["detach"]:
         raise refuse("detach=true runs are bound to their own one-shot approval")
-    env_reason = script_pin.env_altering_reason(prompt["raw_cmd"])
+    env_reason = await asyncio.to_thread(script_pin.env_altering_reason, prompt["raw_cmd"])
     if env_reason is not None:
         raise refuse(
             f"{env_reason}: env assignments and env/exec-style wrappers can change which "
@@ -568,7 +579,13 @@ async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> Scr
             "script changed since the prompt was created (its sha256 differs from the one "
             "recorded on the prompt); re-run the command for a fresh prompt"
         )
-    return ScriptApprovalRule(pin.sha256, pin.paths_json, req.approver_agent_id)
+    return ScriptApprovalRule(
+        pin.sha256,
+        pin.paths_json,
+        req.approver_agent_id,
+        prior_decision=prompt.get("approve_decision"),
+        check_prior=True,
+    )
 
 
 async def _reconcile_units() -> None:
@@ -889,7 +906,9 @@ async def _reprompt_script_changed(
     is created so the approver can review the new content.
     """
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
-    approval_sha = await asyncio.to_thread(_approval_pin_sha, req.command, req.cwd, req.detach)
+    approval_sha = await asyncio.to_thread(
+        _approval_pin_sha, req.command, req.cwd, _no_script_pin(req, cls)
+    )
     prompt_id = await asyncio.to_thread(
         db.create_pending_prompt,
         agent_id=req.agent_id,
@@ -1673,7 +1692,9 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
     # T3/T4 — re-attach to an identical open prompt or create one (issue #119); the pin
     # is computed before the transaction, compared inside it.
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
-    approval_sha = await asyncio.to_thread(_approval_pin_sha, req.command, req.cwd, req.detach)
+    approval_sha = await asyncio.to_thread(
+        _approval_pin_sha, req.command, req.cwd, _no_script_pin(req, cls)
+    )
     prompt_row, reattached = await asyncio.to_thread(
         db.create_or_reattach_prompt,
         agent_id=req.agent_id,
@@ -2152,6 +2173,14 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
                 "(only deny is accepted); re-run the command to create a new prompt"
             ),
         ) from exc
+    except PromptChangedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"prompt {req.prompt_id} was decided concurrently (now {exc.current!r}); "
+                "approve_script refused so it cannot overwrite that decision; nothing was approved"
+            ),
+        ) from exc
     token = outcome.token
     if token is None and req.decision != "deny":
         raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
@@ -2238,7 +2267,11 @@ def _script_approval_info(row: dict) -> ScriptApprovalInfo:
     return ScriptApprovalInfo(
         id=row["id"],
         template=row["template"],
-        paths=sorted(pinned) if isinstance(pinned, dict) else [],
+        paths=(
+            sorted(p for p in pinned if not p.startswith(script_pin.LINK_PREFIX))
+            if isinstance(pinned, dict)
+            else []
+        ),
         sha256=row["pin_sha256"][:12],
         created_at=row["created_at"],
         approved_by=row["approved_by"],

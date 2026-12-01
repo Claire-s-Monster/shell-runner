@@ -3479,10 +3479,11 @@ def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> Plan:
     """
     analyzer = _Analyzer(cwd, resolve_heads=resolve_heads)
     analyzer.run(command, 0)
-    if resolve_heads and analyzer.sourced and analyzer.bare_head:
-        # a sourced file can define functions/aliases or change PATH, so a bare head's
-        # resolution is not fixed by the pinned files alone
-        analyzer.unpin("a sourced file can change how a bare command word resolves")
+    if resolve_heads and analyzer.sourced:
+        # a sourced file runs in the caller's shell: it can define functions/aliases,
+        # change PATH or cd, so neither a later bare head nor a later relative script path
+        # is fixed by the pinned files alone (fail closed)
+        analyzer.unpin("a sourced file can change how a later command word resolves")
     return analyzer.plan
 
 
@@ -3656,7 +3657,9 @@ def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> Scrip
     if not paths:
         return None
     only = next(iter(paths.values()))
-    if len(paths) == 1 and only not in _UNHASHED:
+    # approve_script (resolve_heads) always digests the path map, so the same bytes at
+    # another realpath (a retargeted symlink) is never the same pin
+    if not resolve_heads and len(paths) == 1 and only not in _UNHASHED:
         return ScriptPin(sha256=only, paths=paths, ok=ok)
     combined = hashlib.sha256(json.dumps(sorted(paths.items())).encode()).hexdigest()
     return ScriptPin(sha256=combined, paths=paths, ok=ok)
@@ -3716,8 +3719,19 @@ def approval_pin_matches(
 _ENV_ALTERING_HEADS = frozenset(
     {"env", "exec", "sudo", "doas", "command", "builtin", "systemd-run", "su", "runuser"}
     | {"setpriv", "chroot", "export", "declare", "typeset", "readonly", "local", "unset"}
-    | {"set", "alias", "hash", "enable", "shopt"}
+    | {"set", "alias", "hash", "enable", "shopt", "trap", "function"}
 )
+# Loop variables that change how commands resolve or run (`for PATH in /x; do tool; done`)
+_SENSITIVE_LOOP_VARS = frozenset(
+    {"PATH", "IFS", "CDPATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND"}
+)
+_SENSITIVE_VAR_PREFIXES = ("LD_", "PYTHON", "NODE_", "PERL", "RUBY", "GIT_")
+
+
+def _sensitive_loop_var(words: list[str]) -> bool:
+    return len(words) > 1 and (
+        words[1] in _SENSITIVE_LOOP_VARS or words[1].startswith(_SENSITIVE_VAR_PREFIXES)
+    )
 
 
 # Heads that run a command from a string or from arguments the check cannot see through.
@@ -3760,14 +3774,36 @@ def _stdin_program(simple: _Simple) -> bool:
     return any(tok.lstrip("0123456789").startswith("<") for tok, _ in simple.redirs)
 
 
+def _inline_code_reason(spec: _Interp | None, args: list[str]) -> bool:
+    """Whether an interpreter invocation carries code that no pinned file covers.
+
+    Modelled families (_family) use their own option grammar (_scan_options): inline code,
+    stdin programs, and code-taking short flags (lua/Rscript -e) refuse; `bash -e ./x.sh`
+    does not. Unmodelled names fall back to the conservative flag heuristic.
+    """
+    if spec is None:
+        return _inline_body_flag(args)
+    kind, _ = _scan_options(spec, args)
+    if kind in ("inline", "stdin", "stdin!"):
+        return True
+    if spec.code_flags:
+        for w in args:
+            if w == "--":
+                break
+            if w.startswith("-") and not w.startswith("--") and set(w[1:]) & set(spec.code_flags):
+                return True
+    return False
+
+
 def _opaque_reason(name: str, words: list[str], simple: _Simple | None = None) -> str | None:
     """Why this plain head runs a command the check cannot see, else None."""
     if name in _OPAQUE_HEADS:
         return f"{name!r} runs commands the check cannot see"
     if name == "find" and any(w in _FIND_EXEC_FLAGS for w in words[1:]):
         return "'find -exec' runs commands the check cannot see"
-    if name in _INTERPRETER_HEADS or re.fullmatch(r"python\d+(\.\d+)*", name):
-        if _inline_body_flag([w for w in words[1:] if not w.startswith(SENTINEL_PREFIX)]):
+    spec = _family(name)
+    if spec is not None or name in _INTERPRETER_HEADS:
+        if _inline_code_reason(spec, [w for w in words[1:] if not w.startswith(SENTINEL_PREFIX)]):
             return f"{name!r} with an inline command body"
         if simple is not None and _stdin_program(simple):
             return f"{name!r} reads its program from a pipe, heredoc, here-string or stdin"
@@ -3800,6 +3836,8 @@ def _segment_env_reason(words: list[str], simple: _Simple | None = None) -> str 
         name = posixpath.basename(head)
         if name in _ENV_ALTERING_HEADS:
             return f"{name!r} alters the environment or command resolution"
+        if name in ("for", "select") and _sensitive_loop_var(words):
+            return f"a {name!r} loop assigns {words[1]!r}, which changes command resolution"
         wrapper = _WRAPPERS.get(name)
         if wrapper is None:
             return _opaque_reason(name, words, simple)
@@ -3819,9 +3857,21 @@ def env_altering_reason(command: str) -> str | None:
     on any segment and after transparent wrappers (nice, timeout, ...), can change which
     file runs or how it runs while the template stays the same. None: no such form.
     """
+    if any(not os.path.isabs(entry) for entry in spawn_path().split(":")):
+        # shutil.which / the pin resolve a relative entry from the server's cwd, the shell
+        # from the command's cwd: they can name different files (fail closed)
+        return "the spawn PATH has a relative or empty entry"
     tokens = _tokenize(command)
     if tokens is None:
         return "the command cannot be parsed"
+    for i, tok in enumerate(tokens):
+        # `name() { ... }`: a word directly followed by an empty `()` defines a function
+        if (
+            i > 0
+            and not _is_punct(tokens[i - 1])
+            and (tok.startswith("()") or (tok == "(" and tokens[i + 1 : i + 2] == [")"]))
+        ):
+            return "a function definition can replace the command it names"
     for simple in _split_commands(tokens):
         reason = _segment_env_reason(simple.words, simple)
         if reason is not None:

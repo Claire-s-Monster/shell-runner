@@ -331,6 +331,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "approve_script",
                         "replaced",
                         "revoked",
+                        "unknown",
                         None,
                     ],
                     "description": "mode=revocations only: decision that caused the revocation",

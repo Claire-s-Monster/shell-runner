@@ -238,10 +238,13 @@ def test_same_content_at_another_path_prompts(
         classify(other, str(tmp_path), AGENT).template
         == classify(SCRIPT_CMD, str(tmp_path), AGENT).template
     )
-    assert (
-        script_pin.approval_pin(other, str(tmp_path)).sha256
-        == script_pin.approval_pin(SCRIPT_CMD, str(tmp_path)).sha256
-    )
+    # identical bytes, but the approval pin digests the path map, so the pins differ
+    pin_other = script_pin.approval_pin(other, str(tmp_path))
+    pin_orig = script_pin.approval_pin(SCRIPT_CMD, str(tmp_path))
+    assert pin_other is not None
+    assert pin_orig is not None
+    assert pin_other.sha256 != pin_orig.sha256
+    assert set(pin_other.paths.values()) == set(pin_orig.paths.values())
     result = _execute(client, other, tmp_path)
     assert result["decision"] == "prompt_required"
     assert len(calls) == 1
