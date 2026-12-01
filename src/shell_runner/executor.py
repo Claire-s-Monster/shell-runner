@@ -137,7 +137,9 @@ def _build_env(env_passthrough: list[str] | None) -> dict[str, str]:
 
 def spawn_path() -> str:
     """The PATH a spawned command searches (the default child environment's PATH)."""
-    return _build_env(None).get("PATH") or _FALLBACK_PATH
+    # fallback only when PATH is absent: a present-but-empty PATH must stay visible so the
+    # empty-entry refusal in script_pin fires (fail closed)
+    return _build_env(None).get("PATH", _FALLBACK_PATH)
 
 
 _OVERFLOW_DIR = Path("/tmp/shell-runner-overflow")  # noqa: S108

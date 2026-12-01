@@ -1578,6 +1578,8 @@ def loader_env_reason(assignment: str, cwd: str = "") -> str | None:
     name = name.removesuffix("+") if append else name
     if _is_loader_var(name):
         return f"{name} loads code through the environment"
+    if name == "HOME" and eq:  # `~` expands from HOME: the pin hashed a different file
+        return "HOME is reassigned, which changes how `~` resolves"
     if name == "PATH" and eq and _unsafe_path_value(f"$PATH{value}" if append else value, cwd):
         return _PATH_REASON
     return None
@@ -1716,7 +1718,7 @@ def _exported_assignments(words: list[str]) -> list[str]:
             keep = _is_loader_var(name)
         else:
             keep = bool(_ASSIGN_OR_APPEND_RE.match(operand)) and (
-                exported or _is_loader_var(name) or name == "PATH"
+                exported or _is_loader_var(name) or name in ("PATH", "HOME")
             )
         if keep:
             found.append(operand)
@@ -3723,7 +3725,8 @@ _ENV_ALTERING_HEADS = frozenset(
 )
 # Loop variables that change how commands resolve or run (`for PATH in /x; do tool; done`)
 _SENSITIVE_LOOP_VARS = frozenset(
-    {"PATH", "IFS", "CDPATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND"}
+    {"PATH", "HOME", "IFS", "CDPATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"}
+    | {"PROMPT_COMMAND"}
 )
 _SENSITIVE_VAR_PREFIXES = ("LD_", "PYTHON", "NODE_", "PERL", "RUBY", "GIT_")
 

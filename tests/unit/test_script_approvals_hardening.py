@@ -334,3 +334,49 @@ def test_the_banner_offers_no_script_action_for_a_refused_prompt(
     prompt = result["prompt"]
     pending = client.post("/pending", json={"prompt_id": prompt["id"]}).json()["prompts"][0]
     assert pending["script_pinned"] is False
+
+
+# --- 8. PR #154 Copilot review-body findings -----------------------------------------------
+
+
+def test_an_unpinned_out_of_cwd_redirect_is_refused_on_confirm(
+    client: TestClient, tmp_path: Path
+) -> None:
+    (tmp_path / "x.sh").write_text("echo hi\n")
+    result = _execute(client, "bash ./x.sh > /etc/out", tmp_path)
+    assert result["decision"] == "prompt_required"
+    prompt = result["prompt"]
+    pending = client.post("/pending", json={"prompt_id": prompt["id"]}).json()["prompts"][0]
+    assert pending["script_pinned"] is False
+    assert _decide(client, prompt["id"]).status_code == 400
+
+
+def test_an_empty_spawn_path_is_not_replaced_by_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shell_runner import executor
+
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("SHELL_RUNNER_EXTRA_PATH", "")
+    assert executor.spawn_path() == ""
+    assert script_pin.env_altering_reason("bash ./x.sh") is not None
+    monkeypatch.delenv("PATH")
+    assert executor.spawn_path() == executor._FALLBACK_PATH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "for HOME in /tmp/x; do bash ~/job.sh; done",
+        "select HOME in /tmp/x; do bash ~/job.sh; done",
+        "HOME=/tmp/x bash ~/job.sh",
+        "HOME=/tmp/x; bash ~/job.sh",
+    ],
+)
+def test_reassigning_home_is_refused(command: str) -> None:
+    assert script_pin.env_altering_reason(command) is not None
+
+
+@pytest.mark.parametrize("assignment", ["HOME=/tmp/x", "HOME+=/x"])
+def test_a_home_assignment_is_non_durable(assignment: str) -> None:
+    assert script_pin.loader_env_reason(assignment) is not None
