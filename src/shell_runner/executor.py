@@ -135,6 +135,11 @@ def _build_env(env_passthrough: list[str] | None) -> dict[str, str]:
     return env
 
 
+def spawn_path() -> str:
+    """The PATH a spawned command searches (the default child environment's PATH)."""
+    return _build_env(None).get("PATH") or _FALLBACK_PATH
+
+
 _OVERFLOW_DIR = Path("/tmp/shell-runner-overflow")  # noqa: S108
 
 logger = logging.getLogger(__name__)

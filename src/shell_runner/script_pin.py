@@ -32,12 +32,13 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import stat
 import threading
 import warnings
 from dataclasses import dataclass, field, replace
 
-from .executor import trusted_bin_dirs
+from .executor import TRUSTED_SYSTEM_BIN_DIRS, spawn_path, trusted_bin_dirs
 from .shellprep import SENTINEL_PREFIX
 from .write_targets import _ASSIGN_RE, _cd_directory, _extend_bases, _is_punct, _tokenize
 
@@ -1803,6 +1804,40 @@ def _trusted_name(head: str) -> str | None:
     return None
 
 
+# Files under these roots are system software: never pinned through head resolution.
+_SYSTEM_ROOTS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64")
+
+
+def _extra_bin_dirs() -> list[str]:
+    """The configured user tool dirs (~/.local/bin, ~/.pixi/bin, ...): the trusted bin
+    dirs that are not system dirs."""
+    return [d for d in trusted_bin_dirs() if d not in TRUSTED_SYSTEM_BIN_DIRS]
+
+
+def resolve_head(head: str) -> str | None:
+    """The file a bare or trusted-bin-dir command head runs, if approve_script may pin it.
+
+    Issue #153: such heads emit no ScriptRef (they count as the bare verb). A bare name is
+    resolved the way the spawned shell does, on the PATH the executor gives the child.
+    The result is kept only when it lies in one of the configured extra bin dirs (not a
+    system dir, not the server's own environment) and its realpath is a regular file
+    outside the system roots, so /usr/bin tools never become script-approvable.
+    """
+    if "/" in head:
+        candidate: str | None = head if posixpath.dirname(head) in trusted_bin_dirs() else None
+    else:
+        candidate = shutil.which(head, path=spawn_path())
+    if candidate is None:
+        return None
+    candidate = os.path.normpath(candidate)
+    if os.path.dirname(candidate) not in _extra_bin_dirs():
+        return None
+    real = os.path.realpath(candidate)
+    if any(_is_under(real, root) for root in _SYSTEM_ROOTS) or not _is_regular(real):
+        return None
+    return candidate
+
+
 _XARGS_VALUE = frozenset(
     {"-n", "-I", "-P", "-L", "-s", "-d", "-E", "-a", "--max-args", "--replace", "--max-procs"}
     | {"--max-lines", "--delimiter", "--arg-file", "--eof", "--max-chars", "--process-slot-var"}
@@ -2223,8 +2258,10 @@ def _make_options(args: list[str]) -> tuple[list[str], list[str]]:
 
 
 class _Analyzer:
-    def __init__(self, cwd: str) -> None:
+    def __init__(self, cwd: str, *, resolve_heads: bool = False) -> None:
         self.cwd = cwd
+        # issue #153 (approve_script only): also pin the file a bare / trusted-dir head runs
+        self.resolve_heads = resolve_heads
         self.plan = Plan()
         self.bases: list[str] = []
         self.base_unknown = False
@@ -2431,6 +2468,8 @@ class _Analyzer:
         else:
             if "/" in head and posixpath.dirname(head) not in trusted_bin_dirs():
                 self.add_file(head, direct_executable=True)
+            elif self.resolve_heads and (resolved := resolve_head(head)) is not None:
+                self.add_file(resolved, direct_executable=True)
             self.dispatch(posixpath.basename(head), args, cmd, depth)
 
     def dispatch(self, base: str, args: list[str], cmd: _Simple, depth: int) -> None:
@@ -3409,9 +3448,13 @@ class _Analyzer:
         return [*args[:pos], *rest] if sub == "run" else args
 
 
-def analyze(command: str, cwd: str) -> Plan:
-    """Which script files `command` runs (and whether that can be pinned)."""
-    analyzer = _Analyzer(cwd)
+def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> Plan:
+    """Which script files `command` runs (and whether that can be pinned).
+
+    resolve_heads (approve_script only, issue #153): also count the file a bare or
+    trusted-bin-dir head resolves to in a user tool dir (see resolve_head).
+    """
+    analyzer = _Analyzer(cwd, resolve_heads=resolve_heads)
     analyzer.run(command, 0)
     return analyzer.plan
 
@@ -3454,9 +3497,7 @@ def _ref_paths(ref: ScriptRef, cwd: str) -> list[str]:
     return sorted(out)
 
 
-def _file_sha256(
-    path: str, budget: list[int], *, large_elf_budget: list[int] | None = None
-) -> str:
+def _file_sha256(path: str, budget: list[int], *, large_elf_budget: list[int] | None = None) -> str:
     """sha256 of a regular file, MISSING, or UNREADABLE (FIFO, device, directory, huge).
 
     `budget` is the remaining ordinary-file bytes for the command. Direct executable refs
@@ -3568,14 +3609,15 @@ def manifest_pins(command: str, cwd: str) -> dict[str, str] | None | str:
     return hashed[0] or None
 
 
-def compute_pin(command: str, cwd: str) -> ScriptPin | None:
+def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> ScriptPin | None:
     """Pin the script(s) `command` runs; None if it runs none.
 
     An unpinnable command gets the UNPINNABLE sentinel (it never matches). One script
     at one path: sha256 is that file's hex digest. Otherwise it is a digest over the
     sorted (realpath, sha256) pairs, so a missing path that is created later changes it.
+    resolve_heads: see analyze (approve_script pins only).
     """
-    plan = analyze(command, cwd)
+    plan = analyze(command, cwd, resolve_heads=resolve_heads)
     if plan.unpinnable or not plan.refs:
         return ScriptPin(UNPINNABLE, {}, ok=False) if plan.unpinnable else None
     hashed = _hash_refs(plan.refs, cwd)
@@ -3608,3 +3650,109 @@ def pin_matches(command: str, cwd: str, expected_sha256: str) -> bool:
         return False
     pin = compute_pin(command, cwd)
     return pin is not None and not pin.unpinnable and pin.ok and pin.sha256 == expected_sha256
+
+
+def approval_pin(command: str, cwd: str) -> ScriptPin | None:
+    """The pin an approve_script rule is keyed on (issue #153): compute_pin plus the file a
+    bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin."""
+    return compute_pin(command, cwd, resolve_heads=True)
+
+
+def approval_pin_usable(pin: ScriptPin | None) -> bool:
+    """Whether `pin` can key an approve_script rule: something pinned, every script read."""
+    return pin is not None and pin.ok and pin.storage_sha == pin.sha256 and not pin.unpinnable
+
+
+def approval_pin_matches(
+    command: str,
+    cwd: str,
+    expected_sha256: str | None,
+    expected_paths: dict[str, str] | None = None,
+) -> bool:
+    """Recompute the approve_script pin; False on any change or an unusable pin.
+
+    expected_paths: also require exactly this {realpath: sha256} map (a rule's script_paths),
+    so the same content at another path or under another cwd never matches.
+    """
+    if not expected_sha256 or expected_sha256 == UNPINNABLE:
+        return False
+    pin = approval_pin(command, cwd)
+    if not approval_pin_usable(pin) or pin is None or pin.sha256 != expected_sha256:
+        return False
+    return expected_paths is None or pin.paths == expected_paths
+
+
+# Heads that change the environment or how the next word resolves to a file (issue #153):
+# a command using one is never script-approvable.
+_ENV_ALTERING_HEADS = frozenset(
+    {"env", "exec", "sudo", "doas", "command", "builtin", "systemd-run", "su", "runuser"}
+    | {"setpriv", "chroot", "export", "declare", "typeset", "readonly", "local", "unset"}
+    | {"set", "alias", "hash", "enable", "shopt"}
+)
+
+
+# Heads that run a command from a string or from arguments the check cannot see through.
+_OPAQUE_HEADS = frozenset({"xargs", "parallel", "eval", "watch"})
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_INTERPRETER_HEADS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "ash", "fish", "csh", "tcsh", "busybox"}
+    | {"python", "python3", "perl", "ruby", "node"}
+)
+_INLINE_BODY_FLAGS = frozenset({"c", "e"})
+
+
+def _opaque_reason(name: str, words: list[str]) -> str | None:
+    """Why this plain head runs a command the check cannot see, else None."""
+    if name in _OPAQUE_HEADS:
+        return f"{name!r} runs commands the check cannot see"
+    if name == "find" and any(w in _FIND_EXEC_FLAGS for w in words[1:]):
+        return "'find -exec' runs commands the check cannot see"
+    if name in _INTERPRETER_HEADS or re.fullmatch(r"python\d+(\.\d+)*", name):
+        for w in words[1:]:
+            if not w.startswith("-") or w == "--":
+                break
+            if not w.startswith("--") and _INLINE_BODY_FLAGS & set(w[1:]):
+                return f"{name!r} with an inline command body"
+    return None
+
+
+def _segment_env_reason(words: list[str]) -> str | None:
+    """Why one simple command alters its environment or command resolution, else None.
+
+    Fails closed: a wrapper chain not seen through to a plain command head is a reason.
+    """
+    while words:
+        head = words[0]
+        if head in _PREFIX:
+            words = words[1:]
+            continue
+        if _ASSIGN_OR_APPEND_RE.match(head):
+            return f"env-assignment prefix {head.partition('=')[0]!r}"
+        name = posixpath.basename(head)
+        if name in _ENV_ALTERING_HEADS:
+            return f"{name!r} alters the environment or command resolution"
+        wrapper = _WRAPPERS.get(name)
+        if wrapper is None:
+            return _opaque_reason(name, words)
+        status, rest = _skip_wrapper(wrapper, words[1:])
+        if status != "cmd" or rest[0].startswith("-"):
+            return f"{name!r} wrapper with an inline command body or unparsed form"
+        words = rest
+    return None
+
+
+def env_altering_reason(command: str) -> str | None:
+    """Why `command` may not carry an approve_script rule because of its environment.
+
+    Any env-assignment prefix (FOO=1 ./x.sh, PATH=... foo) or an env/exec/sudo-style head,
+    on any segment and after transparent wrappers (nice, timeout, ...), can change which
+    file runs or how it runs while the template stays the same. None: no such form.
+    """
+    tokens = _tokenize(command)
+    if tokens is None:
+        return "the command cannot be parsed"
+    for simple in _split_commands(tokens):
+        reason = _segment_env_reason(simple.words)
+        if reason is not None:
+            return reason
+    return None

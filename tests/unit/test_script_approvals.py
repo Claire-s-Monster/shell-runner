@@ -1,0 +1,874 @@
+"""approve_script: persistent, sha256-pinned approvals of script runs (issue #153).
+
+The rule is keyed on the normalized template plus the script content pin, is global
+(every agent) and has no expiry. Nothing real runs: _dispatch_approved is spied.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from shell_runner import executor, rules, script_pin
+from shell_runner import server as srv
+from shell_runner.classifier import classify
+from shell_runner.models import ExecuteResponse
+from shell_runner.persistence import Persistence, ScriptApprovalRule
+
+AGENT = "focused-code-modifier"  # AUTO_CAPPED cap
+OTHER_AGENT = "focused-ghc-ci-analyzer"  # ALWAYS_APPROVE cap (uncapped)
+CAPPED_AGENT = "focused-shell-runner"  # APPROVE_ONCE cap
+SCRIPT_CMD = "bash ./x.sh"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Persistence:
+    fresh = Persistence(db_path=tmp_path / "test.sqlite3")
+    monkeypatch.setattr(srv, "db", fresh)
+    return fresh
+
+
+@pytest.fixture(autouse=True)
+def _env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(executor, "_CWD_ROOTS", [tmp_path.resolve()])
+    # no user tool dirs unless a test adds one: head resolution is then deterministic
+    monkeypatch.setenv("SHELL_RUNNER_EXTRA_PATH", "")
+
+
+@pytest.fixture
+def db(_fresh_db: Persistence) -> Persistence:
+    return _fresh_db
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(srv.app)
+
+
+@pytest.fixture
+def calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, Any]]:
+    recorded: list[tuple[Any, Any]] = []
+
+    async def _spy(req: Any, ctx: Any, *args: Any, **kwargs: Any) -> ExecuteResponse:
+        recorded.append((req, ctx))
+        return ExecuteResponse(
+            decision="executed",
+            tier=ctx.final_tier,
+            matched_rule=None,
+            exit_code=0,
+            stdout="",
+            stderr="",
+            stdout_full_path=None,
+            stderr_full_path=None,
+            duration_ms=0,
+            telemetry_id="spy",
+        )
+
+    monkeypatch.setattr(srv, "_dispatch_approved", _spy)
+    return recorded
+
+
+@pytest.fixture
+def script(tmp_path: Path) -> Path:
+    path = tmp_path / "x.sh"
+    path.write_text("echo original\n")
+    return path
+
+
+@pytest.fixture
+def tool_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A configured user tool dir (like ~/.local/bin) holding stale-artifacts.sh."""
+    bindir = tmp_path / "userbin"
+    bindir.mkdir()
+    tool = bindir / "stale-artifacts.sh"
+    tool.write_text("#!/bin/sh\necho stale\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("SHELL_RUNNER_EXTRA_PATH", str(bindir))
+    return bindir
+
+
+def _execute(client: TestClient, command: str, cwd: Path, agent: str = AGENT) -> dict:
+    body = {"command": command, "cwd": str(cwd), "agent_id": agent}
+    resp = client.post("/execute", json=body)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _decide(client: TestClient, prompt_id: str, decision: str = "approve_script") -> Any:
+    return client.post(
+        "/approve_pending",
+        json={"prompt_id": prompt_id, "decision": decision, "approver_agent_id": "primary"},
+    )
+
+
+def _approve_script(client: TestClient, command: str, cwd: Path) -> dict:
+    prompt = _execute(client, command, cwd)["prompt"]
+    resp = _decide(client, prompt["id"])
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _rows(db: Persistence, table: str) -> list[dict]:
+    with sqlite3.connect(db.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY id")]  # noqa: S608
+
+
+def _active(db: Persistence) -> list[dict]:
+    return [r for r in _rows(db, "script_approvals") if r["revoked_at"] is None]
+
+
+def _last_call(db: Persistence) -> dict:
+    with sqlite3.connect(db.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM shell_calls ORDER BY ts DESC LIMIT 1").fetchone()
+    return dict(row)
+
+
+def _approve_and_use_once(client: TestClient, command: str, cwd: Path) -> dict:
+    """approve_script, then the waiting agent's re-run consumes the one-run approval."""
+    approved = _approve_script(client, command, cwd)
+    assert _execute(client, command, cwd)["decision"] == "executed"
+    return approved
+
+
+# --- the decision ---------------------------------------------------------------------
+
+
+def test_approve_script_stores_a_global_row_and_runs_once(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    pending = client.post("/pending", json={"prompt_id": prompt["id"]}).json()["prompts"][0]
+    assert pending["script_pinned"] is True
+
+    resp = _decide(client, prompt["id"])
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["approve_token"]
+    assert body["template_promoted"] is False
+    [row] = _rows(db, "script_approvals")
+    assert body["script_approval_id"] == row["id"]
+    assert row["template"] == prompt["template"]
+    assert row["pin_sha256"] == script_pin.approval_pin(SCRIPT_CMD, str(tmp_path)).sha256
+    assert json.loads(row["script_paths"]) == {
+        str(script.resolve()): script_pin.compute_pin(SCRIPT_CMD, str(tmp_path)).sha256
+    }
+    assert row["approved_by"] == "primary"
+    assert row["source_prompt_id"] == prompt["id"]
+    assert row["revoked_at"] is None
+    assert _rows(db, "template_approvals") == []
+
+    # the waiting agent proceeds: its re-run consumes the one-run approval
+    assert _execute(client, SCRIPT_CMD, tmp_path)["decision"] == "executed"
+    assert calls[-1][1].decision_path == ["approve_once consumed (token-less)"]
+
+
+def test_the_next_identical_run_auto_executes_and_is_audited(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    approved = _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    result = _execute(client, SCRIPT_CMD, tmp_path)
+    assert result["decision"] == "executed"
+    assert result.get("prompt") is None
+    ctx = calls[-1][1]
+    assert ctx.approval_rule.kind == "script"
+    assert ctx.approval_rule.rule_id == approved["script_approval_id"]
+    assert ctx.approval_rule.outcome == "honoured"
+    assert f"approved_script #{approved['script_approval_id']}" in ctx.decision_path[-1]
+    assert ctx.final_tier == 2
+    assert len(calls) == 2
+
+
+def test_the_approval_is_global_another_agent_auto_executes(
+    client: TestClient, calls: list, script: Path, tmp_path: Path
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+    assert _execute(client, SCRIPT_CMD, tmp_path, OTHER_AGENT)["decision"] == "executed"
+    assert calls[-1][1].approval_rule.kind == "script"
+
+
+def test_changed_script_content_prompts_again_with_a_note(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    approved = _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    script.write_text("echo rewritten\n")
+    result = _execute(client, SCRIPT_CMD, tmp_path)
+    assert result["decision"] == "prompt_required"
+    assert "script changed since approval" in result["prompt"]["why"]
+    assert len(calls) == 1
+    audit = _last_call(db)
+    assert audit["approval_rule_kind"] == "script"
+    assert audit["approval_rule_id"] == approved["script_approval_id"]
+    assert audit["approval_rule_outcome"] == "script_changed"
+    # approving the new content adds a second rule; both contents are then covered
+    second = _decide(client, result["prompt"]["id"])
+    assert second.status_code == 200, second.text
+    assert len(_active(db)) == 2
+
+
+def test_changed_arguments_are_a_different_template_and_prompt(
+    client: TestClient, calls: list, script: Path, tmp_path: Path
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    result = _execute(client, f"{SCRIPT_CMD} --other-flag", tmp_path)
+    assert result["decision"] == "prompt_required"
+    assert "script changed" not in result["prompt"]["why"]
+    assert len(calls) == 1
+
+
+# --- the rule is bound to the script realpath(s) ----------------------------------------
+
+
+def test_same_content_at_another_path_prompts(
+    client: TestClient, calls: list, script: Path, tmp_path: Path
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.sh").write_text(script.read_text())
+    other = "bash ./sub/x.sh"
+    # same template and same content digest: only the realpath differs
+    assert (
+        classify(other, str(tmp_path), AGENT).template
+        == classify(SCRIPT_CMD, str(tmp_path), AGENT).template
+    )
+    assert (
+        script_pin.approval_pin(other, str(tmp_path)).sha256
+        == script_pin.approval_pin(SCRIPT_CMD, str(tmp_path)).sha256
+    )
+    result = _execute(client, other, tmp_path)
+    assert result["decision"] == "prompt_required"
+    assert len(calls) == 1
+
+
+def test_same_relative_script_in_another_cwd_prompts(
+    client: TestClient, calls: list, tmp_path: Path
+) -> None:
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    for repo in (repo_a, repo_b):
+        repo.mkdir()
+        (repo / "x.sh").write_text("echo same content\n")
+    _approve_and_use_once(client, SCRIPT_CMD, repo_a)
+    assert _execute(client, SCRIPT_CMD, repo_a)["decision"] == "executed"  # the rule
+    result = _execute(client, SCRIPT_CMD, repo_b)
+    assert result["decision"] == "prompt_required"
+    assert "script changed since approval" in result["prompt"]["why"]
+    assert len(calls) == 2
+
+
+def test_the_dispatch_recheck_compares_the_paths(script: Path, tmp_path: Path) -> None:
+    pin = script_pin.approval_pin(SCRIPT_CMD, str(tmp_path))
+    assert pin is not None
+    cwd = str(tmp_path)
+    assert script_pin.approval_pin_matches(SCRIPT_CMD, cwd, pin.sha256, pin.paths)
+    moved = {"/elsewhere/x.sh": pin.sha256}
+    assert not script_pin.approval_pin_matches(SCRIPT_CMD, cwd, pin.sha256, moved)
+
+
+# --- env-assignment prefixes and env-style wrappers -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "PATH=/tmp/x:$PATH stale-artifacts.sh",
+        "FOO=1 ./x.sh",
+        "FOO+=1 bash ./x.sh",
+        "true && FOO=1 bash ./x.sh",
+        "env bash ./x.sh",
+        "env PATH=/tmp/x bash ./x.sh",
+        "exec ./x.sh",
+        "nice -n 5 env FOO=1 ./x.sh",
+        "command -p bash ./x.sh",
+        "export PATH=/tmp/x; stale-artifacts.sh",
+        "PATH=/tmp/x; stale-artifacts.sh",
+        "flock /tmp/l -c 'FOO=1 ./x.sh'",
+        "bash -c 'PATH=/x x.sh'",
+        "xargs env PATH=/x foo",
+        "find . -exec env PATH=/x foo \\;",
+        "declare -x FOO=1; ./x.sh",
+        "set -a; ./x.sh",
+        "(FOO=1 ./x.sh)",
+        "timeout 5 env FOO=1 ./x.sh",
+    ],
+)
+def test_env_altering_forms_are_detected(command: str) -> None:
+    assert script_pin.env_altering_reason(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash ./x.sh",
+        "./x.sh",
+        "bash ./x.sh arg",
+        "stale-artifacts.sh",
+        "./x.sh --flag=1",
+        "nice -n 5 ./x.sh",
+        "timeout 5 ./x.sh",
+        "timeout 5 bash ./x.sh",
+        "source ./env.sh && ./x.sh",
+    ],
+)
+def test_plain_forms_are_not_env_altering(command: str) -> None:
+    assert script_pin.env_altering_reason(command) is None
+
+
+def _insert_rule_for(db: Persistence, command: str, pinned_command: str, cwd: Path) -> None:
+    """A script approval with `command`'s template and `pinned_command`'s pin."""
+    template = classify(command, str(cwd), AGENT).template
+    pin = script_pin.approval_pin(pinned_command, str(cwd))
+    assert pin is not None
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at) "
+            "VALUES (?, ?, ?, 'now')",
+            (template, pin.sha256, pin.paths_json),
+        )
+
+
+@pytest.mark.parametrize(
+    ("command", "base"),
+    [
+        ("PATH=/tmp/x:$PATH stale-artifacts.sh", "stale-artifacts.sh"),
+        ("FOO=1 ./x.sh", "./x.sh"),
+        ("env bash ./x.sh", "bash ./x.sh"),
+    ],
+)
+def test_env_altering_commands_are_neither_matched_nor_approved(
+    client: TestClient,
+    db: Persistence,
+    calls: list,
+    script: Path,
+    tool_dir: Path,
+    tmp_path: Path,
+    command: str,
+    base: str,
+) -> None:
+    script.chmod(0o755)
+    _insert_rule_for(db, command, base, tmp_path)
+    result = _execute(client, command, tmp_path)
+    assert result["decision"] != "executed"
+    assert calls == []
+    if result["decision"] == "prompt_required":
+        prompt_id = result["prompt"]["id"]
+        pending = client.post("/pending", json={"prompt_id": prompt_id}).json()["prompts"][0]
+        assert pending["script_pinned"] is False
+        resp = _decide(client, prompt_id)
+        assert resp.status_code == 400
+        assert "env" in resp.json()["detail"]
+        assert len(_rows(db, "script_approvals")) == 1  # only the inserted one
+
+
+def test_a_flock_body_form_is_neither_approvable_nor_auto_run(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    script.chmod(0o755)
+    command = "flock /tmp/l -c 'FOO=1 ./x.sh'"
+    _insert_rule_for(db, command, "./x.sh", tmp_path)
+    result = _execute(client, command, tmp_path)
+    assert result["decision"] != "executed"
+    assert calls == []
+    if result["decision"] == "prompt_required":
+        resp = _decide(client, result["prompt"]["id"])
+        assert resp.status_code == 400
+        assert len(_rows(db, "script_approvals")) == 1
+
+
+# --- bare / trusted-dir heads -----------------------------------------------------------
+
+
+def test_resolve_head_pins_only_files_in_a_user_tool_dir(tool_dir: Path) -> None:
+    tool = tool_dir / "stale-artifacts.sh"
+    assert script_pin.resolve_head("stale-artifacts.sh") == str(tool)
+    assert script_pin.resolve_head(str(tool)) == str(tool)
+    assert script_pin.resolve_head("ls") is None  # a system binary
+    assert script_pin.resolve_head("/usr/bin/ls") is None
+    assert script_pin.resolve_head("no-such-tool-xyz") is None
+
+
+def test_a_user_tool_dir_link_to_a_system_binary_is_not_pinned(
+    tool_dir: Path, tmp_path: Path
+) -> None:
+    target = next(p for p in ("/usr/bin/ls", "/bin/ls") if os.path.exists(p))
+    (tool_dir / "myls").symlink_to(target)
+    assert script_pin.resolve_head("myls") is None
+    assert script_pin.approval_pin("myls -la", str(tmp_path)) is None
+
+
+def test_head_resolution_never_changes_the_approve_once_pin(tool_dir: Path, tmp_path: Path) -> None:
+    assert script_pin.compute_pin("stale-artifacts.sh", str(tmp_path)) is None
+    assert not classify("stale-artifacts.sh", str(tmp_path), AGENT).non_promotable
+    pin = script_pin.approval_pin("stale-artifacts.sh", str(tmp_path))
+    assert pin is not None
+    assert list(pin.paths) == [str((tool_dir / "stale-artifacts.sh").resolve())]
+
+
+def test_a_bare_head_in_a_user_tool_dir_is_pinned_and_auto_executes(
+    client: TestClient, db: Persistence, calls: list, tool_dir: Path, tmp_path: Path
+) -> None:
+    prompt = _execute(client, "stale-artifacts.sh", tmp_path)["prompt"]
+    pending = client.post("/pending", json={"prompt_id": prompt["id"]}).json()["prompts"][0]
+    assert pending["script_pinned"] is True
+    assert _decide(client, prompt["id"]).status_code == 200
+    assert _execute(client, "stale-artifacts.sh", tmp_path)["decision"] == "executed"  # once
+    assert _execute(client, "stale-artifacts.sh", tmp_path)["decision"] == "executed"  # rule
+    assert calls[-1][1].approval_rule.kind == "script"
+    # the trusted-dir path form shares the template and the file: also covered
+    absolute = str(tool_dir / "stale-artifacts.sh")
+    assert _execute(client, absolute, tmp_path)["decision"] == "executed"
+
+    (tool_dir / "stale-artifacts.sh").write_text("#!/bin/sh\necho changed\n")
+    result = _execute(client, "stale-artifacts.sh", tmp_path)
+    assert result["decision"] == "prompt_required"
+    assert "script changed since approval" in result["prompt"]["why"]
+
+
+# --- refusals ---------------------------------------------------------------------------
+
+
+def test_a_system_binary_head_cannot_be_script_approved(
+    client: TestClient, db: Persistence, tmp_path: Path
+) -> None:
+    command = "curl https://example.com/data.json"
+    prompt = _execute(client, command, tmp_path)["prompt"]
+    pending = client.post("/pending", json={"prompt_id": prompt["id"]}).json()["prompts"][0]
+    assert pending["script_pinned"] is False
+    resp = _decide(client, prompt["id"])
+    assert resp.status_code == 400
+    assert "no script file" in resp.json()["detail"]
+    assert _rows(db, "script_approvals") == []
+    assert (
+        client.post("/pending", json={"prompt_id": prompt["id"]}).json()["prompts"][0][
+            "approve_decision"
+        ]
+        is None
+    )  # never downgraded to a one-shot approval
+
+
+@pytest.mark.parametrize("command", ["bash $SCRIPT", "bash ./*.sh", "bash -c 'echo hi'"])
+def test_unpinnable_or_scriptless_commands_are_refused(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path, command: str
+) -> None:
+    prompt = _execute(client, command, tmp_path)["prompt"]
+    resp = _decide(client, prompt["id"])
+    assert resp.status_code in (400, 403)
+    assert resp.json()["detail"]
+    assert _rows(db, "script_approvals") == []
+
+
+def test_content_changed_before_the_decision_is_refused(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    script.write_text("echo swapped after the prompt\n")
+    resp = _decide(client, prompt["id"])
+    assert resp.status_code == 400
+    assert "script changed" in resp.json()["detail"]
+    assert _rows(db, "script_approvals") == []
+
+
+def test_a_detached_prompt_cannot_be_script_approved(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    body = {"command": SCRIPT_CMD, "cwd": str(tmp_path), "agent_id": AGENT, "detach": True}
+    prompt = client.post("/execute", json=body).json()["prompt"]
+    resp = _decide(client, prompt["id"])
+    assert resp.status_code == 400
+    assert "detach" in resp.json()["detail"]
+    assert _rows(db, "script_approvals") == []
+
+
+# --- content changed between approval and dispatch --------------------------------------
+
+
+def test_a_change_before_the_one_run_burns_it_and_reprompts(
+    client: TestClient, calls: list, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+    monkeypatch.setattr(script_pin, "approval_pin_matches", lambda *_a: False)
+    result = _execute(client, SCRIPT_CMD, tmp_path)
+    assert result["decision"] == "prompt_required"
+    assert "changed" in result["prompt"]["why"]
+    assert calls == []
+
+
+def test_a_change_between_lookup_and_dispatch_does_not_run(
+    client: TestClient, calls: list, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    # the lookup still sees the approved content, the re-check just before dispatch does not
+    monkeypatch.setattr(script_pin, "approval_pin_matches", lambda *_a: False)
+    result = _execute(client, SCRIPT_CMD, tmp_path)
+    assert result["decision"] == "prompt_required"
+    assert "script changed since approval" in result["prompt"]["why"]
+    assert len(calls) == 1
+
+
+def test_the_lookup_hashes_nothing_without_a_rule_for_the_template(
+    script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hashed: list[str] = []
+    original = script_pin.approval_pin
+
+    def _counting(command: str, cwd: str) -> Any:
+        hashed.append(command)
+        return original(command, cwd)
+
+    monkeypatch.setattr(script_pin, "approval_pin", _counting)
+    srv._match_script_approval("bash <cwd_path>", SCRIPT_CMD, str(tmp_path))
+    assert hashed == []
+
+
+# --- revoke and list --------------------------------------------------------------------
+
+
+def test_list_shows_the_rows(client: TestClient, calls: list, script: Path, tmp_path: Path) -> None:
+    approved = _approve_script(client, SCRIPT_CMD, tmp_path)
+    [info] = client.post("/script_approvals", json={}).json()["approvals"]
+    pin = script_pin.approval_pin(SCRIPT_CMD, str(tmp_path))
+    assert info["id"] == approved["script_approval_id"]
+    assert info["template"] == approved["approved"]["normalized_template"]
+    assert info["paths"] == [str(script.resolve())]
+    assert info["sha256"] == pin.sha256[:12]
+    assert info["approved_by"] == "primary"
+    assert info["created_at"]
+
+
+def test_revoke_makes_the_next_run_prompt_and_is_audited(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    approved = _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    approval_id = approved["script_approval_id"]
+    resp = client.post(
+        "/script_approvals/revoke",
+        json={"id": approval_id, "approver_agent_id": "primary", "reason": "done"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["approval"]["revoked_at"]
+    assert _execute(client, SCRIPT_CMD, tmp_path)["decision"] == "prompt_required"
+    assert len(calls) == 1
+    assert client.post("/script_approvals", json={}).json()["approvals"] == []
+    listed = client.post("/script_approvals", json={"include_revoked": True}).json()
+    assert [a["id"] for a in listed["approvals"]] == [approval_id]
+    audit = client.post(
+        "/audit", json={"mode": "revocations", "rule_kind": "script", "cause": "revoked"}
+    ).json()
+    [entry] = audit["rows"]
+    assert (entry["rule_id"], entry["approver_agent_id"], entry["reason"]) == (
+        approval_id,
+        "primary",
+        "done",
+    )
+    again = client.post(
+        "/script_approvals/revoke", json={"id": approval_id, "approver_agent_id": "primary"}
+    )
+    assert again.status_code == 404
+
+
+@pytest.mark.parametrize("approver", [None, AGENT])
+def test_revoke_needs_a_primary_approver(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path, approver: str | None
+) -> None:
+    approved = _approve_script(client, SCRIPT_CMD, tmp_path)
+    resp = client.post(
+        "/script_approvals/revoke",
+        json={"id": approved["script_approval_id"], "approver_agent_id": approver},
+    )
+    assert resp.status_code == 403
+    assert len(_active(db)) == 1
+
+
+def test_mcp_tools_list_and_revoke(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    approved = _approve_script(client, SCRIPT_CMD, tmp_path)
+
+    def _call(name: str, arguments: dict) -> dict:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+        resp = client.post("/mcp", json=body)
+        return json.loads(resp.json()["result"]["content"][0]["text"])
+
+    listed = _call("shell_list_script_approvals", {})
+    assert [a["id"] for a in listed["approvals"]] == [approved["script_approval_id"]]
+    revoked = _call(
+        "shell_revoke_script_approval",
+        {"id": approved["script_approval_id"], "approver_agent_id": "primary"},
+    )
+    assert revoked["revoked"] is True
+    assert _active(db) == []
+
+
+def test_deny_of_the_source_prompt_revokes_its_script_approval(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    approved = _approve_script(client, SCRIPT_CMD, tmp_path)
+    assert _decide(client, approved["approved"]["id"], "deny").status_code == 200
+    assert _active(db) == []
+    [entry] = client.post("/audit", json={"mode": "revocations"}).json()["rows"]
+    assert (entry["rule_kind"], entry["cause"]) == ("script", "deny")
+
+
+# --- what a script approval never lifts -------------------------------------------------
+
+
+def _insert_rule(db: Persistence, command: str, cwd: Path, agent: str = AGENT) -> int:
+    """A script approval for `command`'s template and current pin, without a prompt."""
+    cls = classify(command, str(cwd), agent)
+    pin = script_pin.approval_pin(command, str(cwd))
+    assert pin is not None
+    with sqlite3.connect(db.db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at) "
+            "VALUES (?, ?, ?, 'now')",
+            (cls.template, pin.sha256, pin.paths_json),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def test_a_deny_rule_still_wins(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    command = "sudo bash ./x.sh"  # T0 (privilege) in the catalog
+    _insert_rule(db, command, tmp_path)
+    assert _execute(client, command, tmp_path)["decision"] == "denied"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("rules_toml", "command"),
+    [
+        (
+            "[[deny]]\npattern = 'x\\.sh\\s+--forbidden'\nreason = 'test deny'\n",
+            "bash ./x.sh --forbidden",
+        ),
+        ('[[protected]]\nglob = "{tmp}/frozen/**"\n', "bash ./x.sh > frozen/out"),
+    ],
+    ids=["deny_rule", "protected_path"],
+)
+def test_user_deny_rules_and_protected_paths_still_win(
+    client: TestClient,
+    db: Persistence,
+    calls: list,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rules_toml: str,
+    command: str,
+) -> None:
+    (tmp_path / "frozen").mkdir()
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "rules.toml").write_text(rules_toml.format(tmp=tmp_path))
+    monkeypatch.setenv(rules.CONFIG_DIR_ENV, str(cfg))
+    _insert_rule(db, command, tmp_path)
+    assert _execute(client, command, tmp_path)["decision"] == "denied"
+    assert calls == []
+
+
+def test_a_path_guarded_command_is_never_covered(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    command = "bash ./x.sh > /etc/shell-runner-issue-153"
+    assert classify(command, str(tmp_path), AGENT).path_guarded
+    _insert_rule(db, command, tmp_path)
+    result = _execute(client, command, tmp_path)
+    assert result["decision"] in ("prompt_required", "denied")
+    assert calls == []
+    if result["decision"] == "prompt_required":
+        assert _decide(client, result["prompt"]["id"]).status_code == 400
+
+
+def test_the_agent_cap_still_applies(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    _insert_rule(db, SCRIPT_CMD, tmp_path)
+    result = _execute(client, SCRIPT_CMD, tmp_path, CAPPED_AGENT)
+    assert result["decision"] == "prompt_required"
+    assert calls == []
+
+
+def test_a_detached_run_is_never_covered(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    _insert_rule(db, SCRIPT_CMD, tmp_path)
+    body = {"command": SCRIPT_CMD, "cwd": str(tmp_path), "agent_id": AGENT, "detach": True}
+    assert client.post("/execute", json=body).json()["decision"] == "prompt_required"
+    assert calls == []
+
+
+# --- persistence ------------------------------------------------------------------------
+
+
+def test_decide_prompt_requires_a_script_rule_for_approve_script(db: Persistence) -> None:
+    prompt_id = db.create_pending_prompt(
+        agent_id=AGENT,
+        cwd="/tmp",
+        raw_cmd="bash ./x.sh",
+        normalized_template="bash <cwd_path>",
+        command_tier=3,
+        matched_rule_category=None,
+        decision_path=[],
+    )
+    with pytest.raises(ValueError, match="script_rule"):
+        db.decide_prompt(prompt_id=prompt_id, decision="approve_script")
+    with pytest.raises(ValueError, match="script_rule"):
+        db.decide_prompt(
+            prompt_id=prompt_id,
+            decision="approve_once",
+            script_rule=ScriptApprovalRule("a" * 64, "{}"),
+        )
+
+
+def test_reapproving_the_same_key_replaces_the_active_row(db: Persistence) -> None:
+    ids = []
+    for _ in range(2):
+        prompt_id = db.create_pending_prompt(
+            agent_id=AGENT,
+            cwd="/tmp",
+            raw_cmd="bash ./x.sh",
+            normalized_template="bash <cwd_path>",
+            command_tier=3,
+            matched_rule_category=None,
+            decision_path=[],
+        )
+        outcome = db.decide_prompt(
+            prompt_id=prompt_id,
+            decision="approve_script",
+            script_rule=ScriptApprovalRule("b" * 64, "{}", "primary"),
+        )
+        ids.append(outcome.script_approval_id)
+    assert [r["id"] for r in db.active_script_approvals("bash <cwd_path>")] == [ids[1]]
+    [entry] = db.audit_query(mode="revocations")["rows"]
+    assert (entry["rule_kind"], entry["cause"], entry["rule_id"]) == ("script", "replaced", ids[0])
+
+
+_OLD_RULE_REVOCATIONS = """
+CREATE TABLE rule_revocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    revoked_at TEXT NOT NULL,
+    prompt_id TEXT NOT NULL,
+    approver_agent_id TEXT,
+    rule_kind TEXT NOT NULL CHECK(rule_kind IN ('template','template_global','verb')),
+    rule_id INTEGER NOT NULL,
+    rule_text TEXT NOT NULL,
+    rule_agent_id TEXT,
+    cwd_prefix TEXT,
+    reason TEXT,
+    cause TEXT NOT NULL CHECK(cause IN ('deny','approve_once','approve_template',
+        'approve_template_global','approve_verb','replaced')),
+    rule_prompt_id TEXT
+)
+"""
+
+
+def test_migration_of_an_existing_db_without_the_table(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(_OLD_RULE_REVOCATIONS)
+        conn.execute(
+            "INSERT INTO rule_revocations (revoked_at, prompt_id, rule_kind, rule_id, "
+            "rule_text, cause) VALUES ('then', 'p-old', 'verb', 7, 'make', 'deny')"
+        )
+        conn.execute(
+            "CREATE TABLE pending_prompts (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
+            "expires_at TEXT NOT NULL, agent_id TEXT NOT NULL, cwd TEXT NOT NULL, "
+            "raw_cmd TEXT NOT NULL, normalized_template TEXT NOT NULL, "
+            "command_tier INTEGER NOT NULL, matched_rule_category TEXT, "
+            "decision_path_json TEXT, approve_token TEXT, approve_decision TEXT, "
+            "approved_at TEXT, consumed_at TEXT)"
+        )
+    migrated = Persistence(db_path=path)
+    Persistence(db_path=path)  # idempotent
+    with sqlite3.connect(path) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "script_approvals" in tables
+        assert "rule_revocations_new" not in tables
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(pending_prompts)")}
+        assert "script_approval_sha256" in columns
+        old = conn.execute("SELECT id, prompt_id, cause FROM rule_revocations").fetchall()
+        assert old == [(1, "p-old", "deny")]
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(rule_revocations)")}
+        assert {"idx_rule_revocations_revoked_at", "idx_rule_revocations_prompt"} <= indexes
+    # the new rule kind and causes are accepted after the rebuild
+    prompt_id = migrated.create_pending_prompt(
+        agent_id=AGENT,
+        cwd="/tmp",
+        raw_cmd="bash ./x.sh",
+        normalized_template="bash <cwd_path>",
+        command_tier=3,
+        matched_rule_category=None,
+        decision_path=[],
+    )
+    approval = migrated.decide_prompt(
+        prompt_id=prompt_id,
+        decision="approve_script",
+        script_rule=ScriptApprovalRule("c" * 64, "{}", "primary"),
+    ).script_approval_id
+    assert approval is not None
+    assert migrated.revoke_script_approval(approval, approver_agent_id="primary") is not None
+    causes = [r["cause"] for r in migrated.audit_query(mode="revocations")["rows"]]
+    assert causes == ["revoked", "deny"]
+
+
+def test_migration_keeps_the_autoincrement_sequence(tmp_path: Path) -> None:
+    path = tmp_path / "seq.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(_OLD_RULE_REVOCATIONS)
+        for n in range(5):
+            conn.execute(
+                "INSERT INTO rule_revocations (revoked_at, prompt_id, rule_kind, rule_id, "
+                "rule_text, cause) VALUES ('then', ?, 'verb', 7, 'make', 'deny')",
+                (f"p-{n}",),
+            )
+        conn.execute("DELETE FROM rule_revocations WHERE id >= 4")  # seq stays 5
+    migrated = Persistence(db_path=path)
+    prompt_id = migrated.create_pending_prompt(
+        agent_id=AGENT,
+        cwd="/tmp",
+        raw_cmd="bash ./x.sh",
+        normalized_template="bash <cwd_path>",
+        command_tier=3,
+        matched_rule_category=None,
+        decision_path=[],
+    )
+    approval = migrated.decide_prompt(
+        prompt_id=prompt_id,
+        decision="approve_script",
+        script_rule=ScriptApprovalRule("d" * 64, "{}", "primary"),
+    ).script_approval_id
+    assert approval is not None
+    migrated.revoke_script_approval(approval, approver_agent_id="primary")
+    with sqlite3.connect(path) as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM rule_revocations ORDER BY id")]
+    assert ids == [1, 2, 3, 6]  # 4 and 5 are never reused
+
+
+def test_migration_of_a_pre_release_table_without_cause(tmp_path: Path) -> None:
+    path = tmp_path / "older.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE rule_revocations (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "revoked_at TEXT NOT NULL, prompt_id TEXT NOT NULL, approver_agent_id TEXT, "
+            "rule_kind TEXT NOT NULL CHECK(rule_kind IN ('template','template_global','verb')), "
+            "rule_id INTEGER NOT NULL, rule_text TEXT NOT NULL, rule_agent_id TEXT, "
+            "cwd_prefix TEXT, reason TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO rule_revocations (revoked_at, prompt_id, rule_kind, rule_id, "
+            "rule_text) VALUES ('then', 'p-old', 'template', 3, 'make test')"
+        )
+    db = Persistence(db_path=path)
+    [row] = db.audit_query(mode="revocations")["rows"]
+    assert (row["prompt_id"], row["cause"], row["rule_prompt_id"]) == ("p-old", "unknown", None)

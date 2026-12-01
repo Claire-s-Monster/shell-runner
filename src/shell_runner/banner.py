@@ -83,6 +83,8 @@ class BannerRow:
     source_full: str = ""  # the same label before the LABEL_LIMIT cut (hover text)
     # (agent_id, cwd) as sent, kept so a row can be labelled by session name lazily
     label_args: tuple[object, object] = field(default=(None, None), compare=False, repr=False)
+    # issue #153: the prompt has a usable script pin, so "Approve script" is offered
+    script_pinned: bool = False
 
 
 LABEL_LIMIT = 28  # longest session label before the ellipsis
@@ -303,6 +305,7 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
         source=_compose_label(None, agent_id, cwd, LABEL_LIMIT),
         source_full=_compose_label(None, agent_id, cwd, DETAIL_LIMIT),
         label_args=(agent_id, cwd),
+        script_pinned=raw.get("script_pinned") is True and raw.get("detach") is not True,
     )
     return named_row(row) if resolve else row
 
@@ -472,12 +475,14 @@ class SlotTracker:
 APPROVE_ONCE = "approve_once"
 APPROVE_TEMPLATE = "approve_template"
 APPROVE_GLOBAL = "approve_template_global"
+APPROVE_SCRIPT = "approve_script"  # issue #153: only for prompts with a script pin
 DENY = "deny"
 TEMPLATE_DECISIONS = frozenset({APPROVE_TEMPLATE, APPROVE_GLOBAL})
 REASONS = {
     APPROVE_ONCE: "banner:once",
     APPROVE_TEMPLATE: "banner:template",
     APPROVE_GLOBAL: "banner:global",
+    APPROVE_SCRIPT: "banner:script",
     DENY: "banner:deny",
 }
 APPROVER = "primary"  # self-asserted, issue #29

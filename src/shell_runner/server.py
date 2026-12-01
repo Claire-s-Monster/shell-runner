@@ -7,6 +7,8 @@ Routes:
     POST /approve_pending — approve or deny a pending prompt
     POST /pending         — read-only inspection of pending prompts
     POST /audit           — read-only audit query over shell_calls (rows or per-agent summary)
+    POST /script_approvals        — list approve_script rules (issue #153)
+    POST /script_approvals/revoke — revoke one approve_script rule (issue #153)
     GET  /health          — service health stats
     POST /mcp             — MCP JSON-RPC 2.0 endpoint (Claude Code "type": "http" transport)
     GET  /mcp             — SSE keepalive stream for MCP server-push notifications
@@ -72,6 +74,11 @@ from .models import (
     ObserveRequest,
     ObserveResponse,
     PendingPromptDetail,
+    RevokeScriptApprovalRequest,
+    RevokeScriptApprovalResponse,
+    ScriptApprovalInfo,
+    ScriptApprovalsRequest,
+    ScriptApprovalsResponse,
     ShellKillRequest,
     ShellKillResponse,
     ShellMonitorRequest,
@@ -89,6 +96,7 @@ from .persistence import (
     PromotionRule,
     PromptClosedError,
     RuleMatch,
+    ScriptApprovalRule,
     TelemetryWriter,
     parse_time_bound,
 )
@@ -367,6 +375,200 @@ def _apply_template_approval(
         decision_path=tuple(new_path),
         approval_rule=_approval_rule(match, "honoured"),
     )
+
+
+# --- approve_script (issue #153) ------------------------------------------------------
+
+SCRIPT_APPROVAL_CHANGED = "script_approval_content_changed"
+_SCRIPT_CHANGED_WHY = (
+    "; script changed since approval: an approve_script rule exists for this command's "
+    "template, but not for the current path(s) and content of the script it runs (another "
+    "realpath, e.g. another cwd, or a different sha256). Review the script, then "
+    "approve_script again"
+)
+
+
+def _approval_pin_sha(command: str, cwd: str, detach: bool) -> str | None:
+    """The approve_script pin recorded on a new prompt. Blocking: run in a thread.
+
+    None: nothing to pin, a detached run, or an env-altering command (never
+    script-approvable). UNPINNABLE: the
+    command runs a script whose content cannot be bound.
+    """
+    if detach or script_pin.env_altering_reason(command) is not None:
+        return None
+    pin = script_pin.approval_pin(command, cwd)
+    if pin is None:
+        return None
+    return pin.sha256 if script_pin.approval_pin_usable(pin) else script_pin.UNPINNABLE
+
+
+def _script_approval_refusal(cls: ClassificationResult) -> str | None:
+    """Why no script approval may cover this classified command (None: one may)."""
+    if Tier.DENY in (cls.command_tier, cls.tier):
+        return "the command is denied, and an approval never lifts a deny"
+    if cls.path_guarded:
+        return (
+            "the command redirects outside the cwd or searches a broad/credential path, "
+            "so only a one-shot approval may run it"
+        )
+    if cls.script_unpinnable:
+        return "the content of the script it runs cannot be bound (unpinnable)"
+    if cls.non_durable_reason:
+        return f"non_durable: {cls.non_durable_reason}; approve_once only (issue #98)"
+    if template_has_sentinel(cls.template):
+        return "the template embeds a masked variable or substitution (issue #117)"
+    return None
+
+
+_ScriptMatch = tuple[int, tuple[str, dict[str, str]] | None]
+
+
+def _stored_paths(raw: str | None) -> dict[str, str] | None:
+    """A rule's script_paths JSON as a {realpath: sha256} map; None when malformed."""
+    try:
+        paths = json.loads(raw or "")
+    except ValueError:
+        return None
+    return paths if isinstance(paths, dict) else None
+
+
+def _match_script_approval(template: str, command: str, cwd: str) -> _ScriptMatch | None:
+    """Execution-time lookup of an approve_script rule. Blocking: run in a thread.
+
+    None: no active rule for the template (nothing is hashed). (id, (sha256, paths)): the
+    rule whose stored {realpath: sha256} map equals the command's current pin exactly, so
+    the same content at another path or under another cwd never matches. (id, None): the
+    template has rules, but none for the current script path(s) and content; id is the
+    newest of them.
+    """
+    rows = db.active_script_approvals(template)
+    if not rows:
+        return None
+    pin = script_pin.approval_pin(command, cwd)
+    if pin is not None and script_pin.approval_pin_usable(pin):
+        for row in rows:
+            if row["pin_sha256"] == pin.sha256 and _stored_paths(row["script_paths"]) == pin.paths:
+                return int(row["id"]), (pin.sha256, pin.paths)
+    return int(rows[0]["id"]), None
+
+
+async def _apply_script_approval(
+    req: ExecuteRequest,
+    cls: ClassificationResult,
+    telemetry_writer: TelemetryWriter | None,
+    catalog_writer: CatalogWriter | None,
+    t0: float,
+) -> ExecuteResponse | ClassificationResult:
+    """Run a prompting command that an approve_script rule covers.
+
+    Returns the dispatch response when a rule matches the template and the current script
+    pin. Otherwise returns the classification for the normal prompt, marked (decision path
+    and approval_rule) when the template has rules but the script content changed. Deny,
+    path-guarded, detached, unpinnable and non-durable commands never match, and the agent
+    cap bounds the result like any promotion (to AUTO_CAPPED).
+    """
+    if req.detach or _script_approval_refusal(cls) is not None:
+        return cls
+    if script_pin.env_altering_reason(req.command) is not None:
+        return cls  # env prefixes / env-style wrappers are never looked up
+    if PERMISSIVENESS[Tier.AUTO_CAPPED] > _cap_permissiveness(cls.agent_cap):
+        return cls
+    found = await asyncio.to_thread(_match_script_approval, cls.template, req.command, req.cwd)
+    if found is None:
+        return cls
+    approval_id, pinned = found
+    # Re-check path(s) and content right before dispatch, as an approve_once run does.
+    if pinned is None or not await asyncio.to_thread(
+        script_pin.approval_pin_matches, req.command, req.cwd, pinned[0], pinned[1]
+    ):
+        return dataclasses.replace(
+            cls,
+            decision_path=(*cls.decision_path, SCRIPT_APPROVAL_CHANGED),
+            approval_rule=ApprovalRuleMatch("script", approval_id, cls.template, "script_changed"),
+        )
+    return await _dispatch_approved(
+        req,
+        _DispatchContext(
+            template=cls.template,
+            command_tier=int(Tier.AUTO_CAPPED),
+            final_tier=int(Tier.AUTO_CAPPED),
+            matched_rule_pattern=cls.matched_rule.pattern if cls.matched_rule else None,
+            matched_rule_category=cls.matched_rule.category if cls.matched_rule else None,
+            decision_path=[
+                *cls.decision_path,
+                f"approved_script #{approval_id}: {cls.command_tier.name} -> AUTO_CAPPED",
+            ],
+            normalizer_warnings=list(cls.normalizer_warnings),
+            protected_path_match=cls.protected_path_json,
+            flagged=int(cls.flagged),
+            approval_rule=ApprovalRuleMatch("script", approval_id, cls.template, "honoured"),
+        ),
+        telemetry_writer,
+        catalog_writer,
+        t0,
+    )
+
+
+def _approved_pin_unchanged(command: str, cwd: str, prompt: dict) -> bool:
+    """Whether a consumed approval's command still matches its pin(s). Blocking.
+
+    An approve_script prompt is also rechecked against its own pin, which may cover the
+    file a bare / trusted-dir head runs (issue #153).
+    """
+    if not script_pin.pin_unchanged(command, cwd, prompt.get("script_sha256")):
+        return False
+    if prompt.get("approve_decision") != "approve_script":
+        return True
+    return script_pin.approval_pin_matches(command, cwd, prompt.get("script_approval_sha256"))
+
+
+async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> ScriptApprovalRule:
+    """Validate an approve_script decision and build its rule (issue #153).
+
+    Never downgrades: anything that cannot be script-approved is refused (400) with the
+    reason, and nothing is recorded. The pin is computed afresh and must equal the one
+    recorded on the prompt, so the approver approved exactly the content it binds.
+    """
+    if prompt is None:
+        raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
+
+    def refuse(why: str) -> HTTPException:
+        return HTTPException(
+            status_code=400, detail=f"approve_script refused: {why}; nothing was approved"
+        )
+
+    if prompt["detach"]:
+        raise refuse("detach=true runs are bound to their own one-shot approval")
+    env_reason = script_pin.env_altering_reason(prompt["raw_cmd"])
+    if env_reason is not None:
+        raise refuse(
+            f"{env_reason}: env assignments and env/exec-style wrappers can change which "
+            "file runs while the template stays the same; use approve_once"
+        )
+    cls = await offload.classify_async(prompt["raw_cmd"], prompt["cwd"], prompt["agent_id"])
+    reason = _script_approval_refusal(cls)
+    if reason is not None:
+        raise refuse(reason)
+    pin = await asyncio.to_thread(script_pin.approval_pin, prompt["raw_cmd"], prompt["cwd"])
+    if pin is None:
+        raise refuse(
+            "the command runs no script file that can be pinned (system binaries under /usr, "
+            "/bin or /sbin are never script-approvable); use approve_once"
+        )
+    if not script_pin.approval_pin_usable(pin):
+        raise refuse("the script's content cannot be bound (unpinnable, missing or unreadable)")
+    if prompt.get("script_approval_sha256") is None:
+        raise refuse(
+            "the prompt recorded no script pin (it predates approve_script); re-run the "
+            "command for a fresh prompt"
+        )
+    if pin.sha256 != prompt.get("script_approval_sha256"):
+        raise refuse(
+            "script changed since the prompt was created (its sha256 differs from the one "
+            "recorded on the prompt); re-run the command for a fresh prompt"
+        )
+    return ScriptApprovalRule(pin.sha256, pin.paths_json, req.approver_agent_id)
 
 
 async def _reconcile_units() -> None:
@@ -687,6 +889,7 @@ async def _reprompt_script_changed(
     is created so the approver can review the new content.
     """
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
+    approval_sha = await asyncio.to_thread(_approval_pin_sha, req.command, req.cwd, req.detach)
     prompt_id = await asyncio.to_thread(
         db.create_pending_prompt,
         agent_id=req.agent_id,
@@ -702,6 +905,7 @@ async def _reprompt_script_changed(
         detach=req.detach,
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
+        script_approval_sha256=approval_sha,
     )
     refused = cls.script_unpinnable or (
         pin is not None and pin.storage_sha == script_pin.UNPINNABLE
@@ -888,7 +1092,7 @@ async def _execute_approved_command(
     # Legacy / raced approvals of an unpinnable command never execute either.
     # A prompt stored without a pin that now has something to pin counts as changed.
     if recheck_cls.script_unpinnable or not await asyncio.to_thread(
-        script_pin.pin_unchanged, req.command, req.cwd, prompt.get("script_sha256")
+        _approved_pin_unchanged, req.command, req.cwd, prompt
     ):
         return await _reprompt_script_changed(req, recheck_cls, t0)
 
@@ -1459,9 +1663,17 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
             telemetry_id=telemetry_id,
         )
 
+    # T3/T4 — an approve_script rule (issue #153) runs the command when its template and
+    # the current script content both match; otherwise it may mark the classification.
+    applied = await _apply_script_approval(req, cls, telemetry_writer, catalog_writer, t0)
+    if isinstance(applied, ExecuteResponse):
+        return applied
+    cls = applied
+
     # T3/T4 — re-attach to an identical open prompt or create one (issue #119); the pin
     # is computed before the transaction, compared inside it.
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
+    approval_sha = await asyncio.to_thread(_approval_pin_sha, req.command, req.cwd, req.detach)
     prompt_row, reattached = await asyncio.to_thread(
         db.create_or_reattach_prompt,
         agent_id=req.agent_id,
@@ -1474,6 +1686,7 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
         detach=req.detach,
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
+        script_approval_sha256=approval_sha,
     )
     prompt_id = prompt_row["id"]
     duration_ms = int((time.monotonic() - t0) * 1000)
@@ -1533,6 +1746,8 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
     )
     if RUNNER_MANIFEST_NOT_APPROVED in cls.decision_path:
         why += _MANIFEST_NOT_APPROVED_WHY
+    if SCRIPT_APPROVAL_CHANGED in cls.decision_path:
+        why += _SCRIPT_CHANGED_WHY
     detach_rerun = ""
     if req.detach:
         why += (
@@ -1729,6 +1944,10 @@ def _prompt_detail(row: dict) -> PendingPromptDetail:
         consumed_at=row.get("consumed_at"),
         scope_warning=describe_template_scope(row["normalized_template"]),
         detach=bool(row.get("detach", 0)),
+        script_pinned=(
+            not row.get("detach")
+            and row.get("script_approval_sha256") not in (None, script_pin.UNPINNABLE)
+        ),
     )
 
 
@@ -1804,6 +2023,13 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
         and prompt_for_guard.get("script_sha256") == script_pin.UNPINNABLE
     ):
         raise HTTPException(status_code=403, detail=_UNPINNABLE_MESSAGE)
+
+    # issue #153: approve_script is validated up front and never downgraded.
+    script_rule = (
+        await _script_approval_rule(req, prompt_for_guard)
+        if req.decision == "approve_script"
+        else None
+    )
 
     template_promoted = False
     verb_promoted = False
@@ -1916,6 +2142,7 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
             rule=rule,
             reason=req.reason,
             requested_decision=req.decision,
+            script_rule=script_rule,
         )
     except PromptClosedError as exc:
         raise HTTPException(
@@ -1947,6 +2174,7 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
         promoted_tier=promoted_tier_out,
         approved=detail,
         scope_warning=guarded_note or (detail.scope_warning if detail is not None else None),
+        script_approval_id=outcome.script_approval_id,
     )
 
 
@@ -2000,6 +2228,65 @@ async def audit_route(body: AuditRequest) -> AuditResponse:
         effective_decision=body.effective_decision,
     )
     return AuditResponse(**result)
+
+
+def _script_approval_info(row: dict) -> ScriptApprovalInfo:
+    try:
+        pinned = json.loads(row["script_paths"])
+    except (TypeError, ValueError):
+        pinned = {}
+    return ScriptApprovalInfo(
+        id=row["id"],
+        template=row["template"],
+        paths=sorted(pinned) if isinstance(pinned, dict) else [],
+        sha256=row["pin_sha256"][:12],
+        created_at=row["created_at"],
+        approved_by=row["approved_by"],
+        source_prompt_id=row["source_prompt_id"],
+        revoked_at=row["revoked_at"],
+    )
+
+
+@app.post("/script_approvals", response_model=ScriptApprovalsResponse)
+async def list_script_approvals_route(body: ScriptApprovalsRequest) -> ScriptApprovalsResponse:
+    """List approve_script rules (issue #153). Read-only, like /pending."""
+    rows = await asyncio.to_thread(db.list_script_approvals, include_revoked=body.include_revoked)
+    return ScriptApprovalsResponse(approvals=[_script_approval_info(r) for r in rows])
+
+
+@app.post(
+    "/script_approvals/revoke",
+    response_model=RevokeScriptApprovalResponse,
+    responses={
+        403: {"description": "Approver identity rejected"},
+        404: {"description": "No active script approval with this id"},
+    },
+)
+async def revoke_script_approval_route(
+    req: RevokeScriptApprovalRequest,
+) -> RevokeScriptApprovalResponse:
+    """Revoke one approve_script rule (issue #153); recorded in rule_revocations.
+
+    Same approver requirement as shell_approve_pending: a (self-asserted, issue #29)
+    primary identity.
+    """
+    if not req.approver_agent_id or not is_primary_identity(req.approver_agent_id):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "approver_agent_id is required and must be a primary identity "
+                "(e.g. 'primary' or 'primary-session-<id>')"
+            ),
+        )
+    row = await asyncio.to_thread(
+        db.revoke_script_approval,
+        req.id,
+        approver_agent_id=req.approver_agent_id,
+        reason=req.reason,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"no active script approval with id {req.id}")
+    return RevokeScriptApprovalResponse(revoked=True, approval=_script_approval_info(row))
 
 
 async def _refresh_unit_job(job: dict) -> dict:
@@ -2665,6 +2952,22 @@ async def _dispatch_tool_call(request: Request, params: dict[str, Any]) -> dict[
             logger.exception("Invalid arguments for shell_audit")
             return {"error": "invalid arguments"}
         return (await audit_route(audit_req)).model_dump()
+
+    if tool_name == "shell_list_script_approvals":
+        try:
+            list_req = ScriptApprovalsRequest(**arguments)
+        except Exception:
+            logger.exception("Invalid arguments for shell_list_script_approvals")
+            return {"error": "invalid arguments"}
+        return (await list_script_approvals_route(list_req)).model_dump()
+
+    if tool_name == "shell_revoke_script_approval":
+        try:
+            revoke_req = RevokeScriptApprovalRequest(**arguments)
+        except Exception:
+            logger.exception("Invalid arguments for shell_revoke_script_approval")
+            return {"error": "invalid arguments"}
+        return (await revoke_script_approval_route(revoke_req)).model_dump()
 
     if tool_name == "shell_health":
         return (await health_route()).model_dump()

@@ -93,6 +93,9 @@ def test_identical_pin_reattaches(
         ("script_sha256", UNPINNABLE, SHA_A),
         ("script_sha256", UNPINNABLE, None),
         ("script_paths", None, '{"/tmp/x.sh": "' + SHA_A + '"}'),
+        # issue #153: the approve_script pin is part of what the approver decides on
+        ("script_approval_sha256", None, SHA_A),
+        ("script_approval_sha256", SHA_A, SHA_B),
         ("normalized_template", "mytool --flag", "mytool <arg>"),
         ("command_tier", 3, 4),
         ("matched_rule_category", None, "package"),
@@ -197,6 +200,7 @@ _INSERT_COLUMNS = (
     "detach",
     "script_sha256",
     "script_paths",
+    "script_approval_sha256",
 )
 _DEFAULTED_COLUMNS = (
     "approve_token",
@@ -270,6 +274,7 @@ def test_lookup_waits_for_a_concurrent_writer_across_processes(tmp_path: Path) -
                     BASE["matched_rule_category"],
                     json.dumps(BASE["decision_path"]),
                     0,
+                    None,
                     None,
                     None,
                 ),

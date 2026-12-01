@@ -2,9 +2,36 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+# shell_runner.server opens SHELL_RUNNER_DB (default: the live telemetry database) at
+# import time, which also runs its schema migrations. Point it at a throwaway file so a
+# test run never migrates or writes the developer's real database. Unconditional: a value
+# exported by the developer's shell (possibly the live DB) must never be inherited. This
+# runs before any shell_runner import; subprocesses get it through os.environ.
+os.environ["SHELL_RUNNER_DB"] = str(
+    Path(tempfile.mkdtemp(prefix="shell-runner-tests-")) / "import.sqlite3"
+)
+
+_LIVE_DB_DIR = (Path.home() / ".local/share/shell-runner").resolve()
+
+
+def _under_live_dir(path: str | Path) -> bool:
+    return Path(path).expanduser().resolve().is_relative_to(_LIVE_DB_DIR)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_live_db() -> None:
+    """Fail the run if the effective DB path is the live one (~/.local/share/shell-runner)."""
+    assert not _under_live_dir(os.environ["SHELL_RUNNER_DB"]), os.environ["SHELL_RUNNER_DB"]
+    server = sys.modules.get("shell_runner.server")  # imported during collection, if at all
+    if server is not None:
+        assert not _under_live_dir(server._db_path), server._db_path
 
 
 def pytest_configure(config: pytest.Config) -> None:

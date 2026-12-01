@@ -148,13 +148,14 @@ class PendingPromptDetail(BaseModel):
     consumed_at: str | None = None
     scope_warning: str | None = None
     detach: bool = False
+    # issue #153: the command has a usable approve_script pin (a script file whose content
+    # can be bound); the banner offers "Approve script" only then.
+    script_pinned: bool = False
 
 
 class ApproveRequest(BaseModel):
     prompt_id: str
-    decision: Literal[
-        "approve_once", "approve_template", "approve_template_global", "approve_verb", "deny"
-    ]
+    decision: ApprovalDecision
     promote_to_tier: int | None = None
     reason: str | None = None
     approver_agent_id: str | None = None
@@ -172,6 +173,8 @@ class ApproveResponse(BaseModel):
     # is at least detectable after the fact.
     approved: PendingPromptDetail | None = None
     scope_warning: str | None = None
+    # issue #153: the script_approvals row an approve_script created
+    script_approval_id: int | None = None
 
 
 class GetPendingRequest(BaseModel):
@@ -200,8 +203,10 @@ class AuditRequest(BaseModel):
     decision: str | None = None
     flagged_only: bool = False
     # issue #104: the reusable rule that promoted the call (rows/summary modes)
-    approval_rule_kind: Literal["template", "template_global", "verb"] | None = None
-    approval_rule_outcome: Literal["honoured", "manifest_not_approved"] | None = None
+    approval_rule_kind: Literal["template", "template_global", "verb", "script"] | None = None
+    approval_rule_outcome: Literal["honoured", "manifest_not_approved", "script_changed"] | None = (
+        None
+    )
     mode: Literal["rows", "summary", "revocations", "decisions"] = "rows"
     limit: int = 100
     # prompt_id: modes "revocations" (issue #100) and "decisions" (issue #106);
@@ -210,7 +215,7 @@ class AuditRequest(BaseModel):
     # mode="decisions" only (issue #106); ignored with a note in other modes.
     approver_agent_id: str | None = None
     effective_decision: ApprovalDecision | None = None
-    rule_kind: Literal["template", "template_global", "verb"] | None = None
+    rule_kind: Literal["template", "template_global", "verb", "script"] | None = None
     cause: (
         Literal[
             "deny",
@@ -218,7 +223,9 @@ class AuditRequest(BaseModel):
             "approve_template",
             "approve_template_global",
             "approve_verb",
+            "approve_script",
             "replaced",
+            "revoked",
         ]
         | None
     ) = None
@@ -233,6 +240,40 @@ class AuditResponse(BaseModel):
     revocations: int | None = None  # summary mode: rule revocations in the window
     decisions: int | None = None  # summary mode: prompt decisions in the window
     notes: list[str] = Field(default_factory=list)
+
+
+class ScriptApprovalsRequest(BaseModel):
+    """List approve_script rules (issue #153). Read-only."""
+
+    include_revoked: bool = False
+
+
+class ScriptApprovalInfo(BaseModel):
+    id: int
+    template: str
+    paths: list[str]  # realpaths of the pinned files
+    sha256: str  # short (12 hex) pin digest
+    created_at: str
+    approved_by: str | None = None
+    source_prompt_id: str | None = None
+    revoked_at: str | None = None
+
+
+class ScriptApprovalsResponse(BaseModel):
+    approvals: list[ScriptApprovalInfo]
+
+
+class RevokeScriptApprovalRequest(BaseModel):
+    """Revoke one approve_script rule (issue #153); approver rules as for approvals."""
+
+    id: int
+    approver_agent_id: str | None = None
+    reason: str | None = None
+
+
+class RevokeScriptApprovalResponse(BaseModel):
+    revoked: bool
+    approval: ScriptApprovalInfo | None = None
 
 
 class HealthResponse(BaseModel):
