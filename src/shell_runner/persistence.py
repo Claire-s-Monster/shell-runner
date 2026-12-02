@@ -356,6 +356,36 @@ _RULE_REVOCATIONS_COLUMNS = (
 )
 # Marker of the current CHECK constraints: an older table lacks it and is rebuilt.
 _RULE_REVOCATIONS_MARKER = "'approve_script'"
+_RULE_REVOCATIONS_NEW_TABLE_SQL = _RULE_REVOCATIONS_TABLE_SQL.format(name="rule_revocations_new")
+
+
+def _build_rule_revocations_copy_sql() -> dict[tuple[bool, bool], str]:
+    """Precompute, at import time, the copy statement per old-table column variant.
+
+    Key: (has_cause, has_rule_prompt_id). A table lacking `cause` gets 'unknown'; a
+    missing `rule_prompt_id` becomes NULL. All other columns exist in every older table.
+    Built from module constants only, so no SQL is assembled at execute time.
+    """
+    wanted = [c.strip() for c in _RULE_REVOCATIONS_COLUMNS.split(",")]
+    variants: dict[tuple[bool, bool], str] = {}
+    for has_cause in (True, False):
+        for has_prompt in (True, False):
+            source = [
+                "'unknown'"
+                if c == "cause" and not has_cause
+                else "NULL"
+                if c == "rule_prompt_id" and not has_prompt
+                else c
+                for c in wanted
+            ]
+            variants[(has_cause, has_prompt)] = (
+                f"INSERT INTO rule_revocations_new ({_RULE_REVOCATIONS_COLUMNS}) "  # noqa: S608
+                f"SELECT {', '.join(source)} FROM rule_revocations"
+            )
+    return variants
+
+
+_RULE_REVOCATIONS_COPY_SQL = _build_rule_revocations_copy_sql()
 
 _SCHEMA_SQL += (
     _RULE_REVOCATIONS_TABLE_SQL.format(name="rule_revocations")
@@ -646,18 +676,17 @@ class Persistence:
         if row is None or _RULE_REVOCATIONS_MARKER in row["sql"]:
             return
         existing = {r["name"] for r in conn.execute("PRAGMA table_info(rule_revocations)")}
-        wanted = [c.strip() for c in _RULE_REVOCATIONS_COLUMNS.split(",")]
-        source = [c if c in existing else ("'unknown'" if c == "cause" else "NULL") for c in wanted]
+        copy_sql = _RULE_REVOCATIONS_COPY_SQL.get(
+            ("cause" in existing, "rule_prompt_id" in existing)
+        )
+        if copy_sql is None:
+            raise RuntimeError("unrecognised rule_revocations schema variant")
         conn.execute("BEGIN IMMEDIATE")
         seq = conn.execute(
             "SELECT seq FROM sqlite_sequence WHERE name = 'rule_revocations'"
         ).fetchone()
-        conn.execute(_RULE_REVOCATIONS_TABLE_SQL.format(name="rule_revocations_new"))
-        # column names come from the constants above, never user input
-        conn.execute(
-            f"INSERT INTO rule_revocations_new ({', '.join(wanted)}) "  # noqa: S608
-            f"SELECT {', '.join(source)} FROM rule_revocations"
-        )
+        conn.execute(_RULE_REVOCATIONS_NEW_TABLE_SQL)
+        conn.execute(copy_sql)
         conn.execute("DROP TABLE rule_revocations")
         conn.execute("ALTER TABLE rule_revocations_new RENAME TO rule_revocations")
         if seq is not None:
