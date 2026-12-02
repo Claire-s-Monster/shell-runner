@@ -2669,7 +2669,18 @@ class _Analyzer:
 
     def cd(self, args: list[str]) -> None:
         target = _cd_directory(args) if args else "~"
-        if target is None or not _literal(target):
+        # `..` after a symlink component: bash's logical `cd -L` goes to the link's parent,
+        # the pin's realpath to the target's parent. Options (-L/-P/-e/-@) are not modelled
+        # either. approve_script (resolve_heads) makes the base unknown then, so relative
+        # script paths become unpinnable; the approve_once pin keeps hashing both candidates.
+        if (
+            target is None
+            or not _literal(target)
+            or (
+                self.resolve_heads
+                and (".." in target.split("/") or any(a.startswith("-") and a != "-" for a in args))
+            )
+        ):
             self.base_unknown = True
             return
         self.bases = _extend_bases(self.bases, target)
