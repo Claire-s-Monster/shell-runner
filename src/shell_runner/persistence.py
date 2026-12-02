@@ -636,17 +636,48 @@ class Persistence:
         that already has the current constraints is left alone. A pre-release table
         without the cause column gets cause 'unknown' for its rows (rule_prompt_id NULL).
         """
+        # Cheap unlocked pre-check: the common case (already current) takes no write lock.
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rule_revocations'"
         ).fetchone()
         if row is None or _RULE_REVOCATIONS_MARKER in row["sql"]:
             return
+        # The connection must be in autocommit mode (isolation_level=None): with the
+        # default legacy mode pysqlite implicitly COMMITs before DDL, which would split
+        # this transaction. Fail closed rather than migrate non-atomically.
+        if conn.isolation_level is not None:
+            raise RuntimeError("rule_revocations migration requires isolation_level=None")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rebuilt = Persistence._rebuild_rule_revocations_locked(conn)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        conn.execute("COMMIT")
+        if rebuilt:
+            logger.info("rebuilt rule_revocations with the issue #153 rule kinds and causes")
+
+    @staticmethod
+    def _rebuild_rule_revocations_locked(conn: sqlite3.Connection) -> bool:
+        """Body of the migration; runs inside the caller's BEGIN IMMEDIATE transaction."""
+        # Double-checked: another process may have migrated between the unlocked
+        # pre-check and acquiring the write lock. Re-reading the schema here makes
+        # that migrator a no-op instead of re-copying the (already current) table with
+        # a column variant derived from stale information, which would overwrite
+        # cause/rule_prompt_id with 'unknown'/NULL.
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rule_revocations'"
+        ).fetchone()
+        if row is None or _RULE_REVOCATIONS_MARKER in row["sql"]:
+            return False
         existing = {r["name"] for r in conn.execute("PRAGMA table_info(rule_revocations)")}
         variant = ("cause" in existing, "rule_prompt_id" in existing)
-        conn.execute("BEGIN IMMEDIATE")
         seq = conn.execute(
             "SELECT seq FROM sqlite_sequence WHERE name = 'rule_revocations'"
         ).fetchone()
+        # A leftover table from an earlier interrupted attempt is never trusted or reused.
+        conn.execute("DROP TABLE IF EXISTS rule_revocations_new")
         # Literal SQL at every execute site (static analysers flag non-literal arguments).
         conn.execute(
             """
@@ -702,6 +733,16 @@ class Persistence:
                 "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, 'unknown', "
                 "NULL FROM rule_revocations"
             )
+        # Verify the copy before the swap; a mismatch aborts (the caller rolls back).
+        src = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM rule_revocations").fetchone()
+        dst = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM rule_revocations_new"
+        ).fetchone()
+        if tuple(src) != tuple(dst):
+            raise RuntimeError(
+                f"rule_revocations migration copy mismatch (rows, max id): "
+                f"source {tuple(src)} != copy {tuple(dst)}; rolled back"
+            )
         conn.execute("DROP TABLE rule_revocations")
         conn.execute("ALTER TABLE rule_revocations_new RENAME TO rule_revocations")
         if seq is not None:
@@ -717,8 +758,7 @@ class Persistence:
             )
         for statement in _RULE_REVOCATIONS_INDEX_SQL:
             conn.execute(statement)
-        conn.execute("COMMIT")
-        logger.info("rebuilt rule_revocations with the issue #153 rule kinds and causes")
+        return True
 
     @contextmanager
     def _conn(self) -> Generator[sqlite3.Connection, None, None]:
