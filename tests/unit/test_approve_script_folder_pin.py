@@ -279,14 +279,156 @@ def test_python_module_new_submodule_stops_matching(modproj: Path) -> None:
     assert not matches(MOD, modproj, pin)
 
 
+def test_local_module_keeps_the_package_tree_pin(modproj: Path) -> None:
+    pin = pin_of(MOD, modproj)
+    assert str((modproj / "pkg" / "sub" / "leaf.py").resolve()) in pin.paths
+
+
 def test_python_module_cwd_shadow_stops_matching(modproj: Path) -> None:
     pin = pin_of(MOD, modproj)
     (modproj / "json.py").write_text("print('shadow')\n")
     assert not matches(MOD, modproj, pin)
 
 
-def test_python_module_not_under_cwd_is_refused(modproj: Path) -> None:
-    assert not approvable("python3 -E -s -m pytest", modproj)
+# --- python -m INSTALLED (entry point pinned, resolved by the target interpreter) ----
+
+
+@pytest.fixture(scope="module")
+def venv_python(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """(the python of a throwaway venv, its site-packages): a fake 'installed' tree."""
+    import venv
+
+    root = tmp_path_factory.mktemp("venv")
+    venv.create(root, with_pip=False, symlinks=True)
+    python = root / "bin" / "python"
+    site = next((root / "lib").glob("python*/site-packages"))
+    return python, site
+
+
+@pytest.fixture
+def site(venv_python: tuple[Path, Path]) -> Path:
+    site_dir = venv_python[1]
+    for entry in site_dir.iterdir():
+        if entry.name.startswith(("fake", "ns")):
+            if entry.is_dir():
+                import shutil
+
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    return site_dir
+
+
+def _cmd(venv_python: tuple[Path, Path], flags: str, module: str) -> str:
+    return f"{venv_python[0]} {flags} -m {module}"
+
+
+@pytest.mark.parametrize("flags", ["-I", "-E -s"])
+def test_installed_plain_module_entry_point_is_pinned(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path, flags: str
+) -> None:
+    (site / "fakemod.py").write_text("print('v1')\n")
+    command = _cmd(venv_python, flags, "fakemod")
+    pin = pin_of(command, tmp_path)
+    assert str((site / "fakemod.py").resolve()) in pin.paths
+    assert matches(command, tmp_path, pin)
+    (site / "fakemod.py").write_text("print('evil')\n")  # edit the copy in the fake site dir
+    assert not matches(command, tmp_path, pin)
+
+
+def test_installed_package_pins_main_and_init_only(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    (site / "fakepkg").mkdir()
+    (site / "fakepkg" / "__init__.py").write_text("")
+    (site / "fakepkg" / "__main__.py").write_text("print('v1')\n")
+    (site / "fakepkg" / "other.py").write_text("X = 1\n")
+    command = _cmd(venv_python, "-I", "fakepkg")
+    pin = pin_of(command, tmp_path)
+    pinned = {Path(p).name for p in pin.paths}
+    assert {"__main__.py", "__init__.py"} <= pinned
+    assert "other.py" not in pinned  # documented: the rest of the package is not covered
+    (site / "fakepkg" / "other.py").write_text("X = 2\n")
+    assert matches(command, tmp_path, pin)
+    (site / "fakepkg" / "__main__.py").write_text("print('evil')\n")
+    assert not matches(command, tmp_path, pin)
+
+
+def test_installed_dotted_module_pins_parent_init(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    (site / "fakepkg").mkdir()
+    (site / "fakepkg" / "__init__.py").write_text("")
+    (site / "fakepkg" / "tool.py").write_text("print('v1')\n")
+    command = _cmd(venv_python, "-I", "fakepkg.tool")
+    pin = pin_of(command, tmp_path)
+    assert {Path(p).name for p in pin.paths} >= {"__init__.py", "tool.py"}
+    (site / "fakepkg" / "__init__.py").write_text("print('evil')\n")
+    assert not matches(command, tmp_path, pin)
+
+
+def test_installed_module_is_resolved_by_the_target_interpreter(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    (site / "fakemod.py").write_text("print('v1')\n")
+    assert approvable(_cmd(venv_python, "-I", "fakemod"), tmp_path)
+    # the module only exists in the venv: another interpreter cannot find it
+    assert not approvable("python3 -I -m fakemod", tmp_path)
+
+
+def test_installed_unresolvable_module_is_refused(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    assert not approvable(_cmd(venv_python, "-I", "fakemod_missing"), tmp_path)
+
+
+def test_installed_namespace_package_without_main_is_refused(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    (site / "nspkg").mkdir()
+    (site / "nspkg" / "mod.py").write_text("")
+    assert not approvable(_cmd(venv_python, "-I", "nspkg"), tmp_path)
+    (site / "nspkg" / "__main__.py").write_text("print('ns main')\n")
+    assert approvable(_cmd(venv_python, "-I", "nspkg"), tmp_path)
+
+
+@pytest.mark.parametrize("module", ["sys", "fakemod.", "fake..mod", "1bad"])
+def test_installed_builtin_or_malformed_module_is_refused(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path, module: str
+) -> None:
+    assert not approvable(_cmd(venv_python, "-I", module), tmp_path)
+
+
+def test_installed_module_in_world_writable_dir_is_refused(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    (site / "fakepkg").mkdir()
+    (site / "fakepkg" / "__init__.py").write_text("")
+    (site / "fakepkg" / "__main__.py").write_text("")
+    command = _cmd(venv_python, "-I", "fakepkg")
+    assert approvable(command, tmp_path)
+    (site / "fakepkg").chmod(0o777)
+    try:
+        assert not approvable(command, tmp_path)
+    finally:
+        (site / "fakepkg").chmod(0o755)
+
+
+def test_installed_module_still_requires_isolation(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    (site / "fakemod.py").write_text("")
+    assert not approvable(_cmd(venv_python, "", "fakemod"), tmp_path)
+
+
+def test_installed_module_pins_the_working_directory(
+    venv_python: tuple[Path, Path], site: Path, tmp_path: Path
+) -> None:
+    (site / "fakemod.py").write_text("")
+    command = _cmd(venv_python, "-E -s", "fakemod")
+    pin = pin_of(command, tmp_path)
+    (tmp_path / "json.py").write_text("print('shadow')\n")  # cwd is on sys.path without -I
+    assert not matches(command, tmp_path, pin)
 
 
 # --- budget and excluded directories -----------------------------------------------

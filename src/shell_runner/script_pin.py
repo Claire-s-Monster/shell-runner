@@ -12,8 +12,8 @@ a path outside the trusted bin dirs, stdin scripts (`< FILE`, `cat FILE | bash`)
 `awk|sed -f FILE`, `make` (the makefile it reads), `pixi|uv|npm|yarn|pnpm run` (the
 task manifest), `python -m LOCALMOD`, `find -exec CMD`, all through compound forms
 (`{ }`, `( )`, if/while/for, `!`, `time`) and wrappers (env, nohup, timeout, sudo,
-...). Inline code (`-c`, `-e`), installed `-m` modules and the `bash -n` syntax check
-run no local script file and are not pinned.
+...). Inline code (`-c`, `-e`), installed `-m` modules (entry point only under approve_script,
+see below) and the `bash -n` syntax check run no local script file and are not pinned.
 
 Anything that runs a script whose content cannot be bound statically (variables,
 globs, `~user`, unknown producers on stdin, `eval`, `xargs`, unparseable wrapper
@@ -45,11 +45,20 @@ recursively); shell .sh plus every file a literal `source`/`.` in the script (an
 it sources) names, a non-literal one refuses; node .js .mjs .cjs .json; bun/deno add .ts-family;
 ruby .rb; perl .pl .pm; php .php .inc; lua .lua; Rscript .R. csh/tcsh/tclsh/wish/osascript
 scripts are refused. `python -m pkg` pins the package directory recursively and the working
-directory like a script folder; a module not found under the working directory is refused.
+directory like a script folder when pkg is under the working directory (or a cd base).
+`python -m X` for an installed module (not under the working directory) pins ONLY the entry
+point: the module file, or pkg/__main__.py plus pkg/__init__.py (and the __init__.py of each
+parent package), plus the working directory like a script folder. X is resolved by the
+interpreter that will run it (its realpath-independent head, run as `-I` with a timeout), not
+by the server's own Python. Refused: X not found, built-in or frozen, compiled or bytecode-only,
+a namespace package without __main__, an unlocatable interpreter, or a file/directory that is
+world-writable. The rest of the installed package, its dependencies, .pth files and the
+interpreter's other search path entries are NOT covered.
 __pycache__, .git, node_modules, .venv, venv, .tox, .mypy_cache, .pytest_cache and .ruff_cache
 are never pinned, and a script inside one is refused. A folder over MAX_FOLDER_FILES files or
 MAX_FOLDER_BYTES bytes makes the command unpinnable (a normal prompt). NOT covered: modules
-resolved elsewhere on the search path (site-packages, the stdlib install, node_modules, PATH),
+resolved elsewhere on the search path (site-packages beyond a `python -m` entry point, the stdlib
+install, node_modules, PATH),
 files other than those named above, files a script creates and then loads during the same run,
 and a stdin script (`bash < FILE`) or a directly executed file, which pin the file only.
 """
@@ -66,6 +75,7 @@ import posixpath
 import re
 import shutil
 import stat
+import subprocess
 import threading
 import warnings
 from dataclasses import dataclass, field, replace
@@ -2412,6 +2422,134 @@ def _shell_source_refs(text: str) -> tuple[list[str], bool]:
     return refs, True
 
 
+# Resolves `python -m NAME` the way the target interpreter would (issue #153). Run as
+# `INTERP -I -c SNIPPET NAME` in `/`: no cwd, user site or PYTHON* variables. Parents are walked
+# with PathFinder, which finds a spec without importing the parent package.
+_RESOLVE_SNIPPET = """
+import importlib.machinery as m, importlib.util as u, json, sys
+def row(s):
+    loc = s.submodule_search_locations
+    return {"origin": s.origin, "loc": None if loc is None else list(loc),
+            "loader": type(s.loader).__name__}
+parts = sys.argv[1].split(".")
+chain, main = [], None
+try:
+    spec = u.find_spec(parts[0])
+    for i in range(len(parts)):
+        if spec is None:
+            break
+        chain.append(row(spec))
+        if i + 1 < len(parts):
+            loc = spec.submodule_search_locations
+            spec = None if loc is None else m.PathFinder.find_spec(
+                ".".join(parts[: i + 2]), list(loc))
+    if len(chain) == len(parts) and chain[-1]["loc"] is not None:
+        sub = m.PathFinder.find_spec(sys.argv[1] + ".__main__", chain[-1]["loc"])
+        main = None if sub is None else row(sub)
+except BaseException:
+    chain = []
+print(json.dumps({"chain": chain, "main": main}))
+"""
+_RESOLVE_TIMEOUT_S = 10
+_RESOLVE_MAX_OUTPUT = 1 << 16
+
+
+def _interpreter_path(head: str, cwd: str, has_bases: bool) -> str | None:
+    """The interpreter file `head` runs: a bare name on the spawn PATH, or the path given.
+
+    The path is not resolved through links (a venv python finds its site-packages from the
+    path it is started by). None: not found, not an executable file, relative to an unknown
+    directory, or world-writable.
+    """
+    if not head:
+        return None
+    if "/" in head:
+        if not os.path.isabs(head):
+            if has_bases:
+                return None
+            head = os.path.join(cwd, head)
+        found: str | None = os.path.normpath(head)
+    else:
+        found = shutil.which(head, path=spawn_path())
+    if found is None:
+        return None
+    try:
+        mode = os.stat(os.path.realpath(found)).st_mode
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(mode) or mode & stat.S_IWOTH or not os.access(found, os.X_OK):
+        return None
+    return found
+
+
+def _ordinary_source(row: object) -> str | None:
+    """The .py source file of a resolved python module row, else None."""
+    if not isinstance(row, dict):
+        return None
+    origin = row.get("origin")
+    if (
+        not isinstance(origin, str)
+        or not os.path.isabs(origin)
+        or not origin.endswith(".py")
+        or row.get("loader") != "SourceFileLoader"
+    ):
+        return None
+    return origin
+
+
+def _installed_module_files(interp: str, name: str) -> tuple[list[str] | None, str]:
+    """(entry-point files to pin, reason): the files `python -m name` starts from.
+
+    Resolved by running `interp -I` (the interpreter that will run the command), bounded by a
+    timeout. Pinned: the module file (a plain module) or pkg/__main__.py plus pkg/__init__.py
+    (a package), and the __init__.py of every parent package. None (refused): not found,
+    built-in, frozen, extension or bytecode-only, a namespace package without __main__, or any
+    answer that is not understood. NOT pinned: the rest of the package and its dependencies.
+    """
+    if not all(part.isidentifier() for part in name.split(".")):
+        return None, "not a literal module name"
+    try:
+        done = subprocess.run(  # noqa: S603 - the interpreter the command itself will run
+            [interp, "-I", "-c", _RESOLVE_SNIPPET, name],
+            capture_output=True,
+            timeout=_RESOLVE_TIMEOUT_S,
+            check=False,
+            cwd="/",
+            env={"PATH": spawn_path(), "LC_ALL": "C.UTF-8"},
+            stdin=subprocess.DEVNULL,
+        )
+        if done.returncode != 0 or len(done.stdout) > _RESOLVE_MAX_OUTPUT:
+            return None, "the interpreter could not resolve the module"
+        data = json.loads(done.stdout)
+        chain, main = data["chain"], data["main"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None, "the interpreter could not resolve the module"
+    if not isinstance(chain, list) or len(chain) != len(name.split(".")):
+        return None, "the module is not found"
+    files: list[str] = []
+    for i, row in enumerate(chain):
+        last = i == len(chain) - 1
+        loc = row.get("loc") if isinstance(row, dict) else None
+        if loc is None:  # a plain module: only valid as the last part
+            source = _ordinary_source(row)
+            if source is None:
+                return None, "the module is built-in, frozen, compiled or not a plain .py file"
+            files.append(source)
+        elif row.get("origin") is not None:  # a regular package: its __init__.py runs
+            source = _ordinary_source(row)
+            if source is None:
+                return None, "the package is not a plain .py package"
+            files.append(source)
+        elif last and main is None:
+            return None, "a namespace package without __main__ cannot be run"
+        if last and loc is not None:
+            entry = _ordinary_source(main)
+            if entry is None:
+                return None, "the package has no plain __main__.py"
+            files.append(entry)
+    return list(dict.fromkeys(os.path.realpath(f) for f in files)), ""
+
+
 class _Analyzer:
     def __init__(self, cwd: str, *, resolve_heads: bool = False) -> None:
         self.cwd = cwd
@@ -2432,6 +2570,7 @@ class _Analyzer:
         # approve_script (#153): a sourced file may redefine how a bare head resolves
         self.sourced = False
         self.bare_head = False
+        self.cur_head = ""  # the command word of the interpreter being analyzed
 
     # -- helpers --
     def unpin(self, reason: str) -> None:
@@ -2638,7 +2777,11 @@ class _Analyzer:
                 self.bare_head = self.bare_head or "/" not in head
                 if (resolved := resolve_head(head)) is not None:
                     self.add_file(resolved, direct_executable=True, via=resolved)
-            self.dispatch(posixpath.basename(head), args, cmd, depth)
+            saved_head, self.cur_head = self.cur_head, head
+            try:
+                self.dispatch(posixpath.basename(head), args, cmd, depth)
+            finally:
+                self.cur_head = saved_head
 
     def dispatch(self, base: str, args: list[str], cmd: _Simple, depth: int) -> None:
         spec = _family(base)
@@ -3240,9 +3383,7 @@ class _Analyzer:
         probe = ScriptRef(top, tuple(self.bases))
         has_dir = any(_is_directory(p) for p in _ref_paths(probe, self.cwd))
         file_probe = ScriptRef(f"{top}.py", tuple(self.bases))
-        if not has_dir and not any(_is_regular(p) for p in _ref_paths(file_probe, self.cwd)):
-            self.unpin(f"python -m {name!r} is not a package or module under the working directory")
-            return
+        local = has_dir or any(_is_regular(p) for p in _ref_paths(file_probe, self.cwd))
         refs = [
             ScriptRef(
                 ".",
@@ -3263,7 +3404,26 @@ class _Analyzer:
         for ref in refs:
             if self.excluded_dir(ref):
                 return
+        if not local:
+            self.pin_installed_module(name)
+            if self.plan.unpinnable:
+                return
         self.plan.refs.extend(refs)
+
+    def pin_installed_module(self, name: str) -> None:
+        """approve_script `python -m name` for a module found outside the working directory.
+
+        Resolved by the interpreter that will run it; only the entry point is pinned.
+        """
+        interp = _interpreter_path(self.cur_head, self.cwd, bool(self.bases))
+        if interp is None:
+            self.unpin(f"python -m {name!r}: the interpreter that runs it cannot be located")
+            return
+        files, reason = _installed_module_files(interp, name)
+        if files is None:
+            self.unpin(f"python -m {name!r}: {reason}")
+            return
+        self.plan.refs.extend(ScriptRef(f, (), required=True, script=False) for f in files)
 
     def heredoc_stdin(self, lang: str) -> None:
         """A heredoc/here-string script: its text is in the command unless $ or ` assembles it."""
