@@ -350,42 +350,8 @@ _RULE_REVOCATIONS_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_rule_revocations_revoked_at ON rule_revocations(revoked_at)",
     "CREATE INDEX IF NOT EXISTS idx_rule_revocations_prompt ON rule_revocations(prompt_id)",
 )
-_RULE_REVOCATIONS_COLUMNS = (
-    "id, revoked_at, prompt_id, approver_agent_id, rule_kind, rule_id, rule_text, "
-    "rule_agent_id, cwd_prefix, reason, cause, rule_prompt_id"
-)
 # Marker of the current CHECK constraints: an older table lacks it and is rebuilt.
 _RULE_REVOCATIONS_MARKER = "'approve_script'"
-_RULE_REVOCATIONS_NEW_TABLE_SQL = _RULE_REVOCATIONS_TABLE_SQL.format(name="rule_revocations_new")
-
-
-def _build_rule_revocations_copy_sql() -> dict[tuple[bool, bool], str]:
-    """Precompute, at import time, the copy statement per old-table column variant.
-
-    Key: (has_cause, has_rule_prompt_id). A table lacking `cause` gets 'unknown'; a
-    missing `rule_prompt_id` becomes NULL. All other columns exist in every older table.
-    Built from module constants only, so no SQL is assembled at execute time.
-    """
-    wanted = [c.strip() for c in _RULE_REVOCATIONS_COLUMNS.split(",")]
-    variants: dict[tuple[bool, bool], str] = {}
-    for has_cause in (True, False):
-        for has_prompt in (True, False):
-            source = [
-                "'unknown'"
-                if c == "cause" and not has_cause
-                else "NULL"
-                if c == "rule_prompt_id" and not has_prompt
-                else c
-                for c in wanted
-            ]
-            variants[(has_cause, has_prompt)] = (
-                f"INSERT INTO rule_revocations_new ({_RULE_REVOCATIONS_COLUMNS}) "  # noqa: S608
-                f"SELECT {', '.join(source)} FROM rule_revocations"
-            )
-    return variants
-
-
-_RULE_REVOCATIONS_COPY_SQL = _build_rule_revocations_copy_sql()
 
 _SCHEMA_SQL += (
     _RULE_REVOCATIONS_TABLE_SQL.format(name="rule_revocations")
@@ -676,17 +642,66 @@ class Persistence:
         if row is None or _RULE_REVOCATIONS_MARKER in row["sql"]:
             return
         existing = {r["name"] for r in conn.execute("PRAGMA table_info(rule_revocations)")}
-        copy_sql = _RULE_REVOCATIONS_COPY_SQL.get(
-            ("cause" in existing, "rule_prompt_id" in existing)
-        )
-        if copy_sql is None:
-            raise RuntimeError("unrecognised rule_revocations schema variant")
+        variant = ("cause" in existing, "rule_prompt_id" in existing)
         conn.execute("BEGIN IMMEDIATE")
         seq = conn.execute(
             "SELECT seq FROM sqlite_sequence WHERE name = 'rule_revocations'"
         ).fetchone()
-        conn.execute(_RULE_REVOCATIONS_NEW_TABLE_SQL)
-        conn.execute(copy_sql)
+        # Literal SQL at every execute site (static analysers flag non-literal arguments).
+        conn.execute(
+            """
+            CREATE TABLE rule_revocations_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                revoked_at TEXT NOT NULL,
+                prompt_id TEXT NOT NULL,
+                approver_agent_id TEXT,
+                rule_kind TEXT NOT NULL
+                    CHECK(rule_kind IN ('template','template_global','verb','script')),
+                rule_id INTEGER NOT NULL,
+                rule_text TEXT NOT NULL,
+                rule_agent_id TEXT,
+                cwd_prefix TEXT,
+                reason TEXT,
+                cause TEXT NOT NULL CHECK(cause IN ('deny','approve_once','approve_template',
+                    'approve_template_global','approve_verb','approve_script','replaced',
+                    'revoked','unknown')),
+                rule_prompt_id TEXT
+            )
+            """
+        )
+        # A table lacking `cause` gets 'unknown'; a missing `rule_prompt_id` becomes NULL.
+        if variant == (True, True):
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id FROM rule_revocations"
+            )
+        elif variant == (True, False):
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "NULL FROM rule_revocations"
+            )
+        elif variant == (False, True):
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, 'unknown', "
+                "rule_prompt_id FROM rule_revocations"
+            )
+        else:
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, 'unknown', "
+                "NULL FROM rule_revocations"
+            )
         conn.execute("DROP TABLE rule_revocations")
         conn.execute("ALTER TABLE rule_revocations_new RENAME TO rule_revocations")
         if seq is not None:
