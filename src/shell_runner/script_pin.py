@@ -34,6 +34,24 @@ so the owner's files stay editable by the agent between approvals (only world-wr
 refused); a filesystem with coarse ctime granularity can miss two edits within one tick. Only
 approve_script runs are guarded: the approve_once pin (pin_matches) keeps the old
 hash-then-open window.
+
+Script folder (approve_script, issue #153 finding 2). An interpreter that runs a script file
+loads more than that file: python puts the script directory on sys.path (a new ./json.py
+shadows the stdlib; with -I, python 3.11+ does not, but a script may still open or path-insert
+its siblings), bash `. ./lib.sh`, node `require('./lib')`. approve_script therefore also pins
+every source file in the script's directory (non-recursive; the pin is the whole path map,
+so a created, removed or edited matching file stops the rule from matching): python .py .pyc .pth .so plus sub-packages (a subdirectory with __init__.py,
+recursively); shell .sh plus every file a literal `source`/`.` in the script (and in the files
+it sources) names, a non-literal one refuses; node .js .mjs .cjs .json; bun/deno add .ts-family;
+ruby .rb; perl .pl .pm; php .php .inc; lua .lua; Rscript .R. csh/tcsh/tclsh/wish/osascript
+scripts are refused. `python -m pkg` pins the package directory recursively and the working
+directory like a script folder; a module not found under the working directory is refused.
+__pycache__, .git, node_modules, .venv, venv, .tox, .mypy_cache, .pytest_cache and .ruff_cache
+are never pinned, and a script inside one is refused. A folder over MAX_FOLDER_FILES files or
+MAX_FOLDER_BYTES bytes makes the command unpinnable (a normal prompt). NOT covered: modules
+resolved elsewhere on the search path (site-packages, the stdlib install, node_modules, PATH),
+files other than those named above, files a script creates and then loads during the same run,
+and a stdin script (`bash < FILE`) or a directly executed file, which pin the file only.
 """
 
 from __future__ import annotations
@@ -41,6 +59,7 @@ from __future__ import annotations
 import ast
 import errno
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -70,6 +89,25 @@ _MAX_WRAP = 12
 MAX_TOTAL_BYTES = 64 << 20  # total non-large-ELF bytes hashed per command
 MAX_FILES = 32  # existing files hashed per command; over budget the command is unpinnable
 MAX_MISSING_FILES = 256  # absent candidates pinned as MISSING per command (bounds stat work)
+# approve_script folder pin (finding 2): source files next to the script, hashed on their own budget
+MAX_FOLDER_FILES = 200
+MAX_FOLDER_BYTES = 5 << 20
+MAX_FOLDER_ENTRIES = 5000  # directory entries looked at per folder ref (bounds the scan)
+_FOLDER_MAX_DEPTH = 8
+_FOLDER_KINDS = frozenset({"folder", "dir", "tree"})
+_FOLDER_SKIP = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
 _UNRESOLVABLE_CHARS = "$`*?[{\n\0"
 _OVER_BUDGET = "over_budget"
 _MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
@@ -1821,6 +1859,11 @@ class ScriptRef:
     # approve_script (#153): the un-resolved path a bare / trusted-dir head was found at.
     # It is pinned as well as its realpath, so retargeting a link prompts.
     via: str = ""
+    # approve_script folder pins (kinds folder | dir | tree): `names` are the source-file
+    # suffixes. folder: the directory holding the file `operand`; dir: the directory `operand`
+    # (top level only); tree: the directory `operand`, recursively. `packages`: a dir/folder
+    # also pins its sub-packages (subdirectories with an __init__.py) recursively.
+    packages: bool = False
 
 
 @dataclass
@@ -2315,6 +2358,60 @@ def _make_options(args: list[str]) -> tuple[list[str], list[str]]:
     return files, dirs
 
 
+_PY_SUFFIXES = (".py", ".pyc", ".pth", ".so")
+_NODE_SUFFIXES = (".js", ".mjs", ".cjs", ".json")  # package.json is a .json file
+_FOLDER_SUFFIXES = {
+    "python": _PY_SUFFIXES,
+    "node": _NODE_SUFFIXES,
+    "bun": (*_NODE_SUFFIXES, ".ts", ".tsx", ".jsx", ".mts", ".cts"),
+    "deno": (*_NODE_SUFFIXES, ".ts", ".tsx", ".jsx", ".mts", ".cts"),
+    "ruby": (".rb", ".so"),
+    "lua": (".lua", ".so"),
+    "r": (".R", ".r", ".so"),
+    "php": (".php", ".inc", ".phtml"),
+}
+_SHELL_SUFFIXES = (".sh",)
+_PERL_SUFFIXES = (".pl", ".pm", ".pmc", ".so")
+_FISH_SUFFIXES = (".fish",)
+_MAX_SOURCED = 16  # files scanned for `source` / `.` per script
+_SHELL_SOURCE_RE = re.compile(
+    r"(?:^|[;&|({!]|\b(?:then|do|else|elif)\b)[ \t]*(?P<kw>source|\.)(?=[ \t])[ \t]*"
+    r"(?P<arg>[^\s;&|)]*)",
+    re.M,
+)
+_SHELL_SOURCE_WORD_RE = re.compile(r"(?<![\w./-])source(?![\w./-])")
+
+
+def _folder_suffixes(spec: _Interp) -> tuple[str, ...] | None:
+    """Source-file suffixes pinned next to a script of this interpreter; None: refused."""
+    if spec.shell:
+        return _SHELL_SUFFIXES
+    if spec == _FISH:
+        return _FISH_SUFFIXES
+    if spec == _PERL:
+        return _PERL_SUFFIXES
+    return _FOLDER_SUFFIXES.get(spec.lang)  # csh, tcsh, tclsh, wish, osascript: None
+
+
+def _shell_source_refs(text: str) -> tuple[list[str], bool]:
+    """(files a literal `source` / `.` names, ok); not ok: a `source` whose file is not literal."""
+    body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    refs: list[str] = []
+    sources = 0
+    for m in _SHELL_SOURCE_RE.finditer(body):
+        arg = m.group("arg")
+        if m.group("kw") == "source":
+            sources += 1
+        if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "'\"":
+            arg = arg[1:-1]
+        if not _literal(arg) or any(c in arg for c in "'\"\\ \t"):
+            return [], False
+        refs.append(arg)
+    if len(_SHELL_SOURCE_WORD_RE.findall(body)) != sources:
+        return [], False  # a `source` word the scan did not see as a command
+    return refs, True
+
+
 class _Analyzer:
     def __init__(self, cwd: str, *, resolve_heads: bool = False) -> None:
         self.cwd = cwd
@@ -2765,6 +2862,7 @@ class _Analyzer:
             return
         if kind == "file" and operand is not None:
             self.add_file(operand)
+            self.pin_folder(spec, operand)
         elif kind == "inline" and operand is not None:
             self.inline_code(spec, operand, depth)
         elif kind == "module" and operand is not None:
@@ -3072,6 +3170,100 @@ class _Analyzer:
         if any(_path_exists(p) for p in _ref_paths(ref, self.cwd)):
             ref = ScriptRef(name, tuple(self.bases), "module", required=False)
         self.plan.refs.append(ref)
+        if self.resolve_heads:
+            self.pin_module_dirs(name)
+
+    # -- approve_script folder pins (issue #153, finding 2) --
+    def excluded_dir(self, ref: ScriptRef) -> bool:
+        """Unpin when a folder ref lies in (or is) a directory that is never pinned."""
+        cwd_real = os.path.realpath(self.cwd)
+        for directory in _folder_dirs(ref, self.cwd):
+            rel = os.path.relpath(directory, cwd_real)
+            parts = directory.split("/") if rel.startswith("..") else rel.split("/")
+            if any(p in _FOLDER_SKIP for p in parts):
+                self.unpin(f"{directory} is in a directory that cannot be pinned")
+                return True
+        return False
+
+    def pin_folder(self, spec: _Interp, operand: str) -> None:
+        """approve_script: also pin the source files next to the script FILE `operand`."""
+        if not self.resolve_heads or not _literal(operand):
+            return
+        suffixes = _folder_suffixes(spec)
+        if suffixes is None:
+            self.unpin("approve_script cannot pin the files a script of this interpreter loads")
+            return
+        ref = ScriptRef(
+            operand,
+            tuple(self.bases),
+            "folder",
+            suffixes,
+            required=False,
+            script=False,
+            packages=spec.lang == "python",
+        )
+        if self.excluded_dir(ref):
+            return
+        self.emit(ref)
+        if spec.shell or spec == _FISH:
+            self.pin_sourced(operand)
+
+    def pin_sourced(self, operand: str) -> None:
+        """Pin every file a literal `source` / `.` in the script (transitively) names."""
+        queue = [operand]
+        seen: set[str] = set()
+        while queue:
+            current = queue.pop()
+            for real in _ref_paths(ScriptRef(current, tuple(self.bases)), self.cwd):
+                if real in seen or not _is_regular(real):
+                    continue
+                seen.add(real)
+                data = _read_capped(real) if len(seen) <= _MAX_SOURCED else None
+                if data is None:
+                    self.unpin("the script sources too many or too large files to pin")
+                    return
+                refs, ok = _shell_source_refs(data.decode("utf-8", "replace"))
+                if not ok:
+                    self.unpin("the script sources a file whose path is not a literal")
+                    return
+                for name in refs:
+                    where = [name]
+                    if not name.startswith(("/", "~")):  # also relative to the script's directory
+                        where.append(posixpath.join(posixpath.dirname(current), name))
+                    where = list(dict.fromkeys(where))
+                    self.pin_inline(where)
+                    queue.extend(w for w in where if self.local_file_exists(w))
+
+    def pin_module_dirs(self, name: str) -> None:
+        """approve_script `python -m name`: the package tree, and the working directory."""
+        top = name.partition(".")[0]
+        probe = ScriptRef(top, tuple(self.bases))
+        has_dir = any(_is_directory(p) for p in _ref_paths(probe, self.cwd))
+        file_probe = ScriptRef(f"{top}.py", tuple(self.bases))
+        if not has_dir and not any(_is_regular(p) for p in _ref_paths(file_probe, self.cwd)):
+            self.unpin(f"python -m {name!r} is not a package or module under the working directory")
+            return
+        refs = [
+            ScriptRef(
+                ".",
+                tuple(self.bases),
+                "dir",
+                _PY_SUFFIXES,
+                required=False,
+                script=False,
+                packages=True,
+            )
+        ]
+        if has_dir:
+            refs.append(
+                ScriptRef(
+                    top, tuple(self.bases), "tree", _PY_SUFFIXES, required=False, script=False
+                )
+            )
+        for ref in refs:
+            if self.excluded_dir(ref):
+                return
+        self.plan.refs.extend(refs)
 
     def heredoc_stdin(self, lang: str) -> None:
         """A heredoc/here-string script: its text is in the command unless $ or ` assembles it."""
@@ -3467,6 +3659,7 @@ class _Analyzer:
             self.inline_code(spec, operand, depth)
         else:
             self.add_file(operand)
+            self.pin_folder(spec, operand)
 
     def bun_is_file(self, operand: str) -> bool:
         return (
@@ -3570,6 +3763,8 @@ def _ref_paths(ref: ScriptRef, cwd: str) -> list[str]:
             base = os.path.join(root, *ref.operand.split("."))
             for cand in (f"{base}.py", f"{base}/__main__.py", f"{base}/__init__.py"):
                 out.add(os.path.realpath(cand))
+        elif ref.kind in _FOLDER_KINDS:
+            continue  # listed by _folder_files
         elif ref.kind == "search":
             directory = os.path.realpath(target)
             present = [n for n in ref.names if _is_regular(os.path.join(directory, n))]
@@ -3583,6 +3778,90 @@ def _ref_paths(ref: ScriptRef, cwd: str) -> list[str]:
                     break
                 cur = os.path.dirname(cur)
     return sorted(out)
+
+
+def _folder_dirs(ref: ScriptRef, cwd: str) -> list[str]:
+    """Realpaths of the directories a folder ref covers: under the cwd and under every cd base."""
+    roots = [cwd, *(os.path.join(cwd, os.path.expanduser(b)) for b in ref.bases)]
+    out: list[str] = []
+    for root in roots:
+        real = os.path.realpath(os.path.join(root, os.path.expanduser(ref.operand)))
+        out.append(posixpath.dirname(real) if ref.kind == "folder" else real)
+    return list(dict.fromkeys(out))
+
+
+def _scan_folder(
+    directory: str,
+    suffixes: tuple[str, ...],
+    *,
+    packages: bool,
+    recursive: bool,
+    found: dict[str, None],
+    entries: list[int],
+    depth: int = 0,
+) -> bool:
+    """Collect the realpaths of the source files in `directory`; False: over a cap or unreadable.
+
+    Top level: files ending in one of `suffixes`; `packages` also descends into subdirectories
+    holding an __init__.py, `recursive` into every subdirectory. _FOLDER_SKIP names are never
+    entered or listed. A dangling link with a source suffix is listed (it hashes as MISSING).
+    """
+    if depth > _FOLDER_MAX_DEPTH:
+        return False
+    try:
+        with os.scandir(directory) as it:
+            items = sorted(itertools.islice(it, entries[0] + 1), key=lambda e: e.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+    entries[0] -= len(items)
+    if entries[0] < 0:
+        return False
+    for entry in items:
+        if entry.name in _FOLDER_SKIP:
+            continue
+        try:
+            if entry.is_dir():
+                if recursive or (
+                    packages and os.path.isfile(os.path.join(entry.path, "__init__.py"))
+                ):
+                    sub_ok = _scan_folder(
+                        entry.path,
+                        suffixes,
+                        packages=False,
+                        recursive=True,
+                        found=found,
+                        entries=entries,
+                        depth=depth + 1,
+                    )
+                    if not sub_ok:
+                        return False
+            elif entry.name.endswith(suffixes) and (entry.is_file() or entry.is_symlink()):
+                found[os.path.realpath(entry.path)] = None
+        except (OSError, ValueError):
+            return False
+        if len(found) > MAX_FOLDER_FILES:
+            return False
+    return True
+
+
+def _folder_files(ref: ScriptRef, cwd: str) -> list[str] | None:
+    """The source files a folder ref pins (sorted realpaths); None: over the entry/file cap."""
+    found: dict[str, None] = {}
+    entries = [MAX_FOLDER_ENTRIES]
+    for directory in _folder_dirs(ref, cwd):
+        ok = _scan_folder(
+            directory,
+            ref.names,
+            packages=ref.packages,
+            recursive=ref.kind == "tree",
+            found=found,
+            entries=entries,
+        )
+        if not ok:
+            return None
+    return sorted(found)
 
 
 StatKey = tuple[int, int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
@@ -3686,19 +3965,31 @@ def _hash_refs(
     budget = [MAX_TOTAL_BYTES]
     large_elf_budget = [MAX_ELF_BYTES]
     ok = True
-    existing = missing = 0
+    existing = missing = folder_files = 0
+    folder_budget = [MAX_FOLDER_BYTES]
     for ref in refs:
-        candidates = _ref_paths(ref, cwd)
+        folder = ref.kind in _FOLDER_KINDS
+        if folder:  # approve_script: the source files next to the script, on their own budget
+            listed = _folder_files(ref, cwd)
+            if listed is None:
+                return None
+            candidates = listed
+        else:
+            candidates = _ref_paths(ref, cwd)
         for path in candidates:
             if path not in paths:
                 digest = paths[path] = _file_sha256(
                     path,
-                    budget,
+                    folder_budget if folder else budget,
                     large_elf_budget=large_elf_budget if ref.direct_executable else None,
                     stats=stats,
                 )
                 if digest == MISSING:
                     missing += 1
+                elif folder:
+                    folder_files += 1
+                    if folder_files > MAX_FOLDER_FILES:
+                        return None
                 else:
                     existing += 1
                 if existing > MAX_FILES or missing > MAX_MISSING_FILES:
