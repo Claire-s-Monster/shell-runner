@@ -1662,6 +1662,21 @@ def _sets_allexport(args: list[str]) -> bool:
     return False
 
 
+# Builtins whose assigned variable is not (statically) the one named: refused outright.
+_VARIABLE_WRITING_BUILTINS = frozenset({"let", "getopts"})
+_COPROC_REASON = "coproc assigns shell variables (NAME, NAME_PID) the check cannot see"
+
+
+def _sensitive_var(name: str) -> bool:
+    """Whether writing variable `name` changes how later words resolve or run (PATH, HOME,
+    CDPATH, IFS, ENV, BASH_ENV, ..., or a loader / interpreter-prefixed name)."""
+    return (
+        name in _SENSITIVE_LOOP_VARS
+        or name.startswith(_SENSITIVE_VAR_PREFIXES)
+        or _is_loader_var(name)
+    )
+
+
 def _builtin_reasons(words: list[str]) -> list[str]:
     """Why `set` / `read` / `printf -v` / `mapfile` make a command non-durable (may be empty).
 
@@ -1674,13 +1689,20 @@ def _builtin_reasons(words: list[str]) -> list[str]:
     head, args = words[0], words[1:]
     if head == "set":
         return [_ALLEXPORT_REASON] if _sets_allexport(args) else []
+    if head in _VARIABLE_WRITING_BUILTINS:
+        # the variable they assign is computed (let / getopts) or fresh (coproc): not tracked
+        return [f"{head} assigns shell variables the check cannot see"]
+    if head == "wait" and any(
+        a.startswith("-") and not a.startswith("--") and "p" in a for a in args
+    ):
+        return ["wait -p assigns a shell variable the check cannot see"]
     scan = _TARGET_BUILTINS.get(head)
     reasons: list[str] = []
     for target in scan(args) if scan else []:
         name = target.partition("[")[0]
         reason = loader_env_reason(name)
-        if reason is None and name == "PATH":
-            reason = f"PATH is overwritten by {head}"
+        if reason is None and _sensitive_var(name):
+            reason = f"{name} is overwritten by {head}"
         if reason:
             reasons.append(reason)
     return reasons
@@ -1723,6 +1745,16 @@ def _exported_assignments(words: list[str]) -> list[str]:
         if keep:
             found.append(operand)
     return found
+
+
+def _leads_with_coproc(words: list[str]) -> bool:
+    """Whether `coproc` is the command word (after reserved words / `VAR=val` prefixes)."""
+    for word in words:
+        if word == "coproc":
+            return True
+        if word not in _PREFIX and not _ASSIGN_OR_APPEND_RE.match(word):
+            return False
+    return False
 
 
 def _strip_reserved(words: list[str], assigns: list[str] | None = None) -> list[str]:
@@ -2368,6 +2400,8 @@ class _Analyzer:
         try:
             for cmd in _split_commands(tokens):
                 assigns: list[str] = []
+                if _leads_with_coproc(cmd.words):
+                    self.non_durable(_COPROC_REASON)
                 words = _strip_reserved(cmd.words, assigns)
                 self.check_assigns(assigns)
                 self.check_assigns(_exported_assignments(words))
@@ -3731,6 +3765,13 @@ _SENSITIVE_LOOP_VARS = frozenset(
 _SENSITIVE_VAR_PREFIXES = ("LD_", "PYTHON", "NODE_", "PERL", "RUBY", "GIT_")
 
 
+# `${NAME:=x}` / `${NAME=x}` (assign-default) on a sensitive variable
+_PARAM_ASSIGN_RE = re.compile(
+    r"\$\{\s*(?:PATH|HOME|IFS|CDPATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PROMPT_COMMAND"
+    r"|(?:LD_|PYTHON|NODE_|PERL|RUBY|GIT_)\w*)\s*:?="
+)
+
+
 def _sensitive_loop_var(words: list[str]) -> bool:
     return len(words) > 1 and (
         words[1] in _SENSITIVE_LOOP_VARS or words[1].startswith(_SENSITIVE_VAR_PREFIXES)
@@ -3901,6 +3942,8 @@ def _segment_env_reason(words: list[str], simple: _Simple | None = None) -> str 
     """
     while words:
         head = words[0]
+        if head == "coproc":
+            return _COPROC_REASON
         if head in _PREFIX:
             words = words[1:]
             if head == "time":  # the keyword takes only -p (then optionally --)
@@ -3916,6 +3959,8 @@ def _segment_env_reason(words: list[str], simple: _Simple | None = None) -> str 
             return f"{name!r} alters the environment or command resolution"
         if name in ("for", "select") and _sensitive_loop_var(words):
             return f"a {name!r} loop assigns {words[1]!r}, which changes command resolution"
+        if builtin_reasons := _builtin_reasons([name, *words[1:]]):
+            return builtin_reasons[0]
         wrapper = _WRAPPERS.get(name)
         if wrapper is None:
             return _startup_files_reason(name, words[1:]) or _opaque_reason(name, words, simple)
@@ -3942,6 +3987,11 @@ def env_altering_reason(command: str) -> str | None:
     tokens = _tokenize(command)
     if tokens is None:
         return "the command cannot be parsed"
+    if "$((" in command or any(_is_punct(t) and "((" in t for t in tokens):
+        # `((PATH=5))` / `$((HOME=5))` assign variables, `for ((...))` too: not tracked
+        return "an arithmetic command or expansion can assign variables the check cannot see"
+    if _PARAM_ASSIGN_RE.search(command):
+        return "a `${NAME:=value}` expansion can assign a sensitive variable"
     for i, tok in enumerate(tokens):
         # `name() { ... }`: a word directly followed by an empty `()` defines a function
         if (
