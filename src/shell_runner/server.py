@@ -25,7 +25,7 @@ import os
 import signal
 import time
 import uuid
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -489,9 +489,11 @@ async def _apply_script_approval(
     if found is None:
         return cls
     approval_id, pinned = found
-    # Re-check path(s) and content right before dispatch, as an approve_once run does.
+    # Re-check path(s) and content right before dispatch, as an approve_once run does. The
+    # stats of the descriptors it hashed are re-checked after the spawn (_pin_guard).
+    stats: script_pin.StatMap = {}
     if pinned is None or not await asyncio.to_thread(
-        script_pin.approval_pin_matches, req.command, req.cwd, pinned[0], pinned[1]
+        script_pin.approval_pin_matches, req.command, req.cwd, pinned[0], pinned[1], stats
     ):
         return dataclasses.replace(
             cls,
@@ -514,6 +516,7 @@ async def _apply_script_approval(
             protected_path_match=cls.protected_path_json,
             flagged=int(cls.flagged),
             approval_rule=ApprovalRuleMatch("script", approval_id, cls.template, "honoured"),
+            script_stats=stats,
         ),
         telemetry_writer,
         catalog_writer,
@@ -521,17 +524,22 @@ async def _apply_script_approval(
     )
 
 
-def _approved_pin_unchanged(command: str, cwd: str, prompt: dict) -> bool:
+def _approved_pin_unchanged(
+    command: str, cwd: str, prompt: dict, stats_out: script_pin.StatMap | None = None
+) -> bool:
     """Whether a consumed approval's command still matches its pin(s). Blocking.
 
     An approve_script prompt is also rechecked against its own pin, which may cover the
-    file a bare / trusted-dir head runs (issue #153).
+    file a bare / trusted-dir head runs (issue #153); `stats_out` then receives the stats of
+    the descriptors that pin was hashed from (re-checked after the spawn).
     """
     if not script_pin.pin_unchanged(command, cwd, prompt.get("script_sha256")):
         return False
     if prompt.get("approve_decision") != "approve_script":
         return True
-    return script_pin.approval_pin_matches(command, cwd, prompt.get("script_approval_sha256"))
+    return script_pin.approval_pin_matches(
+        command, cwd, prompt.get("script_approval_sha256"), None, stats_out
+    )
 
 
 async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> ScriptApprovalRule:
@@ -845,7 +853,10 @@ async def _prewrite_inline_budget_telemetry(
 
 
 async def _run_with_inline_budget(
-    *, req: ExecuteRequest, telemetry_id: str
+    *,
+    req: ExecuteRequest,
+    telemetry_id: str,
+    pin_guard: Callable[[], bool] | None = None,
 ) -> tuple[ExecutionResult | None, str | None]:
     """Run req, diverting to the background job path if it would outlive the
     inline budget (issue #46).
@@ -860,9 +871,14 @@ async def _run_with_inline_budget(
     """
     budget = inline_budget_s()
     if budget <= 0 or req.timeout_s <= budget:
+        guard_kwargs: dict[str, Any] = {"pin_guard": pin_guard} if pin_guard is not None else {}
         return (
             await asyncio.to_thread(
-                execute, command=req.command, cwd=req.cwd, timeout_s=req.timeout_s
+                execute,
+                command=req.command,
+                cwd=req.cwd,
+                timeout_s=req.timeout_s,
+                **guard_kwargs,
             ),
             None,
         )
@@ -874,6 +890,7 @@ async def _run_with_inline_budget(
         agent_id=req.agent_id,
         persistence=db,
         track_completion=True,
+        pin_guard=pin_guard,
     )
     try:
         finished = await wait_for_job(job_id, budget)
@@ -1110,8 +1127,9 @@ async def _execute_approved_command(
 
     # Legacy / raced approvals of an unpinnable command never execute either.
     # A prompt stored without a pin that now has something to pin counts as changed.
+    consumed_stats: script_pin.StatMap = {}
     if recheck_cls.script_unpinnable or not await asyncio.to_thread(
-        _approved_pin_unchanged, req.command, req.cwd, prompt
+        _approved_pin_unchanged, req.command, req.cwd, prompt, consumed_stats
     ):
         return await _reprompt_script_changed(req, recheck_cls, t0)
 
@@ -1128,6 +1146,7 @@ async def _execute_approved_command(
             protected_path_match=recheck_cls.protected_path_json,
             flagged=int(recheck_cls.flagged),
             approval_id=prompt["id"],
+            script_stats=consumed_stats or None,
         ),
         telemetry_writer,
         catalog_writer,
@@ -1155,6 +1174,16 @@ class _DispatchContext:
     flagged: int
     approval_id: str | None = None  # consumed pending_prompts row, restored on a cap refusal
     approval_rule: ApprovalRuleMatch | None = None  # template/verb rule that promoted it (#104)
+    # approve_script (#153): descriptor stats of the pinned files, re-checked after the spawn
+    script_stats: script_pin.StatMap | None = None
+
+
+def _pin_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
+    """The post-spawn change check of an approve_script run (None: not a script run)."""
+    stats = ctx.script_stats
+    if not stats:
+        return None
+    return lambda: script_pin.pin_stats_unchanged(stats)
 
 
 def _detach_cap_error(cap: int) -> HTTPException:
@@ -1314,6 +1343,7 @@ async def _dispatch_approved(
             telemetry_id=telemetry_id,
             agent_id=req.agent_id,
             persistence=db,
+            pin_guard=_pin_guard(ctx),
         )
         return ExecuteResponse(
             decision="running",
@@ -1352,7 +1382,9 @@ async def _dispatch_approved(
             approval_rule=ctx.approval_rule,
         )
 
-    exec_result, diverted_job_id = await _run_with_inline_budget(req=req, telemetry_id=telemetry_id)
+    exec_result, diverted_job_id = await _run_with_inline_budget(
+        req=req, telemetry_id=telemetry_id, pin_guard=_pin_guard(ctx)
+    )
     duration_ms = int((time.monotonic() - t0) * 1000)
 
     if diverted_job_id is not None:

@@ -19,8 +19,21 @@ Anything that runs a script whose content cannot be bound statically (variables,
 globs, `~user`, unknown producers on stdin, `eval`, `xargs`, unparseable wrapper
 chains, bare `. name`) is *unpinnable*: it is refused every approval (fail closed).
 
-Known residual TOCTOU: the hash is taken before dispatch, and the shell opens the
-file afterwards; a swap in that window is not detected.
+Hash-to-run window (approve_script, issue #153). Guaranteed: each pinned file is hashed
+from one open descriptor and its (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) is taken
+from that same descriptor (a file that changes while being hashed is unreadable). The
+executor re-checks those stats just before the spawn (changed: nothing is spawned), right
+after the spawn (changed: the child is killed) and when the command exits (changed: the
+result is failed with exit code -4 and a note). A swap (new inode) or an in-place rewrite
+(ctime, which user code cannot set) in any of those windows is therefore never reported as a
+good run. Pinned files that are, or sit in a directory that is, world-writable are refused.
+NOT guaranteed: the shell still reads the file by path, so a swap that lands after the
+pre-spawn check can execute its bytes for the instant before the post-spawn check kills the
+run (detected and failed afterwards, not prevented). Commands run as the server's own uid,
+so the owner's files stay editable by the agent between approvals (only world-writability is
+refused); a filesystem with coarse ctime granularity can miss two edits within one tick. Only
+approve_script runs are guarded: the approve_once pin (pin_matches) keeps the old
+hash-then-open window.
 """
 
 from __future__ import annotations
@@ -3572,15 +3585,34 @@ def _ref_paths(ref: ScriptRef, cwd: str) -> list[str]:
     return sorted(out)
 
 
-def _file_sha256(path: str, budget: list[int], *, large_elf_budget: list[int] | None = None) -> str:
+StatKey = tuple[int, int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
+# path -> its StatKey, None (absent), or (for a LINK_PREFIX key) the realpath the link had
+StatMap = dict[str, "StatKey | str | None"]
+
+
+def _stat_key(st: os.stat_result) -> StatKey:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _file_sha256(
+    path: str,
+    budget: list[int],
+    *,
+    large_elf_budget: list[int] | None = None,
+    stats: StatMap | None = None,
+) -> str:
     """sha256 of a regular file, MISSING, or UNREADABLE (FIFO, device, directory, huge).
 
     `budget` is the remaining ordinary-file bytes for the command. Direct executable refs
     may additionally use `large_elf_budget`; going over either gives _OVER_BUDGET.
+    `stats` (when given) receives the file's _stat_key, taken from the SAME open descriptor
+    the digest was read from; a file that changed while it was being read is UNREADABLE.
     """
     try:
         fd, opened = _open_regular(path)
     except (FileNotFoundError, NotADirectoryError):
+        if stats is not None:
+            stats[path] = None  # must still be absent when the command runs
         return MISSING
     except (OSError, ValueError):  # ValueError: embedded NUL
         return UNREADABLE
@@ -3605,6 +3637,11 @@ def _file_sha256(path: str, budget: list[int], *, large_elf_budget: list[int] | 
             if total > limit:
                 return UNREADABLE
             digest.update(chunk)
+        after = os.fstat(fd)
+        if _stat_key(after) != _stat_key(opened):
+            return UNREADABLE  # rewritten while it was being hashed
+        if stats is not None:
+            stats[path] = _stat_key(after)
     except OSError:
         return UNREADABLE
     finally:
@@ -3619,6 +3656,9 @@ class ScriptPin:
     sha256: str
     paths: dict[str, str]
     ok: bool = True  # every required script exists and was read
+    # per candidate realpath: the _stat_key of the descriptor it was hashed from (None: it was
+    # absent). Re-checked after spawn (pin_stats_unchanged); not part of the pin's identity.
+    stats: StatMap = field(default_factory=dict, compare=False)
 
     @property
     def paths_json(self) -> str:
@@ -3636,8 +3676,12 @@ class ScriptPin:
         return UNPINNABLE if UNREADABLE in self.paths.values() else self.sha256
 
 
-def _hash_refs(refs: list[ScriptRef], cwd: str) -> tuple[dict[str, str], bool] | None:
-    """Hash every candidate path of `refs`: (paths, ok), or None when over the file/byte caps."""
+def _hash_refs(
+    refs: list[ScriptRef], cwd: str, stats: StatMap | None = None
+) -> tuple[dict[str, str], bool] | None:
+    """Hash every candidate path of `refs`: (paths, ok), or None when over the file/byte caps.
+
+    `stats` (optional) receives each path's descriptor stat key (see _file_sha256)."""
     paths: dict[str, str] = {}
     budget = [MAX_TOTAL_BYTES]
     large_elf_budget = [MAX_ELF_BYTES]
@@ -3651,6 +3695,7 @@ def _hash_refs(refs: list[ScriptRef], cwd: str) -> tuple[dict[str, str], bool] |
                     path,
                     budget,
                     large_elf_budget=large_elf_budget if ref.direct_executable else None,
+                    stats=stats,
                 )
                 if digest == MISSING:
                     missing += 1
@@ -3662,6 +3707,8 @@ def _hash_refs(refs: list[ScriptRef], cwd: str) -> tuple[dict[str, str], bool] |
             ok = False
         if ref.via and (real := os.path.realpath(ref.via)) != ref.via:
             paths[f"{LINK_PREFIX}{ref.via}"] = real  # the link chain, not just where it ends
+            if stats is not None:
+                stats[f"{LINK_PREFIX}{ref.via}"] = real
     if _OVER_BUDGET in paths.values():
         return None
     return paths, ok
@@ -3697,19 +3744,66 @@ def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> Scrip
     plan = analyze(command, cwd, resolve_heads=resolve_heads)
     if plan.unpinnable or not plan.refs:
         return ScriptPin(UNPINNABLE, {}, ok=False) if plan.unpinnable else None
-    hashed = _hash_refs(plan.refs, cwd)
+    stats: StatMap = {}
+    hashed = _hash_refs(plan.refs, cwd, stats)
     if hashed is None:
         return ScriptPin(UNPINNABLE, {}, ok=False)
     paths, ok = hashed
     if not paths:
         return None
+    if resolve_heads and _world_writable_pinned(stats):
+        # anyone could swap or rewrite the file (or replace it in its directory) after the
+        # hash: an approval cannot bind its content (issue #153, finding 5)
+        return ScriptPin(UNPINNABLE, {}, ok=False)
     only = next(iter(paths.values()))
     # approve_script (resolve_heads) always digests the path map, so the same bytes at
     # another realpath (a retargeted symlink) is never the same pin
     if not resolve_heads and len(paths) == 1 and only not in _UNHASHED:
-        return ScriptPin(sha256=only, paths=paths, ok=ok)
+        return ScriptPin(sha256=only, paths=paths, ok=ok, stats=stats)
     combined = hashlib.sha256(json.dumps(sorted(paths.items())).encode()).hexdigest()
-    return ScriptPin(sha256=combined, paths=paths, ok=ok)
+    return ScriptPin(sha256=combined, paths=paths, ok=ok, stats=stats)
+
+
+def _world_writable_pinned(stats: StatMap) -> bool:
+    """Whether a pinned file, or the directory holding it, is writable by any user."""
+    for path, key in stats.items():
+        if not isinstance(key, tuple):
+            continue
+        try:
+            file_mode = os.stat(path).st_mode
+            dir_mode = os.stat(posixpath.dirname(path) or "/").st_mode
+        except OSError:
+            return True  # cannot tell: fail closed
+        if (file_mode | dir_mode) & stat.S_IWOTH:
+            return True
+    return False
+
+
+def pin_stats_unchanged(stats: StatMap) -> bool:
+    """Whether every file pinned in `stats` is still the very file that was hashed.
+
+    Compares (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) of each pinned path (a
+    swap or in-place rewrite changes at least the inode or the ctime, which user code
+    cannot set), that an absent candidate is still absent, and that a pinned head link still
+    resolves to the same realpath. False on any difference: the caller must not trust the
+    run. An empty map is not a pin and is never "unchanged".
+    """
+    if not stats:
+        return False
+    for path, expected in stats.items():
+        if path.startswith(LINK_PREFIX):
+            if os.path.realpath(path.removeprefix(LINK_PREFIX)) != expected:
+                return False
+            continue
+        try:
+            current: StatKey | None = _stat_key(os.stat(path))
+        except (FileNotFoundError, NotADirectoryError):
+            current = None
+        except (OSError, ValueError):
+            return False
+        if current != expected:
+            return False
+    return True
 
 
 def pin_unchanged(command: str, cwd: str, stored_sha256: str | None) -> bool:
@@ -3747,18 +3841,25 @@ def approval_pin_matches(
     cwd: str,
     expected_sha256: str | None,
     expected_paths: dict[str, str] | None = None,
+    stats_out: StatMap | None = None,
 ) -> bool:
     """Recompute the approve_script pin; False on any change or an unusable pin.
 
     expected_paths: also require exactly this {realpath: sha256} map (a rule's script_paths),
     so the same content at another path or under another cwd never matches.
+    stats_out: on a match, receives the descriptor stats the digest was read from, for
+    pin_stats_unchanged to re-check after the command is spawned.
     """
     if not expected_sha256 or expected_sha256 == UNPINNABLE:
         return False
     pin = approval_pin(command, cwd)
     if not approval_pin_usable(pin) or pin is None or pin.sha256 != expected_sha256:
         return False
-    return expected_paths is None or pin.paths == expected_paths
+    if expected_paths is not None and pin.paths != expected_paths:
+        return False
+    if stats_out is not None:
+        stats_out.update(pin.stats)
+    return True
 
 
 # Heads that change the environment or how the next word resolves to a file (issue #153):

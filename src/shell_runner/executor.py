@@ -38,7 +38,22 @@ from .unit_runner import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .persistence import Persistence
+
+# Exit code of a pinned (approve_script) run whose pinned files changed after they were hashed
+PIN_CHANGED_EXIT = -4
+PIN_CHANGED_MESSAGE = (
+    "shell-runner: a pinned script changed between its approval check and the run (or while "
+    "it ran); the run was stopped and its result must not be trusted. Review the script and "
+    "approve again.\n"
+)
+
+
+class _PinChangedError(Exception):
+    """The pin guard reported a change right after spawn."""
+
 
 OUTPUT_HEAD_BYTES = 4096
 OUTPUT_TAIL_BYTES = 4096
@@ -422,8 +437,14 @@ def execute(
     env_passthrough: list[str] | None = None,
     truncate_threshold: int = OUTPUT_HEAD_BYTES + OUTPUT_TAIL_BYTES,
     overflow_dir: str = str(_OVERFLOW_DIR),
+    pin_guard: Callable[[], bool] | None = None,
 ) -> ExecutionResult:
-    """Run command via /bin/bash with cwd jail, env stripping, timeout, output truncation."""
+    """Run command via /bin/bash with cwd jail, env stripping, timeout, output truncation.
+
+    pin_guard (approve_script runs): called right after the spawn and again once the command
+    finished; False means a pinned file changed since it was hashed. The child is then
+    killed (first call) and the result is failed with PIN_CHANGED_EXIT.
+    """
     resolved, cwd_error = resolve_cwd(cwd)
     if cwd_error is not None:
         return ExecutionResult(
@@ -439,8 +460,21 @@ def execute(
     # Build restricted environment
     env = _build_env(env_passthrough)
 
+    if pin_guard is not None and not pin_guard():
+        # swapped or rewritten between the approval check and here: never spawn it
+        return ExecutionResult(
+            exit_code=PIN_CHANGED_EXIT,
+            stdout="",
+            stderr=PIN_CHANGED_MESSAGE,
+            stdout_full_path=None,
+            stderr_full_path=None,
+            duration_ms=0,
+            timed_out=False,
+        )
+
     t0 = time.monotonic()
     timed_out = False
+    pin_changed = False
 
     try:
         proc = subprocess.Popen(  # noqa: S603
@@ -457,8 +491,17 @@ def execute(
         raw_stderr = str(exc).encode()
     else:
         try:
+            if pin_guard is not None and not pin_guard():
+                raise _PinChangedError
             raw_stdout, raw_stderr = proc.communicate(timeout=min(timeout_s, MAX_TIMEOUT_S))
             exit_code = proc.returncode
+        except _PinChangedError:
+            pin_changed = True
+            _terminate_group_sync(proc)
+            raw_stdout, raw_stderr = proc.communicate()
+            raw_stdout = raw_stdout or b""
+            raw_stderr = raw_stderr or b""
+            exit_code = PIN_CHANGED_EXIT
         except subprocess.TimeoutExpired:
             timed_out = True
             exit_code = -1
@@ -483,6 +526,11 @@ def execute(
             with contextlib.suppress(Exception):
                 proc.communicate()
             raise
+        if pin_guard is not None and not pin_changed and not pin_guard():
+            pin_changed = True  # rewritten while it ran: what ran is not what was approved
+        if pin_changed:
+            exit_code = PIN_CHANGED_EXIT
+            raw_stderr = PIN_CHANGED_MESSAGE.encode() + raw_stderr
 
     duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -757,8 +805,12 @@ async def execute_background(
     persistence: Persistence,
     env_passthrough: list[str] | None = None,
     track_completion: bool = False,
+    pin_guard: Callable[[], bool] | None = None,
 ) -> str:
     """Spawn command in background, persist a jobs row, return job_id immediately.
+
+    pin_guard (approve_script runs): checked right after the spawn (False kills the job) and
+    again when it exits; a change fails the job with PIN_CHANGED_EXIT and a note on stderr.
 
     The asyncio watcher task handles timeout and final status update.
     Foreground execution path is completely unchanged.
@@ -785,6 +837,10 @@ async def execute_background(
 
     effective_timeout = min(timeout_s, MAX_TIMEOUT_S)
 
+    # swapped or rewritten between the approval check and here: spawn a no-op instead of the
+    # command; the job then fails with PIN_CHANGED_EXIT (see _watch)
+    pin_changed = pin_guard is not None and not pin_guard()
+
     stdout_file = stdout_path.open("wb")
     stderr_file = stderr_path.open("wb")
 
@@ -796,7 +852,7 @@ async def execute_background(
         proc = await asyncio.create_subprocess_exec(
             "/bin/bash",
             "-c",
-            command,
+            ":" if pin_changed else command,
             cwd=str(resolved),
             stdout=stdout_file,
             stderr=stderr_file,
@@ -810,6 +866,10 @@ async def execute_background(
 
     stdout_file.close()
     stderr_file.close()
+
+    if pin_guard is not None and not pin_changed and not pin_guard():
+        pin_changed = True  # swapped between the pre-spawn check and the spawn: stop it now
+        await _terminate_group_async(proc)
 
     try:
         await asyncio.to_thread(
@@ -847,6 +907,11 @@ async def execute_background(
             try:
                 await asyncio.wait_for(proc.wait(), timeout=effective_timeout)
                 rc = proc.returncode
+                changed = pin_changed or (pin_guard is not None and not pin_guard())
+                if changed:
+                    rc = PIN_CHANGED_EXIT
+                    with contextlib.suppress(OSError), stderr_path.open("ab") as fh:
+                        fh.write(PIN_CHANGED_MESSAGE.encode())
                 status = "completed" if rc == 0 else "failed"
                 logger.debug("Background job %s exited on its own (exit_code=%s)", job_id, rc)
                 if _job_is_terminal(persistence, job_id):
