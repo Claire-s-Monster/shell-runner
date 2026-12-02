@@ -57,6 +57,7 @@ BUTTON_CLASSES = {
     banner.DENY: "banner-deny",
     banner.APPROVE_TEMPLATE: "banner-templ",
     banner.APPROVE_GLOBAL: "banner-glob",
+    banner.APPROVE_SCRIPT: "banner-script",
 }
 CSS = f"""
 .banner-root {{ background-color: {BG}; color: {FG}; }}
@@ -78,7 +79,7 @@ CSS = f"""
 .banner-root button:disabled {{ color: {MUTED_FG}; }}
 .banner-once {{ color: {ONCE_FG}; }}
 .banner-deny {{ color: {DENY_FG}; }}
-.banner-templ, .banner-glob {{ color: {REUSE_FG}; }}
+.banner-templ, .banner-glob, .banner-script {{ color: {REUSE_FG}; }}
 .banner-root button.banner-more {{ color: {MORE_FG}; background-color: transparent; border: none; }}
 .banner-root button.banner-more:disabled {{ color: {MUTED_FG}; }}
 """
@@ -90,8 +91,11 @@ ACTIONS = (
     (banner.DENY, "Deny"),
     (banner.APPROVE_TEMPLATE, "Templ."),
     (banner.APPROVE_GLOBAL, "Glob."),
+    (banner.APPROVE_SCRIPT, "Script"),  # shown only for rows with a script pin (#153)
 )
 BUTTON_LABELS = dict(ACTIONS)
+# Persistent grants: each asks for confirmation in a dialog first.
+CONFIRMED_DECISIONS = banner.TEMPLATE_DECISIONS | {banner.APPROVE_SCRIPT}
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
 APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
@@ -416,12 +420,19 @@ class _Banner:
     def _reusable(row: banner.BannerRow) -> bool:
         return row.can_reuse and row.reuse_block_reason is None
 
+    @classmethod
+    def _allowed(cls, row: banner.BannerRow, decision: str) -> bool:
+        """Whether a confirmed (persistent) grant may be offered for `row`."""
+        if decision == banner.APPROVE_SCRIPT:
+            return row.script_pinned
+        return cls._reusable(row)
+
     def _on_clicked(self, _button: Any, index: int, decision: str) -> None:
         row = self._row_at(index)
         if row is None:
             return
-        if decision in banner.TEMPLATE_DECISIONS:
-            if self._reusable(row):  # also gated here: sensitivity alone is not a guard
+        if decision in CONFIRMED_DECISIONS:
+            if self._allowed(row, decision):  # also gated here: sensitivity alone is not a guard
                 self._open_dialog(row, decision)
             return
         self._start(row.id, decision)
@@ -455,9 +466,7 @@ class _Banner:
         if settles and self.snapshot is not None:
             # A decided row becomes a ghost: it keeps its slot and shows its note (even
             # after /pending drops the prompt) for NOTE_SECONDS, with its buttons off.
-            self.tracker.settle(
-                prompt_id, lingers=result.outcome is banner.Outcome.DOWNGRADED
-            )
+            self.tracker.settle(prompt_id, lingers=result.outcome is banner.Outcome.DOWNGRADED)
             self.view = self.tracker.update(self.snapshot)
             self.glib.timeout_add(int(banner.NOTE_SECONDS * 1000) + 100, self._expire)
         self._render()
@@ -484,7 +493,19 @@ class _Banner:
         confirm = dialog.add_button("Confirm", gtk.ResponseType.OK)
         lines = [f"Command: {row.command}", f"Template: {row.template}", "→ T2"]
         agent_id = row.label_args[0]
-        if decision == banner.APPROVE_GLOBAL:
+        if decision == banner.APPROVE_SCRIPT:
+            lines.append(
+                "Runs now, and auto-runs for every agent while the template, the script's "
+                "path(s) and content stay the same (no expiry; revoke with "
+                "shell_revoke_script_approval)"
+            )
+            lines.append(
+                "Bound: script path(s) + content + argument template. NOT bound: values the "
+                "template collapses (numbers, paths -> placeholders) and files the script "
+                "sources. Commands with env assignments or env/exec wrappers are refused. "
+                "Denying or re-deciding this prompt later revokes the rule."
+            )
+        elif decision == banner.APPROVE_GLOBAL:
             lines.append("Applies in every project and to every agent")
         elif isinstance(agent_id, str) and agent_id:
             lines.append(f"Agent: {clean(agent_id, banner.DETAIL_LIMIT)}")
@@ -520,7 +541,12 @@ class _Banner:
         self.dialog_id = ""
         self.dialog_confirm = self.dialog_note = None
         row = self._current_row(prompt_id)
-        if confirmed and row is not None and row.id not in self.busy and self._reusable(row):
+        if (
+            confirmed
+            and row is not None
+            and row.id not in self.busy
+            and self._allowed(row, decision)
+        ):
             self._start(prompt_id, decision)
 
     def _sync_dialog(self, ids: set[str], view: banner.BannerView) -> None:
@@ -688,6 +714,8 @@ class _Banner:
             button.set_sensitive(not locked and not blocked)
             button.set_label("…" if busy else BUTTON_LABELS[decision])
             button.set_tooltip_text(row.reuse_block_reason if blocked else None)
+            if decision == banner.APPROVE_SCRIPT:  # only offered for a pinned script (#153)
+                button.set_visible(row.script_pinned)
 
     def _render_more(self, view: banner.BannerView) -> None:
         # "+N more" lives on the last slot, which _render keeps visible whenever N > 0

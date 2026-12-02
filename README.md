@@ -434,6 +434,7 @@ is stored on the prompt (`pending_prompts.script_sha256`, paths in `script_paths
 approved run re-hashes before executing; a change, a missing file or a newly created
 file burns the approval and issues a fresh prompt. Such commands are never promotable:
 `approve_template`, `approve_template_global` and `approve_verb` degrade to one-shot.
+For a reusable approval bound to the script's content, see `approve_script` below.
 
 - **Best effort, fails closed.** This is static analysis of the command text, not a
   sandbox. Anything it cannot resolve to a literal file (variables, globs, `~user`,
@@ -606,6 +607,89 @@ file burns the approval and issues a fresh prompt. Such commands are never promo
 - Per command at most 32 files / 64 MiB are hashed; only regular files are hashed
   (directories, FIFOs and devices are unreadable and refused at approval time).
 
+## Persistent script approvals: `approve_script` (#153)
+
+`approve_once` binds one run to the script's sha256. `approve_script` makes that binding
+reusable: `shell_approve_pending(decision="approve_script")` runs the prompt once (exactly
+like `approve_once`, so the waiting agent proceeds) **and** stores a rule in
+`script_approvals`. A later run auto-executes (as `AUTO_CAPPED`, tier 2) when both parts of
+its key match:
+
+- **Key:** the prompt's normalized template plus the content pin of the script file(s)
+  the command runs: the `{realpath: sha256}` map, which must equal the stored
+  `script_paths` **exactly** (the combined `pin_sha256` is kept for indexing and display).
+  The same content at another path, or the same `./x.sh` run from another cwd (another
+  realpath), never matches. Different arguments or flags give a different template and
+  prompt again; changed script content or another script path prompts again, and the
+  prompt's `why` says "script changed since approval" (`approval_rule_outcome =
+  script_changed` in `shell_audit`). Approving the new content adds a second rule.
+- **What is bound, and what is not.** Bound: the script path(s) (realpath) + their
+  content (sha256) + the argument template. **Not bound:** values the template collapses
+  (numbers, paths and similar arguments are replaced by placeholders, so `./x.sh 1` and
+  `./x.sh 2` share a rule) and files the script itself sources or runs (see Known limits).
+- **Environment.** A command with any env-assignment prefix on any segment
+  (`FOO=1 ./x.sh`, `PATH=/tmp/x:$PATH stale-artifacts.sh`, `PATH=...; tool`) or an
+  `env`/`exec`/`command`/`sudo`-style head or builtin that changes the environment or
+  command resolution (`export`, `hash`, `alias`, ...) can change which file runs while the
+  template stays the same. The check fails closed: a wrapper chain that is not fully seen
+  through to a plain command (`flock -c '...'`, `xargs`, `find -exec`, `parallel`, `eval`,
+  `watch`, `bash -c`/any interpreter `-c`) is refused as well. Sourced env files are pinned
+  only when sourced directly in the command. Such commands are never script-approvable
+  (HTTP 400) and are never matched against existing rules.
+- **Scope:** global, every agent (no agent id is stored), every cwd in which the command
+  yields the same template and resolves to the same file(s).
+- **Expiry:** none. A rule stays valid until the content changes or it is revoked.
+- **Bare and user-tool-dir heads.** A command such as `stale-artifacts.sh` (a bare name,
+  or a path inside a trusted bin dir) emits no script reference for `approve_once`. For
+  `approve_script` only, the head is resolved the way the spawned shell resolves it (the
+  executor's child `PATH`) and pinned if the file is in one of the configured user tool
+  dirs (`SHELL_RUNNER_EXTRA_PATH`, default `~/.pixi/bin`, `~/.local/bin`, `~/.cargo/bin`)
+  and its realpath is a regular file outside `/usr`, `/bin`, `/sbin` and `/lib*`. System
+  binaries (`ls`, `curl`, a `~/.local/bin` symlink to `/usr/bin/...`) and the server's own
+  environment are never script-approvable. The `approve_once` pin and the classification
+  are unchanged.
+- **Refused, never downgraded** (HTTP 400, nothing recorded): a command with nothing to pin,
+  an unpinnable or unreadable script (the #95 guard answers 403), `detach=true`,
+  path-guarded (redirect outside the cwd, broad search), non-durable (#98 env loaders) or
+  sentinel (#117) commands, a command the current catalog denies, and a script whose
+  content changed between the prompt and the decision ("script changed").
+- **What it never lifts:** deny (T0, user `[[deny]]` rules, protected paths), path-guarded
+  commands, detached runs and the agent cap (an agent capped below `AUTO_CAPPED` still
+  gets a prompt). The rule is looked up only after those checks; the template is queried
+  first and the command is hashed only when a rule exists for it. The pin is re-checked
+  right before dispatch, as for `approve_once`; a change in between means no run and a
+  prompt. The run is recorded in `shell_calls` with `approval_rule_kind = script` and the
+  rule id.
+- **List and revoke:** `shell_list_script_approvals` (HTTP `POST /script_approvals`,
+  `include_revoked` optional) returns `id`, `template`, `paths`, a short `sha256`,
+  `created_at`, `approved_by`, `source_prompt_id`, `revoked_at`. Like `POST /pending`,
+  the list endpoint is **unauthenticated** (keep the server bound to `127.0.0.1`).
+  `shell_revoke_script_approval(id, approver_agent_id)` (HTTP
+  `POST /script_approvals/revoke`) needs a primary approver like `shell_approve_pending`;
+  the revocation is recorded in `rule_revocations` (`rule_kind = script`,
+  `cause = revoked`) and shows in `shell_audit mode=revocations`. **Denying or
+  re-deciding the source prompt** (any later decision on it) **revokes its rule**; a
+  re-approval of the same key replaces the older row (`cause = replaced`). Revoked rows
+  are kept, with `revoked_at` set.
+- **Banner:** the "Script" action (after a confirmation dialog that states what is and
+  is not bound) appears only on prompts with a usable script pin (`script_pinned` in
+  `shell_get_pending`).
+- **Known limits.** Only the files the command names are bound: files a script itself
+  sources, `exec`s or runs are **not** pinned, so an unchanged script that calls a changed
+  helper still auto-executes. The approver identity is self-reported
+  ([#29](https://github.com/Claire-s-Monster/shell-runner/issues/29)). The residual
+  TOCTOU window of #95 applies.
+- **Migration.** Older databases gain the `script_approvals` table and the
+  `pending_prompts.script_approval_sha256` column at startup. Since SQLite cannot alter a
+  CHECK constraint, an older `rule_revocations` table is rebuilt once with the new rule
+  kind and causes (rows, ids and the AUTOINCREMENT sequence are kept, so ids are never
+  reused).
+- **Rollback is unsafe** once the new rows exist. After deploying this version, do not
+  roll back to an older server once any `rule_revocations` row has `rule_kind = 'script'`
+  or `cause = 'revoked'`: the older server's schema and code do not know these values
+  (its CHECK constraints reject them and its audit queries misreport them), and it
+  ignores `script_approvals` entirely.
+
 ## Audit trail: approver columns, retention, `shell_audit`
 
 **Approver columns.** Every approve *and* deny decision stores the supplied
@@ -647,11 +731,11 @@ the tool after the server is updated.
 | `since` / `until` | ISO-8601 or relative (`30m`, `24h`, `7d`, `2w`) |
 | `decision` | exact match, e.g. `executed`, `denied`, `prompt_required`; ignored with a note in `revocations` mode |
 | `flagged_only` | only flagged calls; needs a `flagged` column, otherwise ignored with a note in `notes`; ignored with a note in `revocations` mode |
-| `approval_rule_kind` / `approval_rule_outcome` | exact match on the rule columns below (`template`, `template_global`, `verb`; `honoured`, `manifest_not_approved`); `rows` and `summary` modes |
+| `approval_rule_kind` / `approval_rule_outcome` | exact match on the rule columns below (`template`, `template_global`, `verb`, `script`; `honoured`, `manifest_not_approved`, `script_changed`); `rows` and `summary` modes |
 | `mode` | `rows` (default), `summary`, `revocations` or `decisions` |
 | `prompt_id` | `revocations` and `decisions` modes; ignored with a note in other modes |
-| `rule_kind` / `cause` | `revocations` mode only; `rule_kind` is `template`, `template_global` or `verb`; `cause` is `deny`, `approve_once`, `approve_template`, `approve_template_global`, `approve_verb` or `replaced`; ignored with a note in other modes |
-| `approver_agent_id` / `effective_decision` | `decisions` mode only (exact match); `effective_decision` is one of the five decisions (`deny`, `approve_once`, `approve_template`, `approve_template_global`, `approve_verb`); ignored with a note in other modes |
+| `rule_kind` / `cause` | `revocations` mode only; `rule_kind` is `template`, `template_global`, `verb` or `script`; `cause` is `deny`, `approve_once`, `approve_template`, `approve_template_global`, `approve_verb`, `approve_script`, `replaced` or `revoked` (rows migrated from a pre-release table without a cause column carry `unknown`); ignored with a note in other modes |
+| `approver_agent_id` / `effective_decision` | `decisions` mode only (exact match); `effective_decision` is one of the six decisions (`deny`, `approve_once`, `approve_template`, `approve_template_global`, `approve_verb`, `approve_script`); ignored with a note in other modes |
 | `limit` | default 100, capped at 1000 (rows, agents in summary mode, or revocations) |
 
 `rows` returns `ts, agent_id, cwd, raw_cmd, command_tier, final_tier, decision,

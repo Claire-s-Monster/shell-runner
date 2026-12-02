@@ -38,6 +38,7 @@ WRITE_METHODS = frozenset(
         "update_job_status",
         "cleanup_old_jobs",
         "cleanup_old_shell_calls",
+        "revoke_script_approval",
     }
 )
 

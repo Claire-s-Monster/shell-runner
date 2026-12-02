@@ -1402,6 +1402,44 @@ def test_only_applied_downgraded_and_gone_settle_a_row() -> None:
     assert O.ERROR not in banner.SETTLING_OUTCOMES
 
 
+# --- approve_script (issue #153) ---------------------------------------------------------
+
+
+def test_script_request_has_its_reason_and_no_promotion_tier() -> None:
+    body = banner.build_request("p1", banner.APPROVE_SCRIPT)
+    assert body["decision"] == "approve_script"
+    assert body["reason"] == "banner:script"
+    assert "promote_to_tier" not in body
+
+
+@pytest.mark.parametrize(
+    ("extra", "pinned"),
+    [
+        ({"script_pinned": True}, True),
+        ({"script_pinned": False}, False),
+        ({}, False),
+        ({"script_pinned": "yes"}, False),  # only a JSON true counts
+        ({"script_pinned": True, "detach": True}, False),
+    ],
+)
+def test_rows_carry_the_script_pin_flag(extra: dict[str, Any], pinned: bool) -> None:
+    [row] = banner.ordered_rows([{**prompt("p1"), **extra}])
+    assert row.script_pinned is pinned
+
+
+def test_an_applied_script_approval_is_applied() -> None:
+    raw = json.dumps({"applied": True, "script_approval_id": 3}).encode()
+    assert banner.classify(banner.APPROVE_SCRIPT, 200, raw).outcome is O.APPLIED
+
+
+def test_a_refused_script_approval_keeps_the_row_actionable() -> None:
+    raw = json.dumps({"detail": "approve_script refused: script changed"}).encode()
+    result = banner.classify(banner.APPROVE_SCRIPT, 400, raw)
+    assert result.outcome is O.ERROR
+    assert result.outcome not in banner.SETTLING_OUTCOMES
+    assert "script changed" in (result.detail or "")
+
+
 # --- module guards ---------------------------------------------------------------------
 
 

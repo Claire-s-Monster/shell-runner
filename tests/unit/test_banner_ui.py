@@ -1375,6 +1375,7 @@ def test_the_widgets_carry_their_style_classes(monkeypatch: pytest.MonkeyPatch) 
         banner.DENY: {"banner-deny"},
         banner.APPROVE_TEMPLATE: {"banner-templ"},
         banner.APPROVE_GLOBAL: {"banner-glob"},
+        banner.APPROVE_SCRIPT: {"banner-script"},
     }
     assert "banner-more" in ban.slots[-1].more.classes
     assert ban.slots[0].more is None
@@ -1637,7 +1638,9 @@ def test_a_second_click_on_a_busy_row_sends_nothing(monkeypatch: pytest.MonkeyPa
 def test_settling_outcomes_settle_the_row_and_clear_busy(
     monkeypatch: pytest.MonkeyPatch, outcome: banner.Outcome
 ) -> None:
-    ban, _dialogs = _live(monkeypatch, _prompt("p1"), _prompt("p2"))  # p2 keeps p1 a lingering ghost
+    ban, _dialogs = _live(
+        monkeypatch, _prompt("p1"), _prompt("p2")
+    )  # p2 keeps p1 a lingering ghost
     _fake_approve(monkeypatch, banner.ApproveResult(outcome, "scope"))
     _click(ban, 0, banner.APPROVE_ONCE)
     _drain_one(ban)
@@ -1889,3 +1892,68 @@ def test_the_dialog_confirm_follows_reachability(monkeypatch: pytest.MonkeyPatch
     assert ban.dialog_confirm.sensitive
     assert ban.dialog_note.text == ""
     assert ban.glib.timeouts == {}
+
+
+# --- approve_script (issue #153) ---------------------------------------------------------
+
+
+def _pinned(prompt_id: str) -> dict[str, Any]:
+    return {**_prompt(prompt_id), "script_pinned": True}
+
+
+def test_the_script_action_shows_only_for_pinned_prompts(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _pinned("p1"), _prompt("p2"))
+    pinned, plain = ban.slots[0].buttons, ban.slots[1].buttons
+    assert pinned[banner.APPROVE_SCRIPT].visible
+    assert pinned[banner.APPROVE_SCRIPT].sensitive
+    assert pinned[banner.APPROVE_SCRIPT].label == "Script"
+    assert not plain[banner.APPROVE_SCRIPT].visible
+    # the other actions and their layout are unchanged
+    for decision in (banner.APPROVE_ONCE, banner.DENY, *banner.TEMPLATE_DECISIONS):
+        assert plain[decision].sensitive
+
+
+def test_the_script_action_follows_the_row_when_a_slot_is_reused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _pinned("p1"))
+    button = ban.slots[0].buttons[banner.APPROVE_SCRIPT]
+    assert button.visible
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p2"),), status="ok"))
+    assert not button.visible
+
+
+def test_confirming_the_script_dialog_sends_approve_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _pinned("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_SCRIPT)
+    texts = dialogs[0].texts()
+    assert texts[:2] == ["Command: echo p1", "Template: echo *"]
+    assert any("every agent" in text and "content" in text for text in texts)
+    dialogs[0].response(ban.gtk.ResponseType.OK)
+    _drain_one(ban)
+    assert [(c[1], c[2]) for c in calls] == [("p1", banner.APPROVE_SCRIPT)]
+
+
+def test_a_click_on_the_script_action_of_an_unpinned_row_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_SCRIPT)  # hidden, but a stray signal must still be ignored
+    assert dialogs == []
+    assert calls == []
+    assert ban.busy == set()
+
+
+def test_a_script_confirm_after_the_pin_went_away_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _pinned("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.APPROVE_SCRIPT)
+    ban.view = _full_view(_row("p1"))  # the row no longer carries a script pin
+    dialogs[0].response(ban.gtk.ResponseType.OK)
+    assert calls == []

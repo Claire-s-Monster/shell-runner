@@ -108,6 +108,26 @@ def test_file_sha256_hashes_the_object_that_was_checked(
     victim.write_bytes(b"original")
     _swap_after_fstat(monkeypatch, victim)
     digest = script_pin._file_sha256(str(victim), [1 << 20])
+    # Unlinking the open inode bumps its ctime (nlink change). If the coarse kernel clock ticked
+    # since the write, the stat key differs and the hash fails closed to UNREADABLE; otherwise the
+    # original is hashed. Both are correct; the swapped FIFO's content must never be the result.
+    assert digest in (hashlib.sha256(b"original").hexdigest(), script_pin.UNREADABLE)
+
+
+def test_file_sha256_hashes_the_checked_object_when_ctime_is_stable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    victim = tmp_path / "v"
+    victim.write_bytes(b"original")
+    monkeypatch.setattr(
+        script_pin,
+        "_stat_key",
+        lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns),
+    )
+    _swap_after_fstat(monkeypatch, victim)
+    digest = script_pin._file_sha256(str(victim), [1 << 20])
     assert digest == hashlib.sha256(b"original").hexdigest()
 
 

@@ -149,12 +149,25 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "approve_template",
                         "approve_template_global",
                         "approve_verb",
+                        "approve_script",
                         "deny",
                     ],
                     "description": (
                         "approve_verb promotes the command's VERB for the current cwd "
                         "subtree + agent to the given tier (poll-free auto-exec for later "
-                        "variants of that verb in that directory)."
+                        "variants of that verb in that directory). approve_script (issue "
+                        "#153) runs the prompt once AND stores a persistent, global rule "
+                        "keyed on the normalized template plus the realpath(s) and sha256 "
+                        "of the script file(s) it runs: later identical-template runs of "
+                        "the same unchanged file(s) auto-execute for every agent; changed "
+                        "content, another path or other arguments prompt again. NOT bound: "
+                        "values the template collapses (numbers, paths -> placeholders) "
+                        "and files the script sources. Refused (error, never downgraded) "
+                        "when the command runs no pinnable script file, or has an env "
+                        "assignment prefix (FOO=1 ./x.sh, PATH=...) or an env/exec/sudo-"
+                        "style wrapper. Denying or re-deciding the source prompt revokes "
+                        "the rule. List/revoke with shell_list_script_approvals / "
+                        "shell_revoke_script_approval."
                     ),
                 },
                 "promote_to_tier": {"type": ["integer", "null"]},
@@ -222,8 +235,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "previous_decision, prompt_state (live|consumed|expired|missing), prompt_updated, "
             "revoked_rules; there since/until/prompt_id/approver_agent_id/effective_decision "
             "filter and all other filters are ignored with a note. mode='revocations' lists, "
-            "newest first (commit order), the reusable rules (template, template_global, verb) "
-            "removed when a prompt was denied, re-decided or its rule replaced by a newer one: "
+            "newest first (commit order), the reusable rules (template, template_global, verb, "
+            "script) removed when a prompt was denied, re-decided, its rule replaced by a newer "
+            "one, or a script approval revoked (cause 'revoked'): "
             "ts, prompt_id, approver_agent_id, rule_kind, rule_id, rule_text, rule_agent_id, "
             "cwd_prefix, reason, cause (the decision, or 'replaced'), rule_prompt_id (the prompt "
             "that created the rule); there agent_id/agent_id_prefix match the approver or the "
@@ -264,13 +278,16 @@ TOOLS: dict[str, dict[str, Any]] = {
                 },
                 "approval_rule_kind": {
                     "type": ["string", "null"],
-                    "enum": ["template", "template_global", "verb", None],
+                    "enum": ["template", "template_global", "verb", "script", None],
                     "description": "Only calls promoted by this kind of reusable rule",
                 },
                 "approval_rule_outcome": {
                     "type": ["string", "null"],
-                    "enum": ["honoured", "manifest_not_approved", None],
-                    "description": "Only calls whose matching rule was honoured / manifest-blocked",
+                    "enum": ["honoured", "manifest_not_approved", "script_changed", None],
+                    "description": (
+                        "Only calls whose matching rule was honoured / manifest-blocked / "
+                        "an approve_script rule whose script content changed"
+                    ),
                 },
                 "mode": {
                     "type": "string",
@@ -293,13 +310,14 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "approve_template",
                         "approve_template_global",
                         "approve_verb",
+                        "approve_script",
                         None,
                     ],
                     "description": "mode=decisions only: decision actually applied",
                 },
                 "rule_kind": {
                     "type": ["string", "null"],
-                    "enum": ["template", "template_global", "verb", None],
+                    "enum": ["template", "template_global", "verb", "script", None],
                     "description": "mode=revocations only: kind of revoked rule",
                 },
                 "cause": {
@@ -310,7 +328,10 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "approve_template",
                         "approve_template_global",
                         "approve_verb",
+                        "approve_script",
                         "replaced",
+                        "revoked",
+                        "unknown",
                         None,
                     ],
                     "description": "mode=revocations only: decision that caused the revocation",
@@ -322,6 +343,48 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "maximum": 1000,
                     "description": "Max rows (rows mode) or agents (summary mode); capped at 1000",
                 },
+            },
+        },
+    },
+    "shell_list_script_approvals": {
+        "description": (
+            "Read-only list of approve_script rules (issue #153), newest first: id, template, "
+            "paths (realpaths of the pinned script files), sha256 (short pin digest), "
+            "created_at, approved_by (self-asserted, issue #29), source_prompt_id and "
+            "revoked_at. A rule is global (every agent) and never expires: it auto-executes "
+            "a command whose normalized template matches and whose script realpath(s) and "
+            "content are exactly the pinned ones. Revoked rules are listed only with "
+            "include_revoked=true. Like /pending, the underlying endpoint is unauthenticated."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "include_revoked": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also list revoked rules",
+                },
+            },
+        },
+    },
+    "shell_revoke_script_approval": {
+        "description": (
+            "Revoke one approve_script rule by id (from shell_list_script_approvals); the "
+            "next run of that command prompts again. Recorded in shell_audit "
+            "mode='revocations' (rule_kind='script', cause='revoked'). PRIMARY SESSION ONLY: "
+            "approver_agent_id is REQUIRED and must be a primary identity (self-asserted, "
+            "issue #29)."
+        ),
+        "schema": {
+            "type": "object",
+            "required": ["id", "approver_agent_id"],
+            "properties": {
+                "id": {"type": "integer", "description": "script approval id"},
+                "approver_agent_id": {
+                    "type": "string",
+                    "description": "REQUIRED. 'primary' or 'primary-session-<id>'",
+                },
+                "reason": {"type": ["string", "null"]},
             },
         },
     },

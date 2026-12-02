@@ -42,6 +42,24 @@ class PromotionRule:
 
 
 @dataclass(frozen=True)
+class ScriptApprovalRule:
+    """The script_approvals row an approve_script decision creates (issue #153).
+
+    The template is the prompt's own; pin_sha256 / script_paths (JSON {realpath: sha256})
+    come from script_pin.approval_pin computed when the decision was made.
+    """
+
+    pin_sha256: str
+    script_paths: str
+    approved_by: str | None = None
+    # When check_prior is set, decide_prompt refuses (PromptChangedError) unless the
+    # prompt's current approve_decision still equals prior_decision, the value the
+    # approver's pin validation read (a concurrent decision must not be overwritten).
+    prior_decision: str | None = None
+    check_prior: bool = False
+
+
+@dataclass(frozen=True)
 class RuleMatch:
     """Outcome of a rule lookup: the tier of the honoured rows (None if none), and whether
     a rule matched the command but was not honoured because the runner manifest differs
@@ -127,6 +145,7 @@ class PromptDecision:
     # False when the prompt row was left untouched (missing, or closed + deny; issue #96)
     prompt_updated: bool = True
     prompt_state: str = "live"  # 'live' | 'consumed' | 'expired' | 'missing'
+    script_approval_id: int | None = None  # script_approvals row of an approve_script (#153)
 
 
 @dataclass(frozen=True)
@@ -138,6 +157,16 @@ class _DecisionHistory:
     reason: str | None
     requested_decision: str
     effective_decision: str
+
+
+class PromptChangedError(Exception):
+    """An approve_script was refused: the prompt was decided by someone else after the
+    approver's validation read it (issue #153)."""
+
+    def __init__(self, prompt_id: str, current: str | None) -> None:
+        super().__init__(f"prompt {prompt_id} changed to {current!r} since it was read")
+        self.prompt_id = prompt_id
+        self.current = current
 
 
 class PromptClosedError(Exception):
@@ -270,29 +299,67 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_verb_approvals_unique
 
 CREATE INDEX IF NOT EXISTS idx_verb_approvals_verb ON verb_approvals(verb);
 
--- issue #100: one row per reusable rule removed by a decision on a prompt.
--- Never purged by retention: it is the record of why a rule stopped applying.
-CREATE TABLE IF NOT EXISTS rule_revocations (
+-- issue #153: approve_script rules. Global (no agent), no expiry: a row applies while the
+-- command's template matches and the {realpath: sha256} map of the script(s) it runs equals
+-- script_paths exactly. Revoked rows are kept (revoked_at set) as the record of the approval.
+CREATE TABLE IF NOT EXISTS script_approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    template TEXT NOT NULL,
+    pin_sha256 TEXT NOT NULL,
+    script_paths TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    approved_by TEXT,
+    source_prompt_id TEXT,
+    revoked_at TEXT
+);
+
+DROP INDEX IF EXISTS idx_script_approvals_active;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_script_approvals_active_key
+    ON script_approvals(template, pin_sha256, script_paths) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_script_approvals_template ON script_approvals(template);
+CREATE INDEX IF NOT EXISTS idx_script_approvals_prompt ON script_approvals(source_prompt_id);
+"""
+
+# issue #100: one row per reusable rule removed by a decision on a prompt.
+# Never purged by retention: it is the record of why a rule stopped applying.
+# Kept separate so _migrate_rule_revocations can rebuild an older table whose CHECK
+# constraints predate a new rule kind or cause (issue #153).
+_RULE_REVOCATIONS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS {name} (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     revoked_at TEXT NOT NULL,
     prompt_id TEXT NOT NULL,
     approver_agent_id TEXT,
-    rule_kind TEXT NOT NULL CHECK(rule_kind IN ('template','template_global','verb')),
+    rule_kind TEXT NOT NULL CHECK(rule_kind IN ('template','template_global','verb','script')),
     rule_id INTEGER NOT NULL,
     rule_text TEXT NOT NULL,
     rule_agent_id TEXT,
     cwd_prefix TEXT,
     reason TEXT,
-    -- decision that triggered the revocation, or 'replaced' when a newer rule
-    -- with the same unique key displaced it
+    -- decision that triggered the revocation, 'replaced' when a newer rule with the same
+    -- unique key displaced it, or 'revoked' for shell_revoke_script_approval (#153).
+    -- 'unknown': a row migrated from a pre-release table that had no cause column.
     cause TEXT NOT NULL CHECK(cause IN ('deny','approve_once','approve_template',
-        'approve_template_global','approve_verb','replaced')),
+        'approve_template_global','approve_verb','approve_script','replaced','revoked',
+        'unknown')),
     -- prompt that originally created the rule (differs from prompt_id if replaced)
     rule_prompt_id TEXT
 );
+"""
+_RULE_REVOCATIONS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_rule_revocations_revoked_at ON rule_revocations(revoked_at)",
+    "CREATE INDEX IF NOT EXISTS idx_rule_revocations_prompt ON rule_revocations(prompt_id)",
+)
+# Marker of the current CHECK constraints: an older table lacks it and is rebuilt.
+_RULE_REVOCATIONS_MARKER = "'approve_script'"
 
-CREATE INDEX IF NOT EXISTS idx_rule_revocations_revoked_at ON rule_revocations(revoked_at);
-CREATE INDEX IF NOT EXISTS idx_rule_revocations_prompt ON rule_revocations(prompt_id);
+_SCHEMA_SQL += (
+    _RULE_REVOCATIONS_TABLE_SQL.format(name="rule_revocations")
+    + ";\n".join(_RULE_REVOCATIONS_INDEX_SQL)
+    + ";\n"
+)
+
+_SCHEMA_SQL += """
 
 -- issue #96: append-only history of every applied decision on a prompt.
 -- Never purged by retention (pending_prompts keeps only the latest decision).
@@ -318,9 +385,17 @@ CREATE INDEX IF NOT EXISTS idx_prompt_decisions_decided_at ON prompt_decisions(d
 # extension when a prompt is re-decided (issue #96).
 DEFAULT_PROMPT_TTL_S = 300
 ApprovalDecision = Literal[
-    "deny", "approve_once", "approve_template", "approve_template_global", "approve_verb"
+    "deny",
+    "approve_once",
+    "approve_template",
+    "approve_template_global",
+    "approve_verb",
+    "approve_script",
 ]
 _VALID_DECISIONS = frozenset(get_args(ApprovalDecision))
+# Decisions that let the prompt's own command run once (token, or a token-less re-submit).
+# approve_script (issue #153) also stores a script_approvals row.
+_ONE_RUN_DECISIONS = ("approve_once", "approve_script")
 
 # approve_once durability TTL (issue #26 P2 Part B): an approve_once approval
 # must survive the subagent that generated the pending prompt so a token-less
@@ -337,7 +412,7 @@ _REATTACH_SQL = """
     SELECT id FROM pending_prompts
     WHERE agent_id = ? AND raw_cmd = ? AND cwd = ? AND detach = ?
       AND approve_decision IS NULL AND consumed_at IS NULL AND expires_at >= ?
-      AND script_sha256 IS ? AND script_paths IS ?
+      AND script_sha256 IS ? AND script_paths IS ? AND script_approval_sha256 IS ?
       AND normalized_template = ? AND command_tier = ?
       AND decision_path_json IS ? AND matched_rule_category IS ?
     ORDER BY created_at DESC, rowid DESC
@@ -369,6 +444,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("shell_calls", "approval_rule_id", "INTEGER"),
     ("shell_calls", "approval_rule_text", "TEXT"),
     ("shell_calls", "approval_rule_outcome", "TEXT"),
+    # issue #153: the approve_script pin (script_pin.approval_pin; NULL = nothing to pin)
+    ("pending_prompts", "script_approval_sha256", "TEXT"),
 )
 
 JOB_KINDS = frozenset({"process", "monitor", "unit"})
@@ -546,6 +623,142 @@ class Persistence:
                     # Only on the migration that adds the column: before it, a
                     # pid-less job was necessarily a shell_monitor task.
                     conn.execute("UPDATE jobs SET kind = 'monitor' WHERE pid IS NULL")
+        Persistence._migrate_rule_revocations(conn)
+
+    @staticmethod
+    def _migrate_rule_revocations(conn: sqlite3.Connection) -> None:
+        """Rebuild a rule_revocations table whose CHECK constraints predate issue #153.
+
+        SQLite cannot alter a CHECK constraint, so an older table (no 'script' rule kind,
+        no 'approve_script'/'revoked' cause) is copied into a table with the current
+        definition, in one transaction, keeping every row and id and the AUTOINCREMENT
+        sequence (sqlite_sequence), so an id is never reused. Idempotent: a table
+        that already has the current constraints is left alone. A pre-release table
+        without the cause column gets cause 'unknown' for its rows (rule_prompt_id NULL).
+        """
+        # Cheap unlocked pre-check: the common case (already current) takes no write lock.
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rule_revocations'"
+        ).fetchone()
+        if row is None or _RULE_REVOCATIONS_MARKER in row["sql"]:
+            return
+        # The connection must be in autocommit mode (isolation_level=None): with the
+        # default legacy mode pysqlite implicitly COMMITs before DDL, which would split
+        # this transaction. Fail closed rather than migrate non-atomically.
+        if conn.isolation_level is not None:
+            raise RuntimeError("rule_revocations migration requires isolation_level=None")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rebuilt = Persistence._rebuild_rule_revocations_locked(conn)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        conn.execute("COMMIT")
+        if rebuilt:
+            logger.info("rebuilt rule_revocations with the issue #153 rule kinds and causes")
+
+    @staticmethod
+    def _rebuild_rule_revocations_locked(conn: sqlite3.Connection) -> bool:
+        """Body of the migration; runs inside the caller's BEGIN IMMEDIATE transaction."""
+        # Double-checked: another process may have migrated between the unlocked
+        # pre-check and acquiring the write lock. Re-reading the schema here makes
+        # that migrator a no-op instead of re-copying the (already current) table with
+        # a column variant derived from stale information, which would overwrite
+        # cause/rule_prompt_id with 'unknown'/NULL.
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rule_revocations'"
+        ).fetchone()
+        if row is None or _RULE_REVOCATIONS_MARKER in row["sql"]:
+            return False
+        existing = {r["name"] for r in conn.execute("PRAGMA table_info(rule_revocations)")}
+        variant = ("cause" in existing, "rule_prompt_id" in existing)
+        seq = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'rule_revocations'"
+        ).fetchone()
+        # A leftover table from an earlier interrupted attempt is never trusted or reused.
+        conn.execute("DROP TABLE IF EXISTS rule_revocations_new")
+        # Literal SQL at every execute site (static analysers flag non-literal arguments).
+        conn.execute(
+            """
+            CREATE TABLE rule_revocations_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                revoked_at TEXT NOT NULL,
+                prompt_id TEXT NOT NULL,
+                approver_agent_id TEXT,
+                rule_kind TEXT NOT NULL
+                    CHECK(rule_kind IN ('template','template_global','verb','script')),
+                rule_id INTEGER NOT NULL,
+                rule_text TEXT NOT NULL,
+                rule_agent_id TEXT,
+                cwd_prefix TEXT,
+                reason TEXT,
+                cause TEXT NOT NULL CHECK(cause IN ('deny','approve_once','approve_template',
+                    'approve_template_global','approve_verb','approve_script','replaced',
+                    'revoked','unknown')),
+                rule_prompt_id TEXT
+            )
+            """
+        )
+        # A table lacking `cause` gets 'unknown'; a missing `rule_prompt_id` becomes NULL.
+        if variant == (True, True):
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id FROM rule_revocations"
+            )
+        elif variant == (True, False):
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "NULL FROM rule_revocations"
+            )
+        elif variant == (False, True):
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, 'unknown', "
+                "rule_prompt_id FROM rule_revocations"
+            )
+        else:
+            conn.execute(
+                "INSERT INTO rule_revocations_new (id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, cause, "
+                "rule_prompt_id) SELECT id, revoked_at, prompt_id, approver_agent_id, "
+                "rule_kind, rule_id, rule_text, rule_agent_id, cwd_prefix, reason, 'unknown', "
+                "NULL FROM rule_revocations"
+            )
+        # Verify the copy before the swap; a mismatch aborts (the caller rolls back).
+        src = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM rule_revocations").fetchone()
+        dst = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM rule_revocations_new"
+        ).fetchone()
+        if tuple(src) != tuple(dst):
+            raise RuntimeError(
+                f"rule_revocations migration copy mismatch (rows, max id): "
+                f"source {tuple(src)} != copy {tuple(dst)}; rolled back"
+            )
+        conn.execute("DROP TABLE rule_revocations")
+        conn.execute("ALTER TABLE rule_revocations_new RENAME TO rule_revocations")
+        if seq is not None:
+            # Keep the AUTOINCREMENT high-water mark: ids of deleted rows are never reused.
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'rule_revocations'",
+                (seq["seq"],),
+            )
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq) SELECT 'rule_revocations', ? "
+                "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'rule_revocations')",
+                (seq["seq"],),
+            )
+        for statement in _RULE_REVOCATIONS_INDEX_SQL:
+            conn.execute(statement)
+        return True
 
     @contextmanager
     def _conn(self) -> Generator[sqlite3.Connection, None, None]:
@@ -803,8 +1016,10 @@ class Persistence:
         detach: bool = False,
         script_sha256: str | None = None,
         script_paths: str | None = None,
+        script_approval_sha256: str | None = None,
     ) -> str:
-        """Insert a pending prompt; script_sha256/script_paths hold the #95 content pin."""
+        """Insert a pending prompt; script_sha256/script_paths hold the #95 content pin,
+        script_approval_sha256 the pin an approve_script would bind (#153)."""
         prompt_id = str(uuid.uuid4())
         now = datetime.now(UTC)
         expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat()
@@ -814,8 +1029,9 @@ class Persistence:
                 INSERT INTO pending_prompts (
                     id, created_at, expires_at, agent_id, cwd, raw_cmd,
                     normalized_template, command_tier, matched_rule_category,
-                    decision_path_json, detach, script_sha256, script_paths
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    decision_path_json, detach, script_sha256, script_paths,
+                    script_approval_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
@@ -831,6 +1047,7 @@ class Persistence:
                     int(detach),
                     script_sha256,
                     script_paths,
+                    script_approval_sha256,
                 ),
             )
         return prompt_id
@@ -848,6 +1065,7 @@ class Persistence:
         detach: bool = False,
         script_sha256: str | None = None,
         script_paths: str | None = None,
+        script_approval_sha256: str | None = None,
     ) -> tuple[dict, bool]:
         """Reuse an identical open prompt, else insert one (issue #119).
 
@@ -871,6 +1089,7 @@ class Persistence:
                     now,
                     script_sha256,
                     script_paths,
+                    script_approval_sha256,
                     normalized_template,
                     command_tier,
                     json.dumps(decision_path),
@@ -892,6 +1111,7 @@ class Persistence:
                     detach=detach,
                     script_sha256=script_sha256,
                     script_paths=script_paths,
+                    script_approval_sha256=script_approval_sha256,
                 )
             )
             row = conn.execute(
@@ -922,6 +1142,7 @@ class Persistence:
         rule: PromotionRule | None = None,
         reason: str | None = None,
         requested_decision: str | None = None,
+        script_rule: ScriptApprovalRule | None = None,
     ) -> PromptDecision:
         """Atomically record a decision and apply its rule side effects (issue #94).
 
@@ -951,11 +1172,18 @@ class Persistence:
         prompt row that no longer exists still removes its orphaned rules.
         Raises ValueError if ``rule`` does not match ``decision``; approve_*
         with rule=None is allowed (guarded/detach downgrades).
+
+        approve_script (issue #153) requires ``script_rule``: the prompt gets one run
+        (like approve_once, durable TTL included) and a script_approvals row keyed on the
+        prompt's template and the given pin is created; any active row with the same key
+        is revoked as 'replaced'. Revocations also cover the prompt's script approvals.
         """
         for value in (decision, requested_decision):
             if value is not None and value not in _VALID_DECISIONS:
                 raise ValueError(f"unknown decision {value!r}")
         self._validate_rule_for_decision(decision, rule)
+        if (decision == "approve_script") != (script_rule is not None):
+            raise ValueError("approve_script needs a script_rule, and only it may carry one")
         is_approved = decision != "deny"
         token = str(uuid.uuid4()) if is_approved else None
         ctx = RevocationContext(prompt_id, decision, approver_agent_id, reason)
@@ -1005,12 +1233,19 @@ class Persistence:
                     prompt_updated=False,
                     prompt_state=closed_state,
                 )
-            if rule is not None and template_has_sentinel(row["normalized_template"]):
+            if (
+                script_rule is not None
+                and script_rule.check_prior
+                and row["approve_decision"] != script_rule.prior_decision
+            ):
+                raise PromptChangedError(prompt_id, row["approve_decision"])  # rolls back
+            reusable = rule is not None or script_rule is not None
+            if reusable and template_has_sentinel(row["normalized_template"]):
                 raise ValueError(  # rolls back, no write (issue #117)
                     "refusing a reusable rule for a prompt whose template contains a raw "
                     "masking sentinel"
                 )
-            if decision == "approve_once":
+            if decision in _ONE_RUN_DECISIONS:
                 # Durability (issue #26 P2 Part B): extend the TTL well past the
                 # default pending-prompt window so a token-less re-submit
                 # matching (raw_cmd, cwd, agent_id) can still consume this
@@ -1038,7 +1273,7 @@ class Persistence:
                 # TTL: production never passes ttl_seconds and the original expiry
                 # is not stored.
                 new_expires_at = row["expires_at"]
-                if row["approve_decision"] == "approve_once":
+                if row["approve_decision"] in _ONE_RUN_DECISIONS:
                     original = (
                         datetime.fromisoformat(row["created_at"])
                         + timedelta(seconds=DEFAULT_PROMPT_TTL_S)
@@ -1064,6 +1299,17 @@ class Persistence:
                 if rule is not None
                 else None
             )
+            script_id = (
+                self._insert_script_approval(
+                    conn,
+                    template=row["normalized_template"],
+                    rule=script_rule,
+                    source_prompt_id=prompt_id,
+                    audit=ctx,
+                )
+                if script_rule is not None
+                else None
+            )
             self._record_decision(
                 conn, now, history, row["approve_decision"], "live", True, revoked
             )
@@ -1072,7 +1318,9 @@ class Persistence:
             logger.info(
                 "deny of prompt %s revoked %d reusable rule(s) (issue #94)", prompt_id, revoked
             )
-        return PromptDecision(token=token, rule_id=rule_id, revoked_rules=revoked)
+        return PromptDecision(
+            token=token, rule_id=rule_id, revoked_rules=revoked, script_approval_id=script_id
+        )
 
     @staticmethod
     def _record_decision(
@@ -1184,6 +1432,13 @@ class Persistence:
             )
             for r in templates
         ] + [("verb", r["id"], r["verb"], r["agent_id"], r["cwd_prefix"]) for r in verbs]
+        # issue #153: script approvals are revoked (revoked_at), not deleted
+        scripts = conn.execute(
+            "SELECT id, template FROM script_approvals "
+            "WHERE source_prompt_id = ? AND revoked_at IS NULL",
+            (prompt_id,),
+        ).fetchall()
+        audit_rows += [("script", r["id"], r["template"], None, None) for r in scripts]
         for kind, rule_id, text, rule_agent, cwd_prefix in audit_rows:
             Persistence._record_revocation(
                 conn,
@@ -1202,7 +1457,164 @@ class Persistence:
                 f"DELETE FROM {table} WHERE approved_via_prompt_id = ?",  # noqa: S608
                 (prompt_id,),
             ).rowcount
+        n += conn.execute(
+            "UPDATE script_approvals SET revoked_at = ? "
+            "WHERE source_prompt_id = ? AND revoked_at IS NULL",
+            (_now_utc(), prompt_id),
+        ).rowcount
         return n
+
+    @staticmethod
+    def _insert_script_approval(
+        conn: sqlite3.Connection,
+        *,
+        template: str,
+        rule: ScriptApprovalRule,
+        source_prompt_id: str | None,
+        audit: RevocationContext,
+    ) -> int:
+        """Insert a script approval on an already-open transaction (issue #153).
+
+        An active row with the same (template, pin, script paths) is revoked first and
+        recorded in rule_revocations with cause 'replaced'.
+        """
+        old = conn.execute(
+            "SELECT id, source_prompt_id FROM script_approvals "
+            "WHERE template = ? AND pin_sha256 = ? AND script_paths = ? AND revoked_at IS NULL",
+            (template, rule.pin_sha256, rule.script_paths),
+        ).fetchone()
+        now = _now_utc()
+        if old is not None:
+            Persistence._record_revocation(
+                conn,
+                audit,
+                cause="replaced",
+                rule_prompt_id=old["source_prompt_id"],
+                kind="script",
+                rule_id=old["id"],
+                text=template,
+                rule_agent_id=None,
+                cwd_prefix=None,
+            )
+            conn.execute(
+                "UPDATE script_approvals SET revoked_at = ? WHERE id = ?", (now, old["id"])
+            )
+            if old["source_prompt_id"] and old["source_prompt_id"] != source_prompt_id:
+                # the replaced rule's own one-run grant must not outlive it
+                Persistence._deny_script_grant(
+                    conn, old["source_prompt_id"], audit.approver_agent_id, audit.reason
+                )
+        cur = conn.execute(
+            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at, "
+            "approved_by, source_prompt_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (template, rule.pin_sha256, rule.script_paths, now, rule.approved_by, source_prompt_id),
+        )
+        row_id = cur.lastrowid
+        if row_id is None:  # pragma: no cover - a successful INSERT always sets lastrowid
+            raise RuntimeError("INSERT did not produce a rowid")
+        return row_id
+
+    def active_script_approvals(self, template: str) -> list[dict]:
+        """Non-revoked script approvals of `template` (id, pin_sha256, script_paths), newest
+        first; a rule matches only when its script_paths map equals the current pin's.
+
+        The cheap first step of the execution-time lookup (issue #153): the command is
+        only hashed when this returns rows.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, pin_sha256, script_paths FROM script_approvals "
+                "WHERE template = ? AND revoked_at IS NULL ORDER BY id DESC",
+                (template,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_script_approvals(self, *, include_revoked: bool = False) -> list[dict]:
+        """Script approvals, newest first (issue #153); revoked ones only on request."""
+        where = "" if include_revoked else "WHERE revoked_at IS NULL"
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, template, pin_sha256, script_paths, created_at, approved_by, "
+                f"source_prompt_id, revoked_at FROM script_approvals {where} "  # noqa: S608
+                "ORDER BY id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def revoke_script_approval(
+        self, approval_id: int, *, approver_agent_id: str | None, reason: str | None = None
+    ) -> dict | None:
+        """Revoke one active script approval (issue #153); None if unknown or already revoked.
+
+        The revocation is recorded in rule_revocations (rule_kind 'script', cause 'revoked')
+        in the same transaction. prompt_id there is the prompt that created the rule.
+        """
+        with self._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, template, pin_sha256, script_paths, created_at, approved_by, "
+                "source_prompt_id, revoked_at FROM script_approvals "
+                "WHERE id = ? AND revoked_at IS NULL",
+                (approval_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            source = row["source_prompt_id"]
+            self._record_revocation(
+                conn,
+                RevocationContext(source or "", "revoked", approver_agent_id, reason),
+                cause="revoked",
+                rule_prompt_id=source,
+                kind="script",
+                rule_id=row["id"],
+                text=row["template"],
+                rule_agent_id=None,
+                cwd_prefix=None,
+            )
+            now = _now_utc()
+            conn.execute(
+                "UPDATE script_approvals SET revoked_at = ? WHERE id = ?", (now, row["id"])
+            )
+            if source:
+                self._deny_script_grant(conn, source, approver_agent_id, reason)
+            conn.execute("COMMIT")
+        return {**dict(row), "revoked_at": now}
+
+    @staticmethod
+    def _deny_script_grant(
+        conn: sqlite3.Connection, prompt_id: str, approver_agent_id: str | None, reason: str | None
+    ) -> None:
+        """Invalidate a prompt's approve_script grant when its rule is revoked or replaced.
+
+        Only a prompt whose CURRENT decision is approve_script is touched (a newer decision
+        stands). An unconsumed grant becomes a deny; a consumed row is left as it is. Either
+        way a deny is appended to prompt_decisions in the caller's transaction, so the audit
+        matches the prompt row and restore_approval never un-consumes a revoked grant.
+        """
+        row = conn.execute(
+            "SELECT approve_decision, consumed_at FROM pending_prompts WHERE id = ?",
+            (prompt_id,),
+        ).fetchone()
+        if row is None or row["approve_decision"] != "approve_script":
+            return
+        if row["consumed_at"] is None:
+            conn.execute(
+                "UPDATE pending_prompts SET approve_token = NULL, approve_decision = 'deny' "
+                "WHERE id = ?",
+                (prompt_id,),
+            )
+            state, updated = "live", True
+        else:
+            state, updated = "consumed", False
+        Persistence._record_decision(
+            conn,
+            _now_utc(),
+            _DecisionHistory(prompt_id, approver_agent_id, reason, "deny", "deny"),
+            "approve_script",
+            state,
+            updated,
+            1,
+        )
 
     def _apply_rule(
         self,
@@ -1249,7 +1661,7 @@ class Persistence:
                 """
                 SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                        command_tier, matched_rule_category, expires_at, consumed_at,
-                       script_sha256
+                       script_sha256, approve_decision, script_approval_sha256
                 FROM pending_prompts
                 WHERE approve_token = ?
                 """,
@@ -1271,16 +1683,24 @@ class Persistence:
                 (now, token),
             )
             conn.execute("COMMIT")
-            return {
-                "id": row["id"],
-                "raw_cmd": row["raw_cmd"],
-                "agent_id": row["agent_id"],
-                "cwd": row["cwd"],
-                "normalized_template": row["normalized_template"],
-                "command_tier": row["command_tier"],
-                "matched_rule_category": row["matched_rule_category"],
-                "script_sha256": row["script_sha256"],
-            }
+            return self._consumed_row(row)
+
+    @staticmethod
+    def _consumed_row(row: sqlite3.Row) -> dict:
+        """What the server needs from a consumed prompt to run its command."""
+        return {
+            "id": row["id"],
+            "raw_cmd": row["raw_cmd"],
+            "agent_id": row["agent_id"],
+            "cwd": row["cwd"],
+            "normalized_template": row["normalized_template"],
+            "command_tier": row["command_tier"],
+            "matched_rule_category": row["matched_rule_category"],
+            "script_sha256": row["script_sha256"],
+            # issue #153: an approve_script run is rechecked against its own pin
+            "approve_decision": row["approve_decision"],
+            "script_approval_sha256": row["script_approval_sha256"],
+        }
 
     def consume_approval_by_command(
         self, *, raw_cmd: str, cwd: str, agent_id: str, detach: bool = False
@@ -1295,7 +1715,8 @@ class Persistence:
         lets a token-less re-submit consume the approval once even after the
         subagent that generated the pending prompt has exited.
 
-        Issue #92: only approve_once and deny decisions are candidates. The
+        Issue #92: only approve_once and deny decisions are candidates (and
+        approve_script, whose prompt also gets one run, issue #153). The
         newest candidate wins; if it is a deny, nothing is consumed (a newer
         deny supersedes an older unconsumed approve_once). approve_template,
         approve_template_global and approve_verb rows are never consumable
@@ -1308,15 +1729,15 @@ class Persistence:
                 """
                 SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                        command_tier, matched_rule_category, expires_at, consumed_at,
-                       approve_decision, script_sha256
+                       approve_decision, script_sha256, script_approval_sha256
                 FROM pending_prompts
                 WHERE raw_cmd = ? AND cwd = ? AND agent_id = ? AND detach = ?
                   AND approved_at IS NOT NULL AND consumed_at IS NULL
-                  AND approve_decision IN (?, ?)
+                  AND approve_decision IN (?, ?, ?)
                 ORDER BY approved_at DESC, (approve_decision = 'deny') DESC, rowid DESC
                 LIMIT 1
                 """,
-                (raw_cmd, cwd, agent_id, int(detach), "approve_once", "deny"),
+                (raw_cmd, cwd, agent_id, int(detach), *_ONE_RUN_DECISIONS, "deny"),
             ).fetchone()
             if row is None or row["approve_decision"] == "deny":
                 conn.execute("ROLLBACK")
@@ -1329,16 +1750,7 @@ class Persistence:
                 (now, row["id"]),
             )
             conn.execute("COMMIT")
-            return {
-                "id": row["id"],
-                "raw_cmd": row["raw_cmd"],
-                "agent_id": row["agent_id"],
-                "cwd": row["cwd"],
-                "normalized_template": row["normalized_template"],
-                "command_tier": row["command_tier"],
-                "matched_rule_category": row["matched_rule_category"],
-                "script_sha256": row["script_sha256"],
-            }
+            return self._consumed_row(row)
 
     def restore_approval(self, prompt_id: str, *, detach_only: bool = True) -> bool:
         """Un-consume a prompt (clear consumed_at) when its approved run never started.
@@ -1369,7 +1781,7 @@ class Persistence:
                 SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                        command_tier, matched_rule_category, expires_at,
                        approve_token, approve_decision, approved_at, consumed_at,
-                       detach, script_sha256
+                       detach, script_sha256, script_approval_sha256
                 FROM pending_prompts WHERE id = ?
                 """,
                 (prompt_id,),
@@ -1398,7 +1810,7 @@ class Persistence:
             SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                    command_tier, matched_rule_category, expires_at,
                    approve_token, approve_decision, approved_at, consumed_at,
-                   created_at, detach
+                   created_at, detach, script_approval_sha256
             FROM pending_prompts
             {where}
             ORDER BY created_at DESC, id

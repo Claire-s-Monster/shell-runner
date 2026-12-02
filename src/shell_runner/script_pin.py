@@ -12,15 +12,55 @@ a path outside the trusted bin dirs, stdin scripts (`< FILE`, `cat FILE | bash`)
 `awk|sed -f FILE`, `make` (the makefile it reads), `pixi|uv|npm|yarn|pnpm run` (the
 task manifest), `python -m LOCALMOD`, `find -exec CMD`, all through compound forms
 (`{ }`, `( )`, if/while/for, `!`, `time`) and wrappers (env, nohup, timeout, sudo,
-...). Inline code (`-c`, `-e`), installed `-m` modules and the `bash -n` syntax check
-run no local script file and are not pinned.
+...). Inline code (`-c`, `-e`), installed `-m` modules (entry point only under approve_script,
+see below) and the `bash -n` syntax check run no local script file and are not pinned.
 
 Anything that runs a script whose content cannot be bound statically (variables,
 globs, `~user`, unknown producers on stdin, `eval`, `xargs`, unparseable wrapper
 chains, bare `. name`) is *unpinnable*: it is refused every approval (fail closed).
 
-Known residual TOCTOU: the hash is taken before dispatch, and the shell opens the
-file afterwards; a swap in that window is not detected.
+Hash-to-run window (approve_script, issue #153). Guaranteed: each pinned file is hashed
+from one open descriptor and its (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) is taken
+from that same descriptor (a file that changes while being hashed is unreadable). The
+executor re-checks those stats just before the spawn (changed: nothing is spawned), right
+after the spawn (changed: the child is killed) and when the command exits (changed: the
+result is failed with exit code -4 and a note). A swap (new inode) or an in-place rewrite
+(ctime, which user code cannot set) in any of those windows is therefore never reported as a
+good run. Pinned files that are, or sit in a directory that is, world-writable are refused.
+NOT guaranteed: the shell still reads the file by path, so a swap that lands after the
+pre-spawn check can execute its bytes for the instant before the post-spawn check kills the
+run (detected and failed afterwards, not prevented). Commands run as the server's own uid,
+so the owner's files stay editable by the agent between approvals (only world-writability is
+refused); a filesystem with coarse ctime granularity can miss two edits within one tick. Only
+approve_script runs are guarded: the approve_once pin (pin_matches) keeps the old
+hash-then-open window.
+
+Script folder (approve_script, issue #153 finding 2). An interpreter that runs a script file
+loads more than that file: python puts the script directory on sys.path (a new ./json.py
+shadows the stdlib; with -I, python 3.11+ does not, but a script may still open or path-insert
+its siblings), bash `. ./lib.sh`, node `require('./lib')`. approve_script therefore also pins
+every source file in the script's directory (non-recursive; the pin is the whole path map,
+so a created, removed or edited matching file stops the rule from matching): python .py .pyc .pth .so plus sub-packages (a subdirectory with __init__.py,
+recursively); shell .sh plus every file a literal `source`/`.` in the script (and in the files
+it sources) names, a non-literal one refuses; node .js .mjs .cjs .json; bun/deno add .ts-family;
+ruby .rb; perl .pl .pm; php .php .inc; lua .lua; Rscript .R. csh/tcsh/tclsh/wish/osascript
+scripts are refused. `python -m pkg` pins the package directory recursively and the working
+directory like a script folder when pkg is under the working directory (or a cd base).
+`python -m X` for an installed module (not under the working directory) pins ONLY the entry
+point: the module file, or pkg/__main__.py plus pkg/__init__.py (and the __init__.py of each
+parent package), plus the working directory like a script folder. X is resolved by the
+interpreter that will run it (its realpath-independent head, run as `-I` with a timeout), not
+by the server's own Python. Refused: X not found, built-in or frozen, compiled or bytecode-only,
+a namespace package without __main__, an unlocatable interpreter, or a file/directory that is
+world-writable. The rest of the installed package, its dependencies, .pth files and the
+interpreter's other search path entries are NOT covered.
+__pycache__, .git, node_modules, .venv, venv, .tox, .mypy_cache, .pytest_cache and .ruff_cache
+are never pinned, and a script inside one is refused. A folder over MAX_FOLDER_FILES files or
+MAX_FOLDER_BYTES bytes makes the command unpinnable (a normal prompt). NOT covered: modules
+resolved elsewhere on the search path (site-packages beyond a `python -m` entry point, the stdlib
+install, node_modules, PATH),
+files other than those named above, files a script creates and then loads during the same run,
+and a stdin script (`bash < FILE`) or a directly executed file, which pin the file only.
 """
 
 from __future__ import annotations
@@ -28,16 +68,19 @@ from __future__ import annotations
 import ast
 import errno
 import hashlib
+import itertools
 import json
 import os
 import posixpath
 import re
+import shutil
 import stat
+import subprocess
 import threading
 import warnings
 from dataclasses import dataclass, field, replace
 
-from .executor import trusted_bin_dirs
+from .executor import TRUSTED_SYSTEM_BIN_DIRS, spawn_path, trusted_bin_dirs
 from .shellprep import SENTINEL_PREFIX
 from .write_targets import _ASSIGN_RE, _cd_directory, _extend_bases, _is_punct, _tokenize
 
@@ -45,6 +88,7 @@ UNPINNABLE = "UNPINNABLE"  # script_sha256 sentinel: never matches, never execut
 MISSING = "missing"
 UNREADABLE = "unreadable"
 _UNHASHED = frozenset({MISSING, UNREADABLE})
+LINK_PREFIX = "symlink:"  # key of a pinned head link in ScriptPin.paths: {prefix+path: realpath}
 MAX_SCRIPT_BYTES = 64 << 20  # larger files are treated as unreadable (bounded hashing)
 # Directly executed native tools can be substantially larger than text scripts.  Keep
 # their hashing bounded too, but high enough for current self-contained Codex binaries.
@@ -55,6 +99,25 @@ _MAX_WRAP = 12
 MAX_TOTAL_BYTES = 64 << 20  # total non-large-ELF bytes hashed per command
 MAX_FILES = 32  # existing files hashed per command; over budget the command is unpinnable
 MAX_MISSING_FILES = 256  # absent candidates pinned as MISSING per command (bounds stat work)
+# approve_script folder pin (finding 2): source files next to the script, hashed on their own budget
+MAX_FOLDER_FILES = 200
+MAX_FOLDER_BYTES = 5 << 20
+MAX_FOLDER_ENTRIES = 5000  # directory entries looked at per folder ref (bounds the scan)
+_FOLDER_MAX_DEPTH = 8
+_FOLDER_KINDS = frozenset({"folder", "dir", "tree"})
+_FOLDER_SKIP = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
 _UNRESOLVABLE_CHARS = "$`*?[{\n\0"
 _OVER_BUDGET = "over_budget"
 _MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
@@ -1576,6 +1639,8 @@ def loader_env_reason(assignment: str, cwd: str = "") -> str | None:
     name = name.removesuffix("+") if append else name
     if _is_loader_var(name):
         return f"{name} loads code through the environment"
+    if name == "HOME" and eq:  # `~` expands from HOME: the pin hashed a different file
+        return "HOME is reassigned, which changes how `~` resolves"
     if name == "PATH" and eq and _unsafe_path_value(f"$PATH{value}" if append else value, cwd):
         return _PATH_REASON
     return None
@@ -1658,6 +1723,21 @@ def _sets_allexport(args: list[str]) -> bool:
     return False
 
 
+# Builtins whose assigned variable is not (statically) the one named: refused outright.
+_VARIABLE_WRITING_BUILTINS = frozenset({"let", "getopts"})
+_COPROC_REASON = "coproc assigns shell variables (NAME, NAME_PID) the check cannot see"
+
+
+def _sensitive_var(name: str) -> bool:
+    """Whether writing variable `name` changes how later words resolve or run (PATH, HOME,
+    CDPATH, IFS, ENV, BASH_ENV, ..., or a loader / interpreter-prefixed name)."""
+    return (
+        name in _SENSITIVE_LOOP_VARS
+        or name.startswith(_SENSITIVE_VAR_PREFIXES)
+        or _is_loader_var(name)
+    )
+
+
 def _builtin_reasons(words: list[str]) -> list[str]:
     """Why `set` / `read` / `printf -v` / `mapfile` make a command non-durable (may be empty).
 
@@ -1670,13 +1750,20 @@ def _builtin_reasons(words: list[str]) -> list[str]:
     head, args = words[0], words[1:]
     if head == "set":
         return [_ALLEXPORT_REASON] if _sets_allexport(args) else []
+    if head in _VARIABLE_WRITING_BUILTINS:
+        # the variable they assign is computed (let / getopts) or fresh (coproc): not tracked
+        return [f"{head} assigns shell variables the check cannot see"]
+    if head == "wait" and any(
+        a.startswith("-") and not a.startswith("--") and "p" in a for a in args
+    ):
+        return ["wait -p assigns a shell variable the check cannot see"]
     scan = _TARGET_BUILTINS.get(head)
     reasons: list[str] = []
     for target in scan(args) if scan else []:
         name = target.partition("[")[0]
         reason = loader_env_reason(name)
-        if reason is None and name == "PATH":
-            reason = f"PATH is overwritten by {head}"
+        if reason is None and _sensitive_var(name):
+            reason = f"{name} is overwritten by {head}"
         if reason:
             reasons.append(reason)
     return reasons
@@ -1714,11 +1801,21 @@ def _exported_assignments(words: list[str]) -> list[str]:
             keep = _is_loader_var(name)
         else:
             keep = bool(_ASSIGN_OR_APPEND_RE.match(operand)) and (
-                exported or _is_loader_var(name) or name == "PATH"
+                exported or _is_loader_var(name) or name in ("PATH", "HOME")
             )
         if keep:
             found.append(operand)
     return found
+
+
+def _leads_with_coproc(words: list[str]) -> bool:
+    """Whether `coproc` is the command word (after reserved words / `VAR=val` prefixes)."""
+    for word in words:
+        if word == "coproc":
+            return True
+        if word not in _PREFIX and not _ASSIGN_OR_APPEND_RE.match(word):
+            return False
+    return False
 
 
 def _strip_reserved(words: list[str], assigns: list[str] | None = None) -> list[str]:
@@ -1769,6 +1866,14 @@ class ScriptRef:
     script: bool = True
     # A literal command path may name a large native executable rather than a text script.
     direct_executable: bool = False
+    # approve_script (#153): the un-resolved path a bare / trusted-dir head was found at.
+    # It is pinned as well as its realpath, so retargeting a link prompts.
+    via: str = ""
+    # approve_script folder pins (kinds folder | dir | tree): `names` are the source-file
+    # suffixes. folder: the directory holding the file `operand`; dir: the directory `operand`
+    # (top level only); tree: the directory `operand`, recursively. `packages`: a dir/folder
+    # also pins its sub-packages (subdirectories with an __init__.py) recursively.
+    packages: bool = False
 
 
 @dataclass
@@ -1801,6 +1906,47 @@ def _trusted_name(head: str) -> str | None:
     if posixpath.dirname(head) in trusted_bin_dirs():
         return posixpath.basename(head)
     return None
+
+
+# Files under these roots are system software: never pinned through head resolution.
+_SYSTEM_ROOTS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64")
+
+
+def _extra_bin_dirs() -> list[str]:
+    """The configured user tool dirs (~/.local/bin, ~/.pixi/bin, ...): the trusted bin
+    dirs that are not system dirs."""
+    return [d for d in trusted_bin_dirs() if d not in TRUSTED_SYSTEM_BIN_DIRS]
+
+
+def user_tool_head(head: str) -> str | None:
+    """The path a bare or trusted-bin-dir head is found at when that is a configured user
+    tool dir (~/.local/bin, ...), whatever it links to; None otherwise."""
+    if "/" in head:
+        candidate: str | None = head if posixpath.dirname(head) in trusted_bin_dirs() else None
+    else:
+        candidate = shutil.which(head, path=spawn_path())
+    if candidate is None:
+        return None
+    candidate = os.path.normpath(candidate)
+    return candidate if os.path.dirname(candidate) in _extra_bin_dirs() else None
+
+
+def resolve_head(head: str) -> str | None:
+    """The file a bare or trusted-bin-dir command head runs, if approve_script may pin it.
+
+    Issue #153: such heads emit no ScriptRef (they count as the bare verb). A bare name is
+    resolved the way the spawned shell does, on the PATH the executor gives the child.
+    The result is kept only when it lies in one of the configured extra bin dirs (not a
+    system dir, not the server's own environment) and its realpath is a regular file
+    outside the system roots, so /usr/bin tools never become script-approvable.
+    """
+    candidate = user_tool_head(head)
+    if candidate is None:
+        return None
+    real = os.path.realpath(candidate)
+    if any(_is_under(real, root) for root in _SYSTEM_ROOTS) or not _is_regular(real):
+        return None
+    return candidate
 
 
 _XARGS_VALUE = frozenset(
@@ -2222,9 +2368,193 @@ def _make_options(args: list[str]) -> tuple[list[str], list[str]]:
     return files, dirs
 
 
+_PY_SUFFIXES = (".py", ".pyc", ".pth", ".so")
+_NODE_SUFFIXES = (".js", ".mjs", ".cjs", ".json")  # package.json is a .json file
+_FOLDER_SUFFIXES = {
+    "python": _PY_SUFFIXES,
+    "node": _NODE_SUFFIXES,
+    "bun": (*_NODE_SUFFIXES, ".ts", ".tsx", ".jsx", ".mts", ".cts"),
+    "deno": (*_NODE_SUFFIXES, ".ts", ".tsx", ".jsx", ".mts", ".cts"),
+    "ruby": (".rb", ".so"),
+    "lua": (".lua", ".so"),
+    "r": (".R", ".r", ".so"),
+    "php": (".php", ".inc", ".phtml"),
+}
+_SHELL_SUFFIXES = (".sh",)
+_PERL_SUFFIXES = (".pl", ".pm", ".pmc", ".so")
+_FISH_SUFFIXES = (".fish",)
+_MAX_SOURCED = 16  # files scanned for `source` / `.` per script
+_SHELL_SOURCE_RE = re.compile(
+    r"(?:^|[;&|({!]|\b(?:then|do|else|elif)\b)[ \t]*(?P<kw>source|\.)(?=[ \t])[ \t]*"
+    r"(?P<arg>[^\s;&|)]*)",
+    re.M,
+)
+_SHELL_SOURCE_WORD_RE = re.compile(r"(?<![\w./-])source(?![\w./-])")
+
+
+def _folder_suffixes(spec: _Interp) -> tuple[str, ...] | None:
+    """Source-file suffixes pinned next to a script of this interpreter; None: refused."""
+    if spec.shell:
+        return _SHELL_SUFFIXES
+    if spec == _FISH:
+        return _FISH_SUFFIXES
+    if spec == _PERL:
+        return _PERL_SUFFIXES
+    return _FOLDER_SUFFIXES.get(spec.lang)  # csh, tcsh, tclsh, wish, osascript: None
+
+
+def _shell_source_refs(text: str) -> tuple[list[str], bool]:
+    """(files a literal `source` / `.` names, ok); not ok: a `source` whose file is not literal."""
+    body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    refs: list[str] = []
+    sources = 0
+    for m in _SHELL_SOURCE_RE.finditer(body):
+        arg = m.group("arg")
+        if m.group("kw") == "source":
+            sources += 1
+        if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "'\"":
+            arg = arg[1:-1]
+        if not _literal(arg) or any(c in arg for c in "'\"\\ \t"):
+            return [], False
+        refs.append(arg)
+    if len(_SHELL_SOURCE_WORD_RE.findall(body)) != sources:
+        return [], False  # a `source` word the scan did not see as a command
+    return refs, True
+
+
+# Resolves `python -m NAME` the way the target interpreter would (issue #153). Run as
+# `INTERP -I -c SNIPPET NAME` in `/`: no cwd, user site or PYTHON* variables. Parents are walked
+# with PathFinder, which finds a spec without importing the parent package.
+_RESOLVE_SNIPPET = """
+import importlib.machinery as m, importlib.util as u, json, sys
+def row(s):
+    loc = s.submodule_search_locations
+    return {"origin": s.origin, "loc": None if loc is None else list(loc),
+            "loader": type(s.loader).__name__}
+parts = sys.argv[1].split(".")
+chain, main = [], None
+try:
+    spec = u.find_spec(parts[0])
+    for i in range(len(parts)):
+        if spec is None:
+            break
+        chain.append(row(spec))
+        if i + 1 < len(parts):
+            loc = spec.submodule_search_locations
+            spec = None if loc is None else m.PathFinder.find_spec(
+                ".".join(parts[: i + 2]), list(loc))
+    if len(chain) == len(parts) and chain[-1]["loc"] is not None:
+        sub = m.PathFinder.find_spec(sys.argv[1] + ".__main__", chain[-1]["loc"])
+        main = None if sub is None else row(sub)
+except BaseException:
+    chain = []
+print(json.dumps({"chain": chain, "main": main}))
+"""
+_RESOLVE_TIMEOUT_S = 10
+_RESOLVE_MAX_OUTPUT = 1 << 16
+
+
+def _interpreter_path(head: str, cwd: str, has_bases: bool) -> str | None:
+    """The interpreter file `head` runs: a bare name on the spawn PATH, or the path given.
+
+    The path is not resolved through links (a venv python finds its site-packages from the
+    path it is started by). None: not found, not an executable file, relative to an unknown
+    directory, or world-writable.
+    """
+    if not head:
+        return None
+    if "/" in head:
+        if not os.path.isabs(head):
+            if has_bases:
+                return None
+            head = os.path.join(cwd, head)
+        found: str | None = os.path.normpath(head)
+    else:
+        found = shutil.which(head, path=spawn_path())
+    if found is None:
+        return None
+    try:
+        mode = os.stat(os.path.realpath(found)).st_mode
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(mode) or mode & stat.S_IWOTH or not os.access(found, os.X_OK):
+        return None
+    return found
+
+
+def _ordinary_source(row: object) -> str | None:
+    """The .py source file of a resolved python module row, else None."""
+    if not isinstance(row, dict):
+        return None
+    origin = row.get("origin")
+    if (
+        not isinstance(origin, str)
+        or not os.path.isabs(origin)
+        or not origin.endswith(".py")
+        or row.get("loader") != "SourceFileLoader"
+    ):
+        return None
+    return origin
+
+
+def _installed_module_files(interp: str, name: str) -> tuple[list[str] | None, str]:
+    """(entry-point files to pin, reason): the files `python -m name` starts from.
+
+    Resolved by running `interp -I` (the interpreter that will run the command), bounded by a
+    timeout. Pinned: the module file (a plain module) or pkg/__main__.py plus pkg/__init__.py
+    (a package), and the __init__.py of every parent package. None (refused): not found,
+    built-in, frozen, extension or bytecode-only, a namespace package without __main__, or any
+    answer that is not understood. NOT pinned: the rest of the package and its dependencies.
+    """
+    if not all(part.isidentifier() for part in name.split(".")):
+        return None, "not a literal module name"
+    try:
+        done = subprocess.run(  # noqa: S603 - the interpreter the command itself will run
+            [interp, "-I", "-c", _RESOLVE_SNIPPET, name],
+            capture_output=True,
+            timeout=_RESOLVE_TIMEOUT_S,
+            check=False,
+            cwd="/",
+            env={"PATH": spawn_path(), "LC_ALL": "C.UTF-8"},
+            stdin=subprocess.DEVNULL,
+        )
+        if done.returncode != 0 or len(done.stdout) > _RESOLVE_MAX_OUTPUT:
+            return None, "the interpreter could not resolve the module"
+        data = json.loads(done.stdout)
+        chain, main = data["chain"], data["main"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None, "the interpreter could not resolve the module"
+    if not isinstance(chain, list) or len(chain) != len(name.split(".")):
+        return None, "the module is not found"
+    files: list[str] = []
+    for i, row in enumerate(chain):
+        last = i == len(chain) - 1
+        loc = row.get("loc") if isinstance(row, dict) else None
+        if loc is None:  # a plain module: only valid as the last part
+            source = _ordinary_source(row)
+            if source is None:
+                return None, "the module is built-in, frozen, compiled or not a plain .py file"
+            files.append(source)
+        elif row.get("origin") is not None:  # a regular package: its __init__.py runs
+            source = _ordinary_source(row)
+            if source is None:
+                return None, "the package is not a plain .py package"
+            files.append(source)
+        elif last and main is None:
+            return None, "a namespace package without __main__ cannot be run"
+        if last and loc is not None:
+            entry = _ordinary_source(main)
+            if entry is None:
+                return None, "the package has no plain __main__.py"
+            files.append(entry)
+    return list(dict.fromkeys(os.path.realpath(f) for f in files)), ""
+
+
 class _Analyzer:
-    def __init__(self, cwd: str) -> None:
+    def __init__(self, cwd: str, *, resolve_heads: bool = False) -> None:
         self.cwd = cwd
+        # issue #153 (approve_script only): also pin the file a bare / trusted-dir head runs
+        self.resolve_heads = resolve_heads
         self.plan = Plan()
         self.bases: list[str] = []
         self.base_unknown = False
@@ -2237,6 +2567,10 @@ class _Analyzer:
         # [files read, bytes read, include names collected]; awk_spent once it is exceeded
         self.awk_used = [0, 0, 0]
         self.awk_spent = False
+        # approve_script (#153): a sourced file may redefine how a bare head resolves
+        self.sourced = False
+        self.bare_head = False
+        self.cur_head = ""  # the command word of the interpreter being analyzed
 
     # -- helpers --
     def unpin(self, reason: str) -> None:
@@ -2275,7 +2609,12 @@ class _Analyzer:
             self.plan.refs.append(ref)
 
     def add_file(
-        self, operand: str, *, script: bool = True, direct_executable: bool = False
+        self,
+        operand: str,
+        *,
+        script: bool = True,
+        direct_executable: bool = False,
+        via: str = "",
     ) -> None:
         if not _literal(operand):
             self.unpin(f"script path {operand!r} is not a literal path")
@@ -2286,6 +2625,7 @@ class _Analyzer:
                 tuple(self.bases),
                 script=script,
                 direct_executable=direct_executable,
+                via=via,
             )
         )
 
@@ -2309,6 +2649,8 @@ class _Analyzer:
         try:
             for cmd in _split_commands(tokens):
                 assigns: list[str] = []
+                if _leads_with_coproc(cmd.words):
+                    self.non_durable(_COPROC_REASON)
                 words = _strip_reserved(cmd.words, assigns)
                 self.check_assigns(assigns)
                 self.check_assigns(_exported_assignments(words))
@@ -2431,7 +2773,15 @@ class _Analyzer:
         else:
             if "/" in head and posixpath.dirname(head) not in trusted_bin_dirs():
                 self.add_file(head, direct_executable=True)
-            self.dispatch(posixpath.basename(head), args, cmd, depth)
+            elif self.resolve_heads:
+                self.bare_head = self.bare_head or "/" not in head
+                if (resolved := resolve_head(head)) is not None:
+                    self.add_file(resolved, direct_executable=True, via=resolved)
+            saved_head, self.cur_head = self.cur_head, head
+            try:
+                self.dispatch(posixpath.basename(head), args, cmd, depth)
+            finally:
+                self.cur_head = saved_head
 
     def dispatch(self, base: str, args: list[str], cmd: _Simple, depth: int) -> None:
         spec = _family(base)
@@ -2572,7 +2922,18 @@ class _Analyzer:
 
     def cd(self, args: list[str]) -> None:
         target = _cd_directory(args) if args else "~"
-        if target is None or not _literal(target):
+        # `..` after a symlink component: bash's logical `cd -L` goes to the link's parent,
+        # the pin's realpath to the target's parent. Options (-L/-P/-e/-@) are not modelled
+        # either. approve_script (resolve_heads) makes the base unknown then, so relative
+        # script paths become unpinnable; the approve_once pin keeps hashing both candidates.
+        if (
+            target is None
+            or not _literal(target)
+            or (
+                self.resolve_heads
+                and (".." in target.split("/") or any(a.startswith("-") and a != "-" for a in args))
+            )
+        ):
             self.base_unknown = True
             return
         self.bases = _extend_bases(self.bases, target)
@@ -2580,6 +2941,7 @@ class _Analyzer:
     def source(self, args: list[str]) -> None:
         if not args:
             return
+        self.sourced = True
         if "/" not in args[0]:
             self.unpin("`. name` searches PATH first; use a path with a slash")
             return
@@ -2643,6 +3005,7 @@ class _Analyzer:
             return
         if kind == "file" and operand is not None:
             self.add_file(operand)
+            self.pin_folder(spec, operand)
         elif kind == "inline" and operand is not None:
             self.inline_code(spec, operand, depth)
         elif kind == "module" and operand is not None:
@@ -2950,6 +3313,117 @@ class _Analyzer:
         if any(_path_exists(p) for p in _ref_paths(ref, self.cwd)):
             ref = ScriptRef(name, tuple(self.bases), "module", required=False)
         self.plan.refs.append(ref)
+        if self.resolve_heads:
+            self.pin_module_dirs(name)
+
+    # -- approve_script folder pins (issue #153, finding 2) --
+    def excluded_dir(self, ref: ScriptRef) -> bool:
+        """Unpin when a folder ref lies in (or is) a directory that is never pinned."""
+        cwd_real = os.path.realpath(self.cwd)
+        for directory in _folder_dirs(ref, self.cwd):
+            rel = os.path.relpath(directory, cwd_real)
+            parts = directory.split("/") if rel.startswith("..") else rel.split("/")
+            if any(p in _FOLDER_SKIP for p in parts):
+                self.unpin(f"{directory} is in a directory that cannot be pinned")
+                return True
+        return False
+
+    def pin_folder(self, spec: _Interp, operand: str) -> None:
+        """approve_script: also pin the source files next to the script FILE `operand`."""
+        if not self.resolve_heads or not _literal(operand):
+            return
+        suffixes = _folder_suffixes(spec)
+        if suffixes is None:
+            self.unpin("approve_script cannot pin the files a script of this interpreter loads")
+            return
+        ref = ScriptRef(
+            operand,
+            tuple(self.bases),
+            "folder",
+            suffixes,
+            required=False,
+            script=False,
+            packages=spec.lang == "python",
+        )
+        if self.excluded_dir(ref):
+            return
+        self.emit(ref)
+        if spec.shell or spec == _FISH:
+            self.pin_sourced(operand)
+
+    def pin_sourced(self, operand: str) -> None:
+        """Pin every file a literal `source` / `.` in the script (transitively) names."""
+        queue = [operand]
+        seen: set[str] = set()
+        while queue:
+            current = queue.pop()
+            for real in _ref_paths(ScriptRef(current, tuple(self.bases)), self.cwd):
+                if real in seen or not _is_regular(real):
+                    continue
+                seen.add(real)
+                data = _read_capped(real) if len(seen) <= _MAX_SOURCED else None
+                if data is None:
+                    self.unpin("the script sources too many or too large files to pin")
+                    return
+                refs, ok = _shell_source_refs(data.decode("utf-8", "replace"))
+                if not ok:
+                    self.unpin("the script sources a file whose path is not a literal")
+                    return
+                for name in refs:
+                    where = [name]
+                    if not name.startswith(("/", "~")):  # also relative to the script's directory
+                        where.append(posixpath.join(posixpath.dirname(current), name))
+                    where = list(dict.fromkeys(where))
+                    self.pin_inline(where)
+                    queue.extend(w for w in where if self.local_file_exists(w))
+
+    def pin_module_dirs(self, name: str) -> None:
+        """approve_script `python -m name`: the package tree, and the working directory."""
+        top = name.partition(".")[0]
+        probe = ScriptRef(top, tuple(self.bases))
+        has_dir = any(_is_directory(p) for p in _ref_paths(probe, self.cwd))
+        file_probe = ScriptRef(f"{top}.py", tuple(self.bases))
+        local = has_dir or any(_is_regular(p) for p in _ref_paths(file_probe, self.cwd))
+        refs = [
+            ScriptRef(
+                ".",
+                tuple(self.bases),
+                "dir",
+                _PY_SUFFIXES,
+                required=False,
+                script=False,
+                packages=True,
+            )
+        ]
+        if has_dir:
+            refs.append(
+                ScriptRef(
+                    top, tuple(self.bases), "tree", _PY_SUFFIXES, required=False, script=False
+                )
+            )
+        for ref in refs:
+            if self.excluded_dir(ref):
+                return
+        if not local:
+            self.pin_installed_module(name)
+            if self.plan.unpinnable:
+                return
+        self.plan.refs.extend(refs)
+
+    def pin_installed_module(self, name: str) -> None:
+        """approve_script `python -m name` for a module found outside the working directory.
+
+        Resolved by the interpreter that will run it; only the entry point is pinned.
+        """
+        interp = _interpreter_path(self.cur_head, self.cwd, bool(self.bases))
+        if interp is None:
+            self.unpin(f"python -m {name!r}: the interpreter that runs it cannot be located")
+            return
+        files, reason = _installed_module_files(interp, name)
+        if files is None:
+            self.unpin(f"python -m {name!r}: {reason}")
+            return
+        self.plan.refs.extend(ScriptRef(f, (), required=True, script=False) for f in files)
 
     def heredoc_stdin(self, lang: str) -> None:
         """A heredoc/here-string script: its text is in the command unless $ or ` assembles it."""
@@ -3345,6 +3819,7 @@ class _Analyzer:
             self.inline_code(spec, operand, depth)
         else:
             self.add_file(operand)
+            self.pin_folder(spec, operand)
 
     def bun_is_file(self, operand: str) -> bool:
         return (
@@ -3409,10 +3884,19 @@ class _Analyzer:
         return [*args[:pos], *rest] if sub == "run" else args
 
 
-def analyze(command: str, cwd: str) -> Plan:
-    """Which script files `command` runs (and whether that can be pinned)."""
-    analyzer = _Analyzer(cwd)
+def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> Plan:
+    """Which script files `command` runs (and whether that can be pinned).
+
+    resolve_heads (approve_script only, issue #153): also count the file a bare or
+    trusted-bin-dir head resolves to in a user tool dir (see resolve_head).
+    """
+    analyzer = _Analyzer(cwd, resolve_heads=resolve_heads)
     analyzer.run(command, 0)
+    if resolve_heads and analyzer.sourced:
+        # a sourced file runs in the caller's shell: it can define functions/aliases,
+        # change PATH or cd, so neither a later bare head nor a later relative script path
+        # is fixed by the pinned files alone (fail closed)
+        analyzer.unpin("a sourced file can change how a later command word resolves")
     return analyzer.plan
 
 
@@ -3439,6 +3923,8 @@ def _ref_paths(ref: ScriptRef, cwd: str) -> list[str]:
             base = os.path.join(root, *ref.operand.split("."))
             for cand in (f"{base}.py", f"{base}/__main__.py", f"{base}/__init__.py"):
                 out.add(os.path.realpath(cand))
+        elif ref.kind in _FOLDER_KINDS:
+            continue  # listed by _folder_files
         elif ref.kind == "search":
             directory = os.path.realpath(target)
             present = [n for n in ref.names if _is_regular(os.path.join(directory, n))]
@@ -3454,17 +3940,118 @@ def _ref_paths(ref: ScriptRef, cwd: str) -> list[str]:
     return sorted(out)
 
 
+def _folder_dirs(ref: ScriptRef, cwd: str) -> list[str]:
+    """Realpaths of the directories a folder ref covers: under the cwd and under every cd base."""
+    roots = [cwd, *(os.path.join(cwd, os.path.expanduser(b)) for b in ref.bases)]
+    out: list[str] = []
+    for root in roots:
+        real = os.path.realpath(os.path.join(root, os.path.expanduser(ref.operand)))
+        out.append(posixpath.dirname(real) if ref.kind == "folder" else real)
+    return list(dict.fromkeys(out))
+
+
+def _scan_folder(
+    directory: str,
+    suffixes: tuple[str, ...],
+    *,
+    packages: bool,
+    recursive: bool,
+    found: dict[str, None],
+    entries: list[int],
+    depth: int = 0,
+) -> bool:
+    """Collect the realpaths of the source files in `directory`; False: over a cap or unreadable.
+
+    Top level: files ending in one of `suffixes`; `packages` also descends into subdirectories
+    holding an __init__.py, `recursive` into every subdirectory. _FOLDER_SKIP names are never
+    entered or listed. A dangling link with a source suffix is listed (it hashes as MISSING).
+    """
+    if depth > _FOLDER_MAX_DEPTH:
+        return False
+    try:
+        with os.scandir(directory) as it:
+            items = sorted(itertools.islice(it, entries[0] + 1), key=lambda e: e.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+    entries[0] -= len(items)
+    if entries[0] < 0:
+        return False
+    for entry in items:
+        if entry.name in _FOLDER_SKIP:
+            continue
+        try:
+            if entry.is_dir():
+                if recursive or (
+                    packages and os.path.isfile(os.path.join(entry.path, "__init__.py"))
+                ):
+                    sub_ok = _scan_folder(
+                        entry.path,
+                        suffixes,
+                        packages=False,
+                        recursive=True,
+                        found=found,
+                        entries=entries,
+                        depth=depth + 1,
+                    )
+                    if not sub_ok:
+                        return False
+            elif entry.name.endswith(suffixes) and (entry.is_file() or entry.is_symlink()):
+                found[os.path.realpath(entry.path)] = None
+        except (OSError, ValueError):
+            return False
+        if len(found) > MAX_FOLDER_FILES:
+            return False
+    return True
+
+
+def _folder_files(ref: ScriptRef, cwd: str) -> list[str] | None:
+    """The source files a folder ref pins (sorted realpaths); None: over the entry/file cap."""
+    found: dict[str, None] = {}
+    entries = [MAX_FOLDER_ENTRIES]
+    for directory in _folder_dirs(ref, cwd):
+        ok = _scan_folder(
+            directory,
+            ref.names,
+            packages=ref.packages,
+            recursive=ref.kind == "tree",
+            found=found,
+            entries=entries,
+        )
+        if not ok:
+            return None
+    return sorted(found)
+
+
+StatKey = tuple[int, int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
+# path -> its StatKey, None (absent), or (for a LINK_PREFIX key) the realpath the link had
+StatMap = dict[str, "StatKey | str | None"]
+
+
+def _stat_key(st: os.stat_result) -> StatKey:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _file_sha256(
-    path: str, budget: list[int], *, large_elf_budget: list[int] | None = None
+    path: str,
+    budget: list[int],
+    *,
+    large_elf_budget: list[int] | None = None,
+    stats: StatMap | None = None,
 ) -> str:
     """sha256 of a regular file, MISSING, or UNREADABLE (FIFO, device, directory, huge).
 
     `budget` is the remaining ordinary-file bytes for the command. Direct executable refs
     may additionally use `large_elf_budget`; going over either gives _OVER_BUDGET.
+    `stats` (when given) receives the file's _stat_key, taken from the SAME open descriptor
+    the digest was read from; a file that changed while it was being read is UNREADABLE.
     """
     try:
         fd, opened = _open_regular(path)
     except (FileNotFoundError, NotADirectoryError):
+        if stats is not None:
+            stats[path] = None  # must still be absent when the command runs
         return MISSING
     except (OSError, ValueError):  # ValueError: embedded NUL
         return UNREADABLE
@@ -3489,6 +4076,11 @@ def _file_sha256(
             if total > limit:
                 return UNREADABLE
             digest.update(chunk)
+        after = os.fstat(fd)
+        if _stat_key(after) != _stat_key(opened):
+            return UNREADABLE  # rewritten while it was being hashed
+        if stats is not None:
+            stats[path] = _stat_key(after)
     except OSError:
         return UNREADABLE
     finally:
@@ -3503,6 +4095,9 @@ class ScriptPin:
     sha256: str
     paths: dict[str, str]
     ok: bool = True  # every required script exists and was read
+    # per candidate realpath: the _stat_key of the descriptor it was hashed from (None: it was
+    # absent). Re-checked after spawn (pin_stats_unchanged); not part of the pin's identity.
+    stats: StatMap = field(default_factory=dict, compare=False)
 
     @property
     def paths_json(self) -> str:
@@ -3520,30 +4115,51 @@ class ScriptPin:
         return UNPINNABLE if UNREADABLE in self.paths.values() else self.sha256
 
 
-def _hash_refs(refs: list[ScriptRef], cwd: str) -> tuple[dict[str, str], bool] | None:
-    """Hash every candidate path of `refs`: (paths, ok), or None when over the file/byte caps."""
+def _hash_refs(
+    refs: list[ScriptRef], cwd: str, stats: StatMap | None = None
+) -> tuple[dict[str, str], bool] | None:
+    """Hash every candidate path of `refs`: (paths, ok), or None when over the file/byte caps.
+
+    `stats` (optional) receives each path's descriptor stat key (see _file_sha256)."""
     paths: dict[str, str] = {}
     budget = [MAX_TOTAL_BYTES]
     large_elf_budget = [MAX_ELF_BYTES]
     ok = True
-    existing = missing = 0
+    existing = missing = folder_files = 0
+    folder_budget = [MAX_FOLDER_BYTES]
     for ref in refs:
-        candidates = _ref_paths(ref, cwd)
+        folder = ref.kind in _FOLDER_KINDS
+        if folder:  # approve_script: the source files next to the script, on their own budget
+            listed = _folder_files(ref, cwd)
+            if listed is None:
+                return None
+            candidates = listed
+        else:
+            candidates = _ref_paths(ref, cwd)
         for path in candidates:
             if path not in paths:
                 digest = paths[path] = _file_sha256(
                     path,
-                    budget,
+                    folder_budget if folder else budget,
                     large_elf_budget=large_elf_budget if ref.direct_executable else None,
+                    stats=stats,
                 )
                 if digest == MISSING:
                     missing += 1
+                elif folder:
+                    folder_files += 1
+                    if folder_files > MAX_FOLDER_FILES:
+                        return None
                 else:
                     existing += 1
                 if existing > MAX_FILES or missing > MAX_MISSING_FILES:
                     return None
         if ref.required and all(paths[p] in _UNHASHED for p in candidates):
             ok = False
+        if ref.via and (real := os.path.realpath(ref.via)) != ref.via:
+            paths[f"{LINK_PREFIX}{ref.via}"] = real  # the link chain, not just where it ends
+            if stats is not None:
+                stats[f"{LINK_PREFIX}{ref.via}"] = real
     if _OVER_BUDGET in paths.values():
         return None
     return paths, ok
@@ -3568,27 +4184,77 @@ def manifest_pins(command: str, cwd: str) -> dict[str, str] | None | str:
     return hashed[0] or None
 
 
-def compute_pin(command: str, cwd: str) -> ScriptPin | None:
+def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> ScriptPin | None:
     """Pin the script(s) `command` runs; None if it runs none.
 
     An unpinnable command gets the UNPINNABLE sentinel (it never matches). One script
     at one path: sha256 is that file's hex digest. Otherwise it is a digest over the
     sorted (realpath, sha256) pairs, so a missing path that is created later changes it.
+    resolve_heads: see analyze (approve_script pins only).
     """
-    plan = analyze(command, cwd)
+    plan = analyze(command, cwd, resolve_heads=resolve_heads)
     if plan.unpinnable or not plan.refs:
         return ScriptPin(UNPINNABLE, {}, ok=False) if plan.unpinnable else None
-    hashed = _hash_refs(plan.refs, cwd)
+    stats: StatMap = {}
+    hashed = _hash_refs(plan.refs, cwd, stats)
     if hashed is None:
         return ScriptPin(UNPINNABLE, {}, ok=False)
     paths, ok = hashed
     if not paths:
         return None
+    if resolve_heads and _world_writable_pinned(stats):
+        # anyone could swap or rewrite the file (or replace it in its directory) after the
+        # hash: an approval cannot bind its content (issue #153, finding 5)
+        return ScriptPin(UNPINNABLE, {}, ok=False)
     only = next(iter(paths.values()))
-    if len(paths) == 1 and only not in _UNHASHED:
-        return ScriptPin(sha256=only, paths=paths, ok=ok)
+    # approve_script (resolve_heads) always digests the path map, so the same bytes at
+    # another realpath (a retargeted symlink) is never the same pin
+    if not resolve_heads and len(paths) == 1 and only not in _UNHASHED:
+        return ScriptPin(sha256=only, paths=paths, ok=ok, stats=stats)
     combined = hashlib.sha256(json.dumps(sorted(paths.items())).encode()).hexdigest()
-    return ScriptPin(sha256=combined, paths=paths, ok=ok)
+    return ScriptPin(sha256=combined, paths=paths, ok=ok, stats=stats)
+
+
+def _world_writable_pinned(stats: StatMap) -> bool:
+    """Whether a pinned file, or the directory holding it, is writable by any user."""
+    for path, key in stats.items():
+        if not isinstance(key, tuple):
+            continue
+        try:
+            file_mode = os.stat(path).st_mode
+            dir_mode = os.stat(posixpath.dirname(path) or "/").st_mode
+        except OSError:
+            return True  # cannot tell: fail closed
+        if (file_mode | dir_mode) & stat.S_IWOTH:
+            return True
+    return False
+
+
+def pin_stats_unchanged(stats: StatMap) -> bool:
+    """Whether every file pinned in `stats` is still the very file that was hashed.
+
+    Compares (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) of each pinned path (a
+    swap or in-place rewrite changes at least the inode or the ctime, which user code
+    cannot set), that an absent candidate is still absent, and that a pinned head link still
+    resolves to the same realpath. False on any difference: the caller must not trust the
+    run. An empty map is not a pin and is never "unchanged".
+    """
+    if not stats:
+        return False
+    for path, expected in stats.items():
+        if path.startswith(LINK_PREFIX):
+            if os.path.realpath(path.removeprefix(LINK_PREFIX)) != expected:
+                return False
+            continue
+        try:
+            current: StatKey | None = _stat_key(os.stat(path))
+        except (FileNotFoundError, NotADirectoryError):
+            current = None
+        except (OSError, ValueError):
+            return False
+        if current != expected:
+            return False
+    return True
 
 
 def pin_unchanged(command: str, cwd: str, stored_sha256: str | None) -> bool:
@@ -3608,3 +4274,297 @@ def pin_matches(command: str, cwd: str, expected_sha256: str) -> bool:
         return False
     pin = compute_pin(command, cwd)
     return pin is not None and not pin.unpinnable and pin.ok and pin.sha256 == expected_sha256
+
+
+def approval_pin(command: str, cwd: str) -> ScriptPin | None:
+    """The pin an approve_script rule is keyed on (issue #153): compute_pin plus the file a
+    bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin."""
+    return compute_pin(command, cwd, resolve_heads=True)
+
+
+def approval_pin_usable(pin: ScriptPin | None) -> bool:
+    """Whether `pin` can key an approve_script rule: something pinned, every script read."""
+    return pin is not None and pin.ok and pin.storage_sha == pin.sha256 and not pin.unpinnable
+
+
+def approval_pin_matches(
+    command: str,
+    cwd: str,
+    expected_sha256: str | None,
+    expected_paths: dict[str, str] | None = None,
+    stats_out: StatMap | None = None,
+) -> bool:
+    """Recompute the approve_script pin; False on any change or an unusable pin.
+
+    expected_paths: also require exactly this {realpath: sha256} map (a rule's script_paths),
+    so the same content at another path or under another cwd never matches.
+    stats_out: on a match, receives the descriptor stats the digest was read from, for
+    pin_stats_unchanged to re-check after the command is spawned.
+    """
+    if not expected_sha256 or expected_sha256 == UNPINNABLE:
+        return False
+    pin = approval_pin(command, cwd)
+    if not approval_pin_usable(pin) or pin is None or pin.sha256 != expected_sha256:
+        return False
+    if expected_paths is not None and pin.paths != expected_paths:
+        return False
+    if stats_out is not None:
+        stats_out.update(pin.stats)
+    return True
+
+
+# Heads that change the environment or how the next word resolves to a file (issue #153):
+# a command using one is never script-approvable.
+_ENV_ALTERING_HEADS = frozenset(
+    {"env", "exec", "sudo", "doas", "command", "builtin", "systemd-run", "su", "runuser"}
+    | {"setpriv", "chroot", "export", "declare", "typeset", "readonly", "local", "unset"}
+    | {"set", "alias", "hash", "enable", "shopt", "trap", "function"}
+)
+# Loop variables that change how commands resolve or run (`for PATH in /x; do tool; done`)
+_SENSITIVE_LOOP_VARS = frozenset(
+    {"PATH", "HOME", "IFS", "CDPATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"}
+    | {"PROMPT_COMMAND"}
+)
+_SENSITIVE_VAR_PREFIXES = ("LD_", "PYTHON", "NODE_", "PERL", "RUBY", "GIT_")
+
+
+# `${NAME:=x}` / `${NAME=x}` (assign-default) on a sensitive variable
+_PARAM_ASSIGN_RE = re.compile(
+    r"\$\{\s*(?:PATH|HOME|IFS|CDPATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PROMPT_COMMAND"
+    r"|(?:LD_|PYTHON|NODE_|PERL|RUBY|GIT_)\w*)\s*:?="
+)
+
+
+def _sensitive_loop_var(words: list[str]) -> bool:
+    return len(words) > 1 and (
+        words[1] in _SENSITIVE_LOOP_VARS or words[1].startswith(_SENSITIVE_VAR_PREFIXES)
+    )
+
+
+# Heads that run a command from a string or from arguments the check cannot see through.
+_OPAQUE_HEADS = frozenset({"xargs", "parallel", "eval", "watch"})
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_INTERPRETER_HEADS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "ash", "fish", "csh", "tcsh", "busybox"}
+    | {"python", "python3", "perl", "ruby", "node", "nodejs", "php", "lua", "Rscript", "tclsh"}
+    | {"deno", "bun", "pwsh", "osascript"}
+)
+# Short flags that take code (-c, -e, -E, node/php -p/-r): looked for in every option word.
+_INLINE_BODY_FLAGS = frozenset("ceEpr")
+_INLINE_BODY_LONG = ("--eval", "--print", "--command", "--run", "--exec")
+
+
+def _inline_body_flag(words: list[str]) -> bool:
+    """Whether any word after the interpreter looks like a code-taking option.
+
+    Deliberately not limited to the leading options: `python -W ignore -c CODE` has an
+    option value before the flag. Over-refusing (a `-e` meant for the script) is fine.
+    """
+    for w in words:
+        if w == "--":
+            break
+        if w.startswith("--"):
+            if w.startswith(_INLINE_BODY_LONG):
+                return True
+        elif re.fullmatch(r"-[A-Za-z]+", w) and _INLINE_BODY_FLAGS & set(w[1:]):
+            return True
+    return False
+
+
+def _stdin_program(simple: _Simple) -> bool:
+    """Whether the command's stdin may carry its program: a pipe, heredoc, here-string or
+    `< file` redirect."""
+    if simple.piped_from is not None or simple.pipe_unknown:
+        return True
+    if any(w.startswith(SENTINEL_PREFIX) for w in simple.words):  # heredoc / here-string
+        return True
+    return any(tok.lstrip("0123456789").startswith("<") for tok, _ in simple.redirs)
+
+
+def _inline_code_reason(spec: _Interp | None, args: list[str]) -> bool:
+    """Whether an interpreter invocation carries code that no pinned file covers.
+
+    Modelled families (_family) use their own option grammar (_scan_options): inline code,
+    stdin programs, and code-taking short flags (lua/Rscript -e) refuse; `bash -e ./x.sh`
+    does not. Unmodelled names fall back to the conservative flag heuristic.
+    """
+    if spec is None:
+        return _inline_body_flag(args)
+    kind, _ = _scan_options(spec, args)
+    if kind in ("inline", "stdin", "stdin!"):
+        return True
+    if spec.code_flags:
+        for w in args:
+            if w == "--":
+                break
+            if w.startswith("-") and not w.startswith("--") and set(w[1:]) & set(spec.code_flags):
+                return True
+    return False
+
+
+def _opaque_reason(name: str, words: list[str], simple: _Simple | None = None) -> str | None:
+    """Why this plain head runs a command the check cannot see, else None."""
+    if name in _OPAQUE_HEADS:
+        return f"{name!r} runs commands the check cannot see"
+    if name == "find" and any(w in _FIND_EXEC_FLAGS for w in words[1:]):
+        return "'find -exec' runs commands the check cannot see"
+    spec = _family(name)
+    if spec is not None or name in _INTERPRETER_HEADS:
+        if _inline_code_reason(spec, [w for w in words[1:] if not w.startswith(SENTINEL_PREFIX)]):
+            return f"{name!r} with an inline command body"
+        if simple is not None and _stdin_program(simple):
+            return f"{name!r} reads its program from a pipe, heredoc, here-string or stdin"
+    return None
+
+
+# Shells whose start-up files (~/.zshenv, fish config, ~/.cshrc) are read even for a script
+# run: no option set is modelled, so any use is refused.
+_STARTUP_SHELLS = frozenset({"zsh", "fish", "csh", "tcsh"})
+# Long options of a POSIX-style shell that cannot load a start-up file (everything else,
+# including --login, --interactive, --rcfile, --init-file and abbreviations, is refused).
+_SHELL_LONG_SAFE = frozenset({"--noprofile", "--norc", "--posix", "--restricted", "--verbose"})
+_PYTHON_VALUE_FLAGS = "WX"
+
+
+def _shell_startup_reason(name: str, args: list[str]) -> str | None:
+    """Why a bash/sh-style invocation may read a start-up file (login or interactive)."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-", "+", "--") or not arg.startswith(("-", "+")):
+            break
+        if arg.startswith("--"):
+            if arg not in _SHELL_LONG_SAFE:
+                return (
+                    f"{name!r} option {arg!r} may read a login/rc start-up file that is not pinned"
+                )
+        else:
+            body = arg[1:]
+            if "l" in body or "i" in body:
+                return f"{name!r} option {arg!r} (login/interactive) reads start-up files that are not pinned"
+            if "o" in body or "O" in body:
+                i += 1  # the option name is the next word
+        i += 1
+    return None
+
+
+def _python_isolation_ok(args: list[str]) -> bool:
+    """Whether python runs isolated (-I), or without environment (-E) and user site (-s)."""
+    flags: set[str] = set()
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            break
+        if arg.startswith("--"):
+            i += 2 if arg == "--check-hash-based-pycs" else 1
+            continue
+        for pos, ch in enumerate(arg[1:]):
+            if ch in _PYTHON_VALUE_FLAGS:
+                i += 0 if arg[pos + 2 :] else 1  # value is the next word
+                break
+            if ch in "cm":
+                break  # the rest is code / a module: later words are the program's
+            flags.add(ch)
+        i += 1
+    return "I" in flags or {"E", "s"} <= flags
+
+
+def _startup_files_reason(name: str, args: list[str]) -> str | None:
+    """Why an interpreter invocation loads start-up files the pin does not cover (issue #153).
+
+    `zsh` / `fish` / csh read ~/.zshenv, fish config, ~/.cshrc even for a script run; bash/sh
+    with -l / -i / --login / --rcfile / --init-file read ~/.bashrc / ~/.profile; python reads
+    user-site `usercustomize.py` and `.pth` files unless isolated. HOME is passed through to
+    the child, so an agent could edit those files after approval. Fail closed: refused.
+    """
+    if name in _STARTUP_SHELLS:
+        return (
+            f"{name!r} reads user start-up files (e.g. ~/.zshenv, fish config) that are not pinned"
+        )
+    if _SHELL_RE.match(name):
+        return _shell_startup_reason(name, args)
+    if _PYTHON_RE.match(name) and not _python_isolation_ok(args):
+        return (
+            f"{name!r} loads user-site code (usercustomize, .pth files) that is not pinned; "
+            "run it as `-I` (isolated) or `-E -s`"
+        )
+    return None
+
+
+def _wrapper_in_tool_dir(head: str) -> bool:
+    """Whether a wrapper command word is found in a user tool dir (~/.local/bin, ...): its
+    content is not pinned, so a command using it is never script-approvable."""
+    return user_tool_head(head) is not None
+
+
+def _segment_env_reason(words: list[str], simple: _Simple | None = None) -> str | None:
+    """Why one simple command alters its environment or command resolution, else None.
+
+    Fails closed: a wrapper chain not seen through to a plain command head is a reason.
+    """
+    while words:
+        head = words[0]
+        if head == "coproc":
+            return _COPROC_REASON
+        if head in _PREFIX:
+            words = words[1:]
+            if head == "time":  # the keyword takes only -p (then optionally --)
+                while words and words[0] == "-p":
+                    words = words[1:]
+                if words and words[0].startswith("-"):
+                    return "'time' keyword with an option the check does not model"
+            continue
+        if _ASSIGN_OR_APPEND_RE.match(head):
+            return f"env-assignment prefix {head.partition('=')[0]!r}"
+        name = posixpath.basename(head)
+        if name in _ENV_ALTERING_HEADS:
+            return f"{name!r} alters the environment or command resolution"
+        if name in ("for", "select") and _sensitive_loop_var(words):
+            return f"a {name!r} loop assigns {words[1]!r}, which changes command resolution"
+        if builtin_reasons := _builtin_reasons([name, *words[1:]]):
+            return builtin_reasons[0]
+        wrapper = _WRAPPERS.get(name)
+        if wrapper is None:
+            return _startup_files_reason(name, words[1:]) or _opaque_reason(name, words, simple)
+        if _wrapper_in_tool_dir(head):
+            return f"wrapper {name!r} lives in a user tool dir and is not pinned"
+        status, rest = _skip_wrapper(wrapper, words[1:])
+        if status != "cmd" or rest[0].startswith("-"):
+            return f"{name!r} wrapper with an inline command body or unparsed form"
+        words = rest
+    return None
+
+
+def env_altering_reason(command: str) -> str | None:
+    """Why `command` may not carry an approve_script rule because of its environment.
+
+    Any env-assignment prefix (FOO=1 ./x.sh, PATH=... foo) or an env/exec/sudo-style head,
+    on any segment and after transparent wrappers (nice, timeout, ...), can change which
+    file runs or how it runs while the template stays the same. None: no such form.
+    """
+    if any(not os.path.isabs(entry) for entry in spawn_path().split(":")):
+        # shutil.which / the pin resolve a relative entry from the server's cwd, the shell
+        # from the command's cwd: they can name different files (fail closed)
+        return "the spawn PATH has a relative or empty entry"
+    tokens = _tokenize(command)
+    if tokens is None:
+        return "the command cannot be parsed"
+    if "$((" in command or any(_is_punct(t) and "((" in t for t in tokens):
+        # `((PATH=5))` / `$((HOME=5))` assign variables, `for ((...))` too: not tracked
+        return "an arithmetic command or expansion can assign variables the check cannot see"
+    if _PARAM_ASSIGN_RE.search(command):
+        return "a `${NAME:=value}` expansion can assign a sensitive variable"
+    for i, tok in enumerate(tokens):
+        # `name() { ... }`: a word directly followed by an empty `()` defines a function
+        if (
+            i > 0
+            and not _is_punct(tokens[i - 1])
+            and (tok.startswith("()") or (tok == "(" and tokens[i + 1 : i + 2] == [")"]))
+        ):
+            return "a function definition can replace the command it names"
+    for simple in _split_commands(tokens):
+        reason = _segment_env_reason(simple.words, simple)
+        if reason is not None:
+            return reason
+    return None
