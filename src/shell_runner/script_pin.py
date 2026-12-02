@@ -3813,6 +3813,81 @@ def _opaque_reason(name: str, words: list[str], simple: _Simple | None = None) -
     return None
 
 
+# Shells whose start-up files (~/.zshenv, fish config, ~/.cshrc) are read even for a script
+# run: no option set is modelled, so any use is refused.
+_STARTUP_SHELLS = frozenset({"zsh", "fish", "csh", "tcsh"})
+# Long options of a POSIX-style shell that cannot load a start-up file (everything else,
+# including --login, --interactive, --rcfile, --init-file and abbreviations, is refused).
+_SHELL_LONG_SAFE = frozenset({"--noprofile", "--norc", "--posix", "--restricted", "--verbose"})
+_PYTHON_VALUE_FLAGS = "WX"
+
+
+def _shell_startup_reason(name: str, args: list[str]) -> str | None:
+    """Why a bash/sh-style invocation may read a start-up file (login or interactive)."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-", "+", "--") or not arg.startswith(("-", "+")):
+            break
+        if arg.startswith("--"):
+            if arg not in _SHELL_LONG_SAFE:
+                return (
+                    f"{name!r} option {arg!r} may read a login/rc start-up file that is not pinned"
+                )
+        else:
+            body = arg[1:]
+            if "l" in body or "i" in body:
+                return f"{name!r} option {arg!r} (login/interactive) reads start-up files that are not pinned"
+            if "o" in body or "O" in body:
+                i += 1  # the option name is the next word
+        i += 1
+    return None
+
+
+def _python_isolation_ok(args: list[str]) -> bool:
+    """Whether python runs isolated (-I), or without environment (-E) and user site (-s)."""
+    flags: set[str] = set()
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            break
+        if arg.startswith("--"):
+            i += 2 if arg == "--check-hash-based-pycs" else 1
+            continue
+        for pos, ch in enumerate(arg[1:]):
+            if ch in _PYTHON_VALUE_FLAGS:
+                i += 0 if arg[pos + 2 :] else 1  # value is the next word
+                break
+            if ch in "cm":
+                break  # the rest is code / a module: later words are the program's
+            flags.add(ch)
+        i += 1
+    return "I" in flags or {"E", "s"} <= flags
+
+
+def _startup_files_reason(name: str, args: list[str]) -> str | None:
+    """Why an interpreter invocation loads start-up files the pin does not cover (issue #153).
+
+    `zsh` / `fish` / csh read ~/.zshenv, fish config, ~/.cshrc even for a script run; bash/sh
+    with -l / -i / --login / --rcfile / --init-file read ~/.bashrc / ~/.profile; python reads
+    user-site `usercustomize.py` and `.pth` files unless isolated. HOME is passed through to
+    the child, so an agent could edit those files after approval. Fail closed: refused.
+    """
+    if name in _STARTUP_SHELLS:
+        return (
+            f"{name!r} reads user start-up files (e.g. ~/.zshenv, fish config) that are not pinned"
+        )
+    if _SHELL_RE.match(name):
+        return _shell_startup_reason(name, args)
+    if _PYTHON_RE.match(name) and not _python_isolation_ok(args):
+        return (
+            f"{name!r} loads user-site code (usercustomize, .pth files) that is not pinned; "
+            "run it as `-I` (isolated) or `-E -s`"
+        )
+    return None
+
+
 def _wrapper_in_tool_dir(head: str) -> bool:
     """Whether a wrapper command word is found in a user tool dir (~/.local/bin, ...): its
     content is not pinned, so a command using it is never script-approvable."""
@@ -3843,7 +3918,7 @@ def _segment_env_reason(words: list[str], simple: _Simple | None = None) -> str 
             return f"a {name!r} loop assigns {words[1]!r}, which changes command resolution"
         wrapper = _WRAPPERS.get(name)
         if wrapper is None:
-            return _opaque_reason(name, words, simple)
+            return _startup_files_reason(name, words[1:]) or _opaque_reason(name, words, simple)
         if _wrapper_in_tool_dir(head):
             return f"wrapper {name!r} lives in a user tool dir and is not pinned"
         status, rest = _skip_wrapper(wrapper, words[1:])

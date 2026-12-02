@@ -186,7 +186,7 @@ def test_inline_code_and_stdin_programs_are_refused(command: str) -> None:
 
 @pytest.mark.parametrize(
     "command",
-    ["python3 ./x.py", "bash ./x.sh arg", "echo hi | grep h", "./x.sh <<< 'input'"],
+    ["python3 -I ./x.py", "bash ./x.sh arg", "echo hi | grep h", "./x.sh <<< 'input'"],
 )
 def test_script_runs_with_plain_options_stay_eligible(command: str) -> None:
     assert script_pin.env_altering_reason(command) is None
@@ -265,7 +265,7 @@ def test_review_round2_forms_are_refused(command: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "command", ["bash -e ./x.sh", "python3 -E ./x.py", "for f in a b; do ./x.sh; done"]
+    "command", ["bash -e ./x.sh", "python3 -E -s ./x.py", "for f in a b; do ./x.sh; done"]
 )
 def test_harmless_options_on_a_file_run_stay_eligible(command: str) -> None:
     assert script_pin.env_altering_reason(command) is None
