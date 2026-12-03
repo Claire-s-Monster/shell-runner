@@ -24,14 +24,17 @@ from one open descriptor and its (st_dev, st_ino, st_size, st_mtime_ns, st_ctime
 from that same descriptor (a file that changes while being hashed is unreadable). The
 executor re-checks those stats just before the spawn (changed: nothing is spawned), right
 after the spawn (changed: the child is killed) and when the command exits (changed: the
-result is failed with exit code -4 and a note). A swap (new inode) or an in-place rewrite
-(ctime, which user code cannot set) in any of those windows is therefore never reported as a
+result is failed with exit code -4 and a note). Stats are a fast pre-check only: a same-size
+rewrite within one kernel timestamp tick leaves them identical, so when they match the
+pinned files are re-hashed and compared with the pin (pin_content_unchanged); content is
+authoritative. A swap or rewrite in any of those windows is therefore never reported as a
 good run. Pinned files that are, or sit in a directory that is, world-writable are refused.
 NOT guaranteed: the shell still reads the file by path, so a swap that lands after the
 pre-spawn check can execute its bytes for the instant before the post-spawn check kills the
 run (detected and failed afterwards, not prevented). Commands run as the server's own uid,
 so the owner's files stay editable by the agent between approvals (only world-writability is
-refused); a filesystem with coarse ctime granularity can miss two edits within one tick. Only
+refused); the remaining hash-to-read window (a rewrite that is reverted before the re-hash)
+is tracked in issue #160. Only
 approve_script runs are guarded: the approve_once pin (pin_matches) keeps the old
 hash-then-open window.
 
@@ -4231,13 +4234,14 @@ def _world_writable_pinned(stats: StatMap) -> bool:
 
 
 def pin_stats_unchanged(stats: StatMap) -> bool:
-    """Whether every file pinned in `stats` is still the very file that was hashed.
+    """Whether every file pinned in `stats` still has the stat key it was hashed with.
 
-    Compares (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) of each pinned path (a
-    swap or in-place rewrite changes at least the inode or the ctime, which user code
-    cannot set), that an absent candidate is still absent, and that a pinned head link still
-    resolves to the same realpath. False on any difference: the caller must not trust the
-    run. An empty map is not a pin and is never "unchanged".
+    Compares (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) of each pinned path, that an
+    absent candidate is still absent, and that a pinned head link still resolves to the same
+    realpath. A necessary-but-not-sufficient check: a same-size rewrite inside one kernel
+    timestamp tick leaves the tuple identical, so equal stats prove nothing. Content
+    verification (pin_content_unchanged) is authoritative. False on any difference: the
+    caller must not trust the run. An empty map is not a pin and is never "unchanged".
     """
     if not stats:
         return False
@@ -4253,6 +4257,28 @@ def pin_stats_unchanged(stats: StatMap) -> bool:
         except (OSError, ValueError):
             return False
         if current != expected:
+            return False
+    return True
+
+
+def pin_content_unchanged(stats: StatMap, paths: dict[str, str]) -> bool:
+    """Whether the pinned files still hash to `paths`, after a passing stat check.
+
+    Authoritative post-spawn check: stats first (fast), then a re-hash of every pinned file
+    against its recorded sha256 / MISSING. Fail closed: an unreadable or over-budget file,
+    or an empty pin, counts as changed. The hash-to-read window that remains is issue #160.
+    """
+    if not paths or not pin_stats_unchanged(stats):
+        return False
+    budget = [MAX_TOTAL_BYTES + MAX_FOLDER_BYTES + MAX_ELF_BYTES]
+    elf_budget = [MAX_ELF_BYTES]
+    for path, expected in paths.items():
+        if path.startswith(LINK_PREFIX):
+            continue  # link chains are covered by the stats check
+        try:
+            if _file_sha256(path, budget, large_elf_budget=elf_budget) != expected:
+                return False
+        except (OSError, ValueError):
             return False
     return True
 
@@ -4293,6 +4319,7 @@ def approval_pin_matches(
     expected_sha256: str | None,
     expected_paths: dict[str, str] | None = None,
     stats_out: StatMap | None = None,
+    paths_out: dict[str, str] | None = None,
 ) -> bool:
     """Recompute the approve_script pin; False on any change or an unusable pin.
 
@@ -4300,6 +4327,8 @@ def approval_pin_matches(
     so the same content at another path or under another cwd never matches.
     stats_out: on a match, receives the descriptor stats the digest was read from, for
     pin_stats_unchanged to re-check after the command is spawned.
+    paths_out: on a match, receives the pinned {realpath: sha256} map, for
+    pin_content_unchanged.
     """
     if not expected_sha256 or expected_sha256 == UNPINNABLE:
         return False
@@ -4310,6 +4339,8 @@ def approval_pin_matches(
         return False
     if stats_out is not None:
         stats_out.update(pin.stats)
+    if paths_out is not None:
+        paths_out.update(pin.paths)
     return True
 
 

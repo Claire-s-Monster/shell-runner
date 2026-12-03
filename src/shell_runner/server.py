@@ -492,8 +492,9 @@ async def _apply_script_approval(
     # Re-check path(s) and content right before dispatch, as an approve_once run does. The
     # stats of the descriptors it hashed are re-checked after the spawn (_pin_guard).
     stats: script_pin.StatMap = {}
+    paths: dict[str, str] = {}
     if pinned is None or not await asyncio.to_thread(
-        script_pin.approval_pin_matches, req.command, req.cwd, pinned[0], pinned[1], stats
+        script_pin.approval_pin_matches, req.command, req.cwd, pinned[0], pinned[1], stats, paths
     ):
         return dataclasses.replace(
             cls,
@@ -517,6 +518,7 @@ async def _apply_script_approval(
             flagged=int(cls.flagged),
             approval_rule=ApprovalRuleMatch("script", approval_id, cls.template, "honoured"),
             script_stats=stats,
+            script_paths=paths,
         ),
         telemetry_writer,
         catalog_writer,
@@ -525,7 +527,11 @@ async def _apply_script_approval(
 
 
 def _approved_pin_unchanged(
-    command: str, cwd: str, prompt: dict, stats_out: script_pin.StatMap | None = None
+    command: str,
+    cwd: str,
+    prompt: dict,
+    stats_out: script_pin.StatMap | None = None,
+    paths_out: dict[str, str] | None = None,
 ) -> bool:
     """Whether a consumed approval's command still matches its pin(s). Blocking.
 
@@ -538,7 +544,7 @@ def _approved_pin_unchanged(
     if prompt.get("approve_decision") != "approve_script":
         return True
     return script_pin.approval_pin_matches(
-        command, cwd, prompt.get("script_approval_sha256"), None, stats_out
+        command, cwd, prompt.get("script_approval_sha256"), None, stats_out, paths_out
     )
 
 
@@ -1128,8 +1134,9 @@ async def _execute_approved_command(
     # Legacy / raced approvals of an unpinnable command never execute either.
     # A prompt stored without a pin that now has something to pin counts as changed.
     consumed_stats: script_pin.StatMap = {}
+    consumed_paths: dict[str, str] = {}
     if recheck_cls.script_unpinnable or not await asyncio.to_thread(
-        _approved_pin_unchanged, req.command, req.cwd, prompt, consumed_stats
+        _approved_pin_unchanged, req.command, req.cwd, prompt, consumed_stats, consumed_paths
     ):
         return await _reprompt_script_changed(req, recheck_cls, t0)
 
@@ -1147,6 +1154,7 @@ async def _execute_approved_command(
             flagged=int(recheck_cls.flagged),
             approval_id=prompt["id"],
             script_stats=consumed_stats or None,
+            script_paths=consumed_paths or None,
         ),
         telemetry_writer,
         catalog_writer,
@@ -1176,6 +1184,7 @@ class _DispatchContext:
     approval_rule: ApprovalRuleMatch | None = None  # template/verb rule that promoted it (#104)
     # approve_script (#153): descriptor stats of the pinned files, re-checked after the spawn
     script_stats: script_pin.StatMap | None = None
+    script_paths: dict[str, str] | None = None  # the pinned {realpath: sha256}, re-hashed too
 
 
 def _pin_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
@@ -1183,7 +1192,8 @@ def _pin_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
     stats = ctx.script_stats
     if not stats:
         return None
-    return lambda: script_pin.pin_stats_unchanged(stats)
+    paths = ctx.script_paths or {}
+    return lambda: script_pin.pin_content_unchanged(stats, paths)
 
 
 def _detach_cap_error(cap: int) -> HTTPException:

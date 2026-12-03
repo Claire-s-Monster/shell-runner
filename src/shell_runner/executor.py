@@ -795,6 +795,17 @@ async def reconcile_units(db: Persistence, backend: UnitBackend | None = None) -
     return changed
 
 
+async def _pin_guard_changed(pin_guard: Callable[[], bool] | None) -> bool:
+    """Run the (re-hashing) pin guard off the event loop; an error counts as changed."""
+    if pin_guard is None:
+        return False
+    try:
+        return not await asyncio.to_thread(pin_guard)
+    except Exception:
+        logger.exception("pin guard failed; treating the pinned script as changed")
+        return True
+
+
 async def execute_background(
     *,
     command: str,
@@ -839,7 +850,7 @@ async def execute_background(
 
     # swapped or rewritten between the approval check and here: spawn a no-op instead of the
     # command; the job then fails with PIN_CHANGED_EXIT (see _watch)
-    pin_changed = pin_guard is not None and not pin_guard()
+    pin_changed = await _pin_guard_changed(pin_guard)
 
     stdout_file = stdout_path.open("wb")
     stderr_file = stderr_path.open("wb")
@@ -867,9 +878,14 @@ async def execute_background(
     stdout_file.close()
     stderr_file.close()
 
-    if pin_guard is not None and not pin_changed and not pin_guard():
-        pin_changed = True  # swapped between the pre-spawn check and the spawn: stop it now
-        await _terminate_group_async(proc)
+    try:
+        if not pin_changed and await _pin_guard_changed(pin_guard):
+            pin_changed = True  # swapped between the pre-spawn check and the spawn: stop it now
+            await _terminate_group_async(proc)
+    except asyncio.CancelledError:
+        # Cancelled during the awaited re-hash: the child is not tracked yet, so kill it here.
+        await asyncio.shield(_terminate_group_async(proc))
+        raise
 
     try:
         await asyncio.to_thread(
@@ -907,7 +923,7 @@ async def execute_background(
             try:
                 await asyncio.wait_for(proc.wait(), timeout=effective_timeout)
                 rc = proc.returncode
-                changed = pin_changed or (pin_guard is not None and not pin_guard())
+                changed = pin_changed or await _pin_guard_changed(pin_guard)
                 if changed:
                     rc = PIN_CHANGED_EXIT
                     with contextlib.suppress(OSError), stderr_path.open("ab") as fh:

@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from shell_runner import executor, script_pin
 from shell_runner.persistence import Persistence
-from shell_runner.server import app
+from shell_runner.server import _DispatchContext, _pin_guard, app
 
 AGENT = "focused-code-modifier"
 CHANGED = executor.PIN_CHANGED_EXIT
@@ -209,7 +209,12 @@ def test_the_pin_records_the_hashed_descriptors_stat(tmp_path: Path) -> None:
 def test_stats_detect_swap_rewrite_and_a_created_candidate(tmp_path: Path) -> None:
     script = tmp_path / "job.sh"
     script.write_text("echo hi\n")
-    time.sleep(0.05)  # kernel timestamps tick coarsely: a rewrite in the same tick is invisible
+    # Kernel timestamps tick coarsely: a rewrite in the same tick is invisible. Wait until the
+    # clock is provably past the file's ctime by a full margin instead of a fixed sleep.
+    created = script.stat().st_ctime_ns
+    deadline = time.monotonic() + 5
+    while time.time_ns() - created < 50_000_000 and time.monotonic() < deadline:
+        time.sleep(0.01)
     pin = _pin(tmp_path)
 
     st = script.stat()
@@ -226,6 +231,59 @@ def test_stats_detect_swap_rewrite_and_a_created_candidate(tmp_path: Path) -> No
     (tmp_path / "later.sh").write_text("x\n")
     assert not script_pin.pin_stats_unchanged(absent)
     assert not script_pin.pin_stats_unchanged({})  # nothing pinned is never "unchanged"
+
+
+def test_guard_detects_a_same_size_swap_with_identical_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "job.sh"
+    script.write_text("echo hi\n")
+    pin = _pin(tmp_path)
+    script.write_text("echo ho\n")  # same size, content differs
+    # Force the stat tuple to look untouched (a rewrite inside one timestamp tick).
+    monkeypatch.setattr(script_pin, "pin_stats_unchanged", lambda _stats: True)
+    assert script_pin.pin_stats_unchanged(pin.stats)
+    assert not script_pin.pin_content_unchanged(pin.stats, pin.paths)
+    ctx = _DispatchContext(
+        template="t",
+        command_tier=0,
+        final_tier=0,
+        matched_rule_pattern=None,
+        matched_rule_category=None,
+        decision_path=[],
+        normalizer_warnings=[],
+        protected_path_match=None,
+        flagged=0,
+        script_stats=pin.stats,
+        script_paths=pin.paths,
+    )
+    guard = _pin_guard(ctx)
+    assert guard is not None
+    assert guard() is False
+
+
+def test_guard_passes_an_unchanged_file(tmp_path: Path) -> None:
+    (tmp_path / "job.sh").write_text("echo hi\n")
+    pin = _pin(tmp_path)
+    assert script_pin.pin_content_unchanged(pin.stats, pin.paths)
+    assert not script_pin.pin_content_unchanged(pin.stats, {})  # nothing pinned: never unchanged
+    assert not script_pin.pin_content_unchanged({}, pin.paths)
+    ctx = _DispatchContext(
+        template="t",
+        command_tier=0,
+        final_tier=0,
+        matched_rule_pattern=None,
+        matched_rule_category=None,
+        decision_path=[],
+        normalizer_warnings=[],
+        protected_path_match=None,
+        flagged=0,
+        script_stats=pin.stats,
+        script_paths=pin.paths,
+    )
+    guard = _pin_guard(ctx)
+    assert guard is not None
+    assert guard() is True
 
 
 def test_a_world_writable_script_or_directory_is_not_approvable(tmp_path: Path) -> None:
