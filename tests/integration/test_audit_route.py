@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -171,6 +172,25 @@ def test_window_absolute_and_relative(client: TestClient, seeded: None) -> None:
     since = (datetime.now(UTC) - timedelta(days=3)).isoformat()
     until = (datetime.now(UTC) - timedelta(hours=1, minutes=30)).isoformat()
     assert _audit(client, since=since, until=until)["count"] == 2
+
+
+@pytest.mark.parametrize("tz", ["UTC", "America/Chicago"])
+def test_relative_window_is_utc_in_any_tz(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tz: str
+) -> None:
+    monkeypatch.setenv("TZ", tz)
+    time.tzset()
+    try:
+        _call("agent-r", "executed", timedelta(minutes=5))
+        assert _audit(client, since="1h")["count"] == 1
+        assert _audit(client, since="30m")["count"] == 1
+        assert _audit(client, since="1m")["count"] == 0
+        assert _audit(client, until="1m")["count"] == 1
+        assert _audit(client, until="10m")["count"] == 0
+        assert _audit(client, since="1h", until="1m")["count"] == 1
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_bad_time_is_400(client: TestClient) -> None:
