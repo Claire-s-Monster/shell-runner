@@ -1989,8 +1989,7 @@ def _prompt_detail(row: dict) -> PendingPromptDetail:
     (issue #37).
 
     Uses `row.get` for the optional columns because not every query against
-    pending_prompts selects every column (e.g. get_pending_prompt does not
-    select created_at, but list_pending_prompts does).
+    pending_prompts selects every column.
     """
     return PendingPromptDetail(
         id=row["id"],

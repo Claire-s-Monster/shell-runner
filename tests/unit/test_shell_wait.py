@@ -397,3 +397,41 @@ async def test_wait_on_prompt_near_deadline_checks_once_without_sleeping(
     assert out.prompt.state == "waiting"
     assert out.prompt.waited_s is not None
     assert out.prompt.waited_s < 1
+
+
+# --- issue #112: approve_once then shell_wait ----------------------------------
+
+
+async def test_approved_prompt_waits_as_approved_with_created_at(
+    db: Persistence, tmp_path: Path
+) -> None:
+    pid = _make_prompt(db, tmp_path)
+    before = server_module._prompt_detail(db.get_pending_prompt(pid) or {})
+    assert before.created_at is not None
+
+    outcome = db.decide_prompt(prompt_id=pid, decision="approve_once", approver_agent_id="boss")
+    assert outcome.token is not None
+
+    echo = server_module._prompt_detail(db.get_pending_prompt(pid) or {})
+    assert echo.created_at == before.created_at
+    assert echo.expires_at is not None
+    assert echo.consumed_at is None
+    listed = {r["id"]: r for r in db.list_pending_prompts(include_resolved=True)}
+    assert listed[pid]["created_at"] == before.created_at
+
+    resp = await shell_wait_route(ShellWaitRequest(prompt_id=pid, agent_id="test-agent", wait_s=0))
+    assert resp.state == "approved"
+    assert resp.approve_token == outcome.token
+
+
+async def test_past_expiry_still_waits_as_expired(db: Persistence, tmp_path: Path) -> None:
+    pid = _make_prompt(db, tmp_path)
+    db.decide_prompt(prompt_id=pid, decision="approve_once", approver_agent_id="boss")
+    with db._write_conn() as conn:
+        conn.execute(
+            "UPDATE pending_prompts SET expires_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", pid),
+        )
+    resp = await shell_wait_route(ShellWaitRequest(prompt_id=pid, agent_id="test-agent", wait_s=0))
+    assert resp.state == "expired"
+    assert resp.approve_token is None

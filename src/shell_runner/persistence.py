@@ -1781,7 +1781,7 @@ class Persistence:
                 SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                        command_tier, matched_rule_category, expires_at,
                        approve_token, approve_decision, approved_at, consumed_at,
-                       detach, script_sha256, script_approval_sha256
+                       created_at, detach, script_sha256, script_approval_sha256
                 FROM pending_prompts WHERE id = ?
                 """,
                 (prompt_id,),
