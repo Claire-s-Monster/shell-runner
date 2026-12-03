@@ -30,6 +30,8 @@ from shell_runner.server import _DispatchContext, _epoch_guard, _pin_guard, app
 AGENT = "focused-code-modifier"
 AGENT_FREE = "focused-ghc-ci-analyzer"  # ALWAYS_APPROVE cap: template/verb rules apply uncapped
 CHANGED = executor.PIN_CHANGED_EXIT
+# Generous cap for polls that exit as soon as their condition holds (never a timing assertion).
+POLL_DEADLINE_S = 60
 
 
 @pytest.fixture(autouse=True)
@@ -325,7 +327,7 @@ def test_an_unrelated_revocation_between_match_and_dispatch_still_runs(
     assert fired
     assert server_module.db.rule_epoch() == epoch + 1  # the unrelated rule really was revoked
     assert result["decision"] in ("executed", "running"), result
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + POLL_DEADLINE_S
     while not marker.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert marker.exists()
@@ -362,7 +364,7 @@ def test_an_unrelated_revocation_right_before_the_spawn_still_runs(
     assert fired
     assert result["decision"] in ("executed", "running"), result
     assert "revoked" not in result["stderr"]
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + POLL_DEADLINE_S
     while not marker.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert marker.exists()
@@ -458,7 +460,7 @@ def test_a_background_run_stopped_by_the_epoch_guard_is_marked_in_the_audit_row(
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["decision"] == "running", body
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + POLL_DEADLINE_S
     while server_module.RULE_REVOKED not in _audit_path(body["telemetry_id"]):
         assert time.monotonic() < deadline, "the audit row never got the revoked marker"
         time.sleep(0.05)
@@ -481,14 +483,81 @@ def test_the_executor_epoch_guard_stops_before_and_after_the_spawn(tmp_path: Pat
         calls.append(1)
         return len(calls) < 2  # allows the pre-spawn check, fails the post-spawn one
 
-    started = time.monotonic()
+    # No wall-clock bound: if the child were not killed, execute() would wait out the sleep and
+    # then touch the marker, which the assertion below catches regardless of machine load.
     after = executor.execute(
         command=f"sleep 8; touch {marker}", cwd=str(tmp_path), epoch_guard=revoked_after_spawn
     )
-    assert time.monotonic() - started < 6, "the child was not killed"
     assert after.exit_code == CHANGED
     assert after.rule_revoked
     assert "was revoked" in after.stderr
+    assert not marker.exists()
+
+
+def _broken_guard() -> bool:
+    raise RuntimeError("database is locked")
+
+
+def test_an_epoch_guard_error_fails_closed_without_claiming_a_revocation(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    result = executor.execute(
+        command=f"touch {marker}", cwd=str(tmp_path), epoch_guard=_broken_guard
+    )
+    assert result.exit_code == CHANGED
+    assert not result.rule_revoked
+    assert "check failed" in result.stderr
+    assert "was revoked before it ran" not in result.stderr
+    assert not marker.exists()
+
+
+def test_a_background_epoch_guard_error_fails_closed_without_claiming_a_revocation(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    db = Persistence(db_path=tmp_path / "bg.sqlite3")
+    marker = tmp_path / "ran"
+    telemetry_id = db.record_call(
+        agent_id=AGENT,
+        cwd=str(tmp_path),
+        raw_cmd=f"touch {marker}",
+        normalized_template="touch <path>",
+        command_tier=2,
+        final_tier=2,
+        decision="running",
+        matched_rule_pattern=None,
+        matched_rule_category=None,
+        exit_code=None,
+        stdout_bytes=0,
+        stderr_bytes=0,
+        duration_ms=0,
+        decision_path=[],
+        normalizer_warnings=[],
+    )
+
+    async def run() -> dict:
+        job_id = await executor.execute_background(
+            command=f"touch {marker}",
+            cwd=str(tmp_path),
+            telemetry_id=telemetry_id,
+            agent_id=AGENT,
+            persistence=db,
+            track_completion=True,
+            epoch_guard=_broken_guard,
+        )
+        try:
+            assert await executor.wait_for_job(job_id, POLL_DEADLINE_S)
+        finally:
+            executor.discard_job_tracking(job_id)
+        job = db.get_job(job_id)
+        assert job is not None
+        return job
+
+    job = asyncio.run(run())
+    assert job["exit_code"] == CHANGED
+    stderr = Path(job["stderr_path"]).read_text()
+    assert "check failed" in stderr
+    assert "was revoked before it ran" not in stderr
     assert not marker.exists()
 
 
@@ -548,7 +617,7 @@ def test_stats_detect_swap_rewrite_and_a_created_candidate(tmp_path: Path) -> No
     # Kernel timestamps tick coarsely: a rewrite in the same tick is invisible. Wait until the
     # clock is provably past the file's ctime by a full margin instead of a fixed sleep.
     created = script.stat().st_ctime_ns
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + POLL_DEADLINE_S
     while time.time_ns() - created < 50_000_000 and time.monotonic() < deadline:
         time.sleep(0.01)
     pin = _pin(tmp_path)

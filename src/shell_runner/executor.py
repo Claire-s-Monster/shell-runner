@@ -58,6 +58,12 @@ RULE_REVOKED_MESSAGE = (
 )
 
 
+GUARD_ERROR_MESSAGE = (
+    "shell-runner: the approval-rule check failed (database error) before the command could "
+    "be confirmed as still approved; the run was stopped (fail closed), not because the rule "
+    "was revoked. Its result must not be trusted. Retry the command.\n"
+)
+
 # decision_path step the audit row of such a run carries (issue #156)
 RULE_REVOKED_MARKER = "approval_rule_revoked_before_dispatch"
 
@@ -74,8 +80,14 @@ def _guard_stop_message(
     epoch_guard (rule revoked since the match) is cheap and checked first; pin_guard
     re-hashes the pinned files.
     """
-    if epoch_guard is not None and not epoch_guard():
-        return RULE_REVOKED_MESSAGE
+    if epoch_guard is not None:
+        try:
+            allowed = epoch_guard()
+        except Exception:
+            logger.exception("rule epoch guard failed; stopping the run (fail closed)")
+            return GUARD_ERROR_MESSAGE
+        if not allowed:
+            return RULE_REVOKED_MESSAGE
     if pin_guard is not None and not pin_guard():
         return PIN_CHANGED_MESSAGE
     return None
@@ -846,9 +858,18 @@ async def _pin_guard_changed(pin_guard: Callable[[], bool] | None) -> bool:
 async def _guard_stop_message_async(
     pin_guard: Callable[[], bool] | None, epoch_guard: Callable[[], bool] | None
 ) -> str | None:
-    """_guard_stop_message with both guards run off the event loop (errors count as stop)."""
-    if epoch_guard is not None and await _pin_guard_changed(epoch_guard):
-        return RULE_REVOKED_MESSAGE
+    """_guard_stop_message with both guards run off the event loop (errors count as stop).
+
+    An epoch_guard error fails closed but is reported as a failed check, not as a revocation.
+    """
+    if epoch_guard is not None:
+        try:
+            allowed = await asyncio.to_thread(epoch_guard)
+        except Exception:
+            logger.exception("rule epoch guard failed; stopping the run (fail closed)")
+            return GUARD_ERROR_MESSAGE
+        if not allowed:
+            return RULE_REVOKED_MESSAGE
     if await _pin_guard_changed(pin_guard):
         return PIN_CHANGED_MESSAGE
     return None
