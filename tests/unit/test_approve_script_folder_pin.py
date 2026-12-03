@@ -8,6 +8,7 @@ imports its submodules. approve_script now also pins the source files in the scr
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -536,5 +537,8 @@ def test_stats_cover_folder_files(pyproj: Path) -> None:
     pin = pin_of(PY, pyproj)
     assert str((pyproj / "util.py").resolve()) in pin.stats
     assert script_pin.pin_stats_unchanged(pin.stats)
-    _edit_sibling(pyproj)
+    util = pyproj / "util.py"
+    before = util.stat().st_mtime_ns
+    _edit_sibling(pyproj)  # same size: bump mtime explicitly, never rely on a timestamp tick
+    os.utime(util, ns=(before + 1_000_000_000, before + 1_000_000_000))
     assert not script_pin.pin_stats_unchanged(pin.stats)
