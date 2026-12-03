@@ -17,6 +17,7 @@ Routes:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
@@ -2870,6 +2871,26 @@ async def _kill_unit_job_locked(job: dict) -> ShellKillResponse:
     return ShellKillResponse(killed=True, reason="unit stopped")
 
 
+def _record_killed_sync(job_id: str, expected_status: str) -> None:
+    db.update_job_status(
+        job_id,
+        status="killed",
+        finished_at=_now_iso(),
+        only_if_status=expected_status,
+    )
+
+
+async def _record_killed(job_id: str, expected_status: str) -> None:
+    """Write status 'killed' (finished_at = now) only if the row still has
+    expected_status; a no-op if _watch() already recorded the outcome."""
+    await asyncio.to_thread(_record_killed_sync, job_id, expected_status)
+
+
+def _record_killed_best_effort(job_id: str, expected_status: str) -> None:
+    with contextlib.suppress(Exception):
+        _record_killed_sync(job_id, expected_status)
+
+
 @app.post("/tools/shell_kill", response_model=ShellKillResponse)
 async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
     job = db.get_job(body.job_id)
@@ -2890,28 +2911,44 @@ async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
     if job["kind"] == "unit":
         return await _kill_unit_job(job)
     sig = getattr(signal, body.sig, signal.SIGTERM)
+    # The row was confirmed "running" above with no await since, and the first
+    # signal below is sent before kill_job_process first yields, so job["pid"]
+    # still belongs to this job (no recycled pid/pgid of a finished job).
+    # issue #46 — record who killed it: the job id goes into an in-memory,
+    # process-local registry (jobs are owned by the process that spawned them,
+    # so there is deliberately no cross-process mechanism), then we signal, and
+    # only afterwards write "killed" conditionally on the row still being
+    # non-terminal. _watch() (executor.py) records "killed" too, instead of a
+    # failed/exit-code status, if it sees the exit first; the first write wins.
+    # Nothing is persisted before the signal, so a crash or signal failure
+    # leaves a truthful "running" row and needs no rollback.
+    executor.mark_kill_requested(body.job_id)
     try:
-        os.kill(job["pid"], sig)
-        # issue #46 — persist the terminal status ourselves: this is what makes
-        # an external shell_kill distinguishable from an executor timeout in
-        # the DB afterwards. _watch() (executor.py) now skips its own update
-        # once the row is already terminal, so this write is not clobbered by
-        # the background watcher racing to record its own outcome.
-        await asyncio.to_thread(
-            db.update_job_status, body.job_id, status="killed", finished_at=_now_iso()
-        )
-        logger.info(
-            "shell_kill terminated job %s (pid %d) with %s",
-            body.job_id,
-            job["pid"],
-            body.sig,
-        )
-        return ShellKillResponse(killed=True, sig=body.sig)
-    except ProcessLookupError:
-        await asyncio.to_thread(
-            db.update_job_status, body.job_id, status="killed", finished_at=_now_iso()
-        )
-        return ShellKillResponse(killed=True, reason="process already gone, status updated")
+        try:
+            escalated = await executor.kill_job_process(job["pid"], sig)
+        except ProcessLookupError:
+            await _record_killed(body.job_id, job["status"])
+            return ShellKillResponse(killed=True, reason="process already gone, status updated")
+        except asyncio.CancelledError:
+            # The group was already SIGKILLed on cancellation (see
+            # executor._wait_group_gone_async); record it from a worker thread
+            # without awaiting (the registry is cleared below, so _watch() would
+            # otherwise record a failed/exit-code status).
+            asyncio.get_running_loop().run_in_executor(
+                None, _record_killed_best_effort, body.job_id, job["status"]
+            )
+            raise
+        await _record_killed(body.job_id, job["status"])
+    finally:
+        executor.clear_kill_requested(body.job_id)
+    logger.info(
+        "shell_kill terminated job %s (pid %d) with %s (escalated=%s)",
+        body.job_id,
+        job["pid"],
+        body.sig,
+        escalated,
+    )
+    return ShellKillResponse(killed=True, sig=body.sig, escalated=escalated)
 
 
 @app.get("/health", response_model=HealthResponse)

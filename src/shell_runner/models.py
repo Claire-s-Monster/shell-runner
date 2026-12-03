@@ -455,3 +455,4 @@ class ShellKillResponse(BaseModel):
     killed: bool
     sig: str | None = None
     reason: str | None = None
+    escalated: bool = False

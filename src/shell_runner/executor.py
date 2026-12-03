@@ -100,6 +100,7 @@ DEFAULT_TIMEOUT_S = 30
 # after SIGTERM before we escalate to SIGKILL. Module-level so tests can
 # monkeypatch it to keep timeout tests fast.
 TERMINATE_GRACE_S = 3.0
+_GROUP_POLL_S = 0.05  # probe interval while waiting for the whole group to exit
 
 DEFAULT_INLINE_BUDGET_S = 20
 
@@ -402,34 +403,42 @@ def validate_cwd(cwd: str) -> str | None:
 
 
 def _signal_group(pid: int, sig: int) -> None:
-    """Send sig to the process group of pid, falling back to the bare pid.
+    """Send sig to the process group led by child pid, falling back to the bare pid.
 
-    Never signals shell-runner's own process group: if the child's pgid
-    matches ours (e.g. start_new_session failed to take effect), falls back
-    to signalling the bare child pid instead of killpg, to avoid the server
-    SIGTERM/SIGKILL-ing itself. Swallows ProcessLookupError/PermissionError
-    at every signal site since the process (or its group) may already have
-    exited by the time we signal it.
+    Never signals shell-runner's own process group (see _child_pgid). The
+    group is addressed as pgid == pid, not via getpgid(pid), so it still works
+    after the leader was reaped while descendants remain. Swallows
+    ProcessLookupError (the group may already be gone); PermissionError is
+    logged at warning level, since the group then keeps running.
     """
-    try:
-        pgid: int | None = os.getpgid(pid)
-    except ProcessLookupError:
-        pgid = None
-    if pgid is not None and pgid == os.getpgid(0):
+    pgid = _child_pgid(pid)
+    if pgid is None:
         logger.warning(
-            "Child pid %d shares shell-runner's own process group (%d); "
+            "Child pid %d is shell-runner's own process group; "
             "signalling pid directly instead of killpg",
             pid,
-            pgid,
         )
-        pgid = None
     try:
         if pgid is not None:
             os.killpg(pgid, sig)
         else:
             os.kill(pid, sig)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         pass
+    except PermissionError:
+        logger.warning("Permission denied signalling pid/group %d with signal %d", pid, sig)
+
+
+def _child_pgid(pid: int) -> int | None:
+    """The process group of a child spawned with start_new_session=True.
+
+    Such a child is its own session and group leader, so pgid == pid by
+    construction. Computing it instead of calling getpgid(pid) keeps it valid
+    after the leader has exited and been reaped while descendants still hold
+    the group (a pgid stays reserved while any member exists). Returns None
+    only when pid is shell-runner's own group, which must never be killpg'd.
+    """
+    return None if pid == os.getpgrp() else pid
 
 
 def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
@@ -444,29 +453,162 @@ def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
     window. Callers still call communicate() afterwards to drain any
     buffered pipe output.
     """
+    pgid = _child_pgid(proc.pid)  # == pid; valid even once the leader is reaped
+    deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
     try:
         proc.wait(timeout=TERMINATE_GRACE_S)
-        return
     except subprocess.TimeoutExpired:
-        pass
-    _signal_group(proc.pid, signal.SIGKILL)
+        _signal_group(proc.pid, signal.SIGKILL)
+        return
+    if pgid is None:
+        return
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            _sigkill_group(pgid, log_denied=True)
+            return
+        time.sleep(_GROUP_POLL_S)
 
 
 async def _terminate_group_async(proc: asyncio.subprocess.Process) -> None:
     """Async counterpart of _terminate_group_sync for the background job path.
 
-    SIGTERM the process group led by proc, then SIGKILL it if still alive
-    after TERMINATE_GRACE_S. Callers must still await proc.wait() afterwards
-    to finish reaping.
+    SIGTERM the process group led by proc, wait (bounded by TERMINATE_GRACE_S)
+    for the whole group to exit, then SIGKILL it if any member remains.
+    Callers must still await proc.wait() afterwards to finish reaping.
     """
+    pgid = _child_pgid(proc.pid)  # == pid; valid even once the leader is reaped
+    deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
     try:
         await asyncio.wait_for(proc.wait(), timeout=TERMINATE_GRACE_S)
-        return
     except TimeoutError:
+        _signal_group(proc.pid, signal.SIGKILL)
+        return
+    except asyncio.CancelledError:
+        # Cancelled during the grace wait: do not leave the group running.
+        _signal_group(proc.pid, signal.SIGKILL)
+        raise
+    if pgid is None:
+        return
+    await _wait_group_gone_async(pgid, deadline, log_denied=True)
+
+
+async def _wait_group_gone_async(pgid: int, deadline: float, *, log_denied: bool = False) -> bool:
+    """Poll until group pgid is empty; SIGKILL it at the deadline.
+
+    Returns True if escalation to SIGKILL happened. Polling stops at the first
+    ESRCH (see _group_alive). Does not wait on the leader with os.kill(pid, 0):
+    an unreaped zombie leader would look alive. If the task is cancelled while
+    waiting, the group is SIGKILLed synchronously before the cancellation
+    propagates, so a TERM-ignoring member cannot outlive the cancelled request.
+    A PermissionError from the SIGKILL propagates unless log_denied is set.
+    """
+    try:
+        while _group_alive(pgid):
+            if time.monotonic() >= deadline:
+                _sigkill_group(pgid, log_denied=log_denied)
+                return True
+            await asyncio.sleep(_GROUP_POLL_S)
+    except asyncio.CancelledError:
+        _sigkill_group(pgid, log_denied=True)
+        raise
+    return False
+
+
+async def _terminate_pgid_async(pgid: int, first_sig: int) -> bool:
+    """Signal group pgid with first_sig, wait up to TERMINATE_GRACE_S for it to
+    empty, then SIGKILL any survivor. Returns True if it had to escalate.
+
+    The first signal is sent before any await. PermissionError (first signal or
+    SIGKILL) propagates to the caller instead of being reported as success.
+    """
+    deadline = time.monotonic() + TERMINATE_GRACE_S
+    try:
+        os.killpg(pgid, first_sig)
+    except ProcessLookupError:
+        return False
+    return await _wait_group_gone_async(pgid, deadline)
+
+
+_TERMINATING_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT})
+
+
+async def kill_job_process(pid: int, sig: int) -> bool:
+    """Deliver sig to the process group of background job pid (shell_kill).
+
+    Returns True if a terminating signal was ignored by some group member and
+    the group had to be SIGKILLed after TERMINATE_GRACE_S. Non-terminating
+    signals and SIGKILL are delivered without waiting. The group is pgid == pid
+    (start_new_session=True), so it is still signalled after the leader was
+    reaped while descendants survive; the bare pid is used only where killpg
+    would hit shell-runner's own group (see _child_pgid). Raises
+    ProcessLookupError if the group is gone and PermissionError if the signal
+    (or the SIGKILL escalation) is denied. The first signal is sent before any
+    await, so the caller can read the job row and signal with no await between.
+    """
+    pgid = _child_pgid(pid)
+    if pgid is None:
+        os.kill(pid, sig)
+        return False
+    if sig not in _TERMINATING_SIGNALS:
+        os.killpg(pgid, sig)
+        return False
+    return await _terminate_pgid_async(pgid, sig)
+
+
+# Job ids for which shell_kill has been requested and not yet finished. In-memory
+# and process-local on purpose: background jobs are owned (spawned and watched)
+# by the process that runs them, so _watch() and the shell_kill route share this
+# set; there is deliberately no cross-process mechanism. _watch() records
+# "killed" instead of a failed/exit-code status for these jobs.
+_kill_requested: set[str] = set()
+
+
+def mark_kill_requested(job_id: str) -> None:
+    _kill_requested.add(job_id)
+
+
+def clear_kill_requested(job_id: str) -> None:
+    _kill_requested.discard(job_id)
+
+
+def _group_alive(pgid: int) -> bool:
+    """True while any member of process group pgid exists.
+
+    killpg(pgid, 0) raising ESRCH means the group is empty; EPERM means a
+    member exists that we cannot signal, so it counts as alive. A pgid cannot
+    be reused while any member exists, so a True answer is never about an
+    unrelated group; callers stop probing at the first False and never
+    signal afterwards.
+
+    Out of scope: descendants that call setsid/setpgid leave the group and
+    are not tracked here. Detached (systemd) runs use their cgroup kill.
+    """
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _sigkill_group(pgid: int, *, log_denied: bool = False) -> None:
+    """SIGKILL group pgid; only called right after _group_alive returned True.
+
+    ESRCH is fine (already gone). PermissionError propagates so shell_kill can
+    report the failure; with log_denied it is logged at warning level instead
+    (executor terminators and cancellation, which have no caller to tell).
+    """
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
         pass
-    _signal_group(proc.pid, signal.SIGKILL)
+    except PermissionError:
+        if not log_denied:
+            raise
+        logger.warning("Permission denied SIGKILLing process group %d; it may keep running", pgid)
 
 
 def execute(
@@ -1004,6 +1146,11 @@ async def execute_background(
                     with contextlib.suppress(OSError), stderr_path.open("ab") as fh:
                         fh.write((stop_message or PIN_CHANGED_MESSAGE).encode())
                 status = "completed" if rc == 0 else "failed"
+                if job_id in _kill_requested:
+                    # shell_kill signalled this job (issue #46): record "killed",
+                    # keeping exit_code. Whichever of this write and the route's
+                    # conditional write lands first wins; the other is a no-op.
+                    status = "killed"
                 logger.debug("Background job %s exited on its own (exit_code=%s)", job_id, rc)
                 if _job_is_terminal(persistence, job_id):
                     return
