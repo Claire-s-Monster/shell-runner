@@ -878,9 +878,14 @@ async def execute_background(
     stdout_file.close()
     stderr_file.close()
 
-    if not pin_changed and await _pin_guard_changed(pin_guard):
-        pin_changed = True  # swapped between the pre-spawn check and the spawn: stop it now
-        await _terminate_group_async(proc)
+    try:
+        if not pin_changed and await _pin_guard_changed(pin_guard):
+            pin_changed = True  # swapped between the pre-spawn check and the spawn: stop it now
+            await _terminate_group_async(proc)
+    except asyncio.CancelledError:
+        # Cancelled during the awaited re-hash: the child is not tracked yet, so kill it here.
+        await asyncio.shield(_terminate_group_async(proc))
+        raise
 
     try:
         await asyncio.to_thread(

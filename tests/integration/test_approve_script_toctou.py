@@ -209,7 +209,12 @@ def test_the_pin_records_the_hashed_descriptors_stat(tmp_path: Path) -> None:
 def test_stats_detect_swap_rewrite_and_a_created_candidate(tmp_path: Path) -> None:
     script = tmp_path / "job.sh"
     script.write_text("echo hi\n")
-    time.sleep(0.05)  # kernel timestamps tick coarsely: a rewrite in the same tick is invisible
+    # Kernel timestamps tick coarsely: a rewrite in the same tick is invisible. Wait until the
+    # clock is provably past the file's ctime by a full margin instead of a fixed sleep.
+    created = script.stat().st_ctime_ns
+    deadline = time.monotonic() + 5
+    while time.time_ns() - created < 50_000_000 and time.monotonic() < deadline:
+        time.sleep(0.01)
     pin = _pin(tmp_path)
 
     st = script.stat()
