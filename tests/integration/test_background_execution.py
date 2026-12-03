@@ -327,7 +327,14 @@ async def test_shell_kill_terminates_running_job(job_dir: Path) -> None:
 async def _start_term_ignoring_job(client: AsyncClient, tmp_path: Path, ignore: bool) -> tuple:
     """Background job whose leader dies on TERM; optionally with a TERM-ignoring member."""
     pidfile = tmp_path / "member.pid"
-    member = f"sh -c 'trap \"\" TERM USR1; echo $$ > {pidfile}; exec sleep 60' & " if ignore else ""
+    marker = tmp_path / "usr1.marker"
+    # The member ignores TERM and records receipt of USR1 in a marker file.
+    member = (
+        f'sh -c \'trap "" TERM; trap "echo got > {marker}" USR1; echo $$ > {pidfile}; '
+        "while :; do sleep 0.1; done' & "
+        if ignore
+        else ""
+    )
     command = member + "sleep 30 & wait"
     agent_id = "focused-ghc-ci-analyzer"
     # Compound commands classify as prompt_required: prompt -> approve_once ->
@@ -368,12 +375,20 @@ async def _start_term_ignoring_job(client: AsyncClient, tmp_path: Path, ignore: 
     return data["job_id"], pid
 
 
+def _pid_is_dead(pid: int) -> bool:
+    """True if pid is gone or a zombie (killed but not yet reaped by a slow init)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    # state is the first field after the parenthesised comm, which may contain spaces
+    return stat.rsplit(")", 1)[1].split()[0] in {"Z", "X"}
+
+
 async def _pid_gone(pid: int, timeout_s: float = 10.0) -> bool:
     deadline = asyncio.get_running_loop().time() + timeout_s
     while asyncio.get_running_loop().time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if _pid_is_dead(pid):
             return True
         await asyncio.sleep(0.05)
     return False
@@ -390,6 +405,10 @@ async def test_shell_kill_escalates_for_term_ignoring_member(
             assert kill.json()["killed"] is True
             assert kill.json()["escalated"] is True
             assert await _pid_gone(pid), f"member {pid} survived shell_kill"
+            row = server_module.db.get_job(job_id)
+            assert row["status"] == "killed"
+            assert row["finished_at"] is not None
+            assert job_id not in server_module.executor._kill_requested
         finally:
             try:
                 os.kill(pid, 9)
@@ -420,8 +439,13 @@ async def test_shell_kill_non_terminating_signal_does_not_escalate(
         try:
             kill = await client.post("/tools/shell_kill", json={"job_id": job_id, "sig": "SIGUSR1"})
             assert kill.json()["escalated"] is False
+            marker = tmp_path / "usr1.marker"
+            deadline = asyncio.get_running_loop().time() + 10
+            while not marker.exists():  # the member received SIGUSR1
+                assert asyncio.get_running_loop().time() < deadline, "SIGUSR1 never delivered"
+                await asyncio.sleep(0.05)
             await asyncio.sleep(0.8)  # well past the shrunken grace period
-            os.kill(pid, 0)  # raises if the TERM-ignoring member was killed
+            assert not _pid_is_dead(pid), "non-terminating signal must not escalate to SIGKILL"
         finally:
             try:
                 os.kill(pid, 9)

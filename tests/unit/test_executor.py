@@ -127,12 +127,20 @@ _TERM_IGNORING_DESCENDANT = (
 )
 
 
+def _pid_is_dead(pid: int) -> bool:
+    """True if pid is gone or a zombie (killed but not yet reaped by a slow init)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    # state is the first field after the parenthesised comm, which may contain spaces
+    return stat.rsplit(")", 1)[1].split()[0] in {"Z", "X"}
+
+
 def _wait_pid_gone(pid: int, deadline_s: float = 10.0) -> bool:
     deadline = time.monotonic() + deadline_s
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if _pid_is_dead(pid):
             return True
         time.sleep(0.05)
     return False
@@ -199,6 +207,74 @@ def test_terminate_group_async_kills_sigterm_ignoring_descendant(
     try:
         assert _wait_pid_gone(pid), f"descendant {pid} survived the group kill"
         assert elapsed < 5
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_terminate_group_async_cancelled_during_grace_kills_group(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Cancelling during the grace wait must not leave a TERM-ignoring member running."""
+    monkeypatch.setattr(shell_runner.executor, "TERMINATE_GRACE_S", 30.0)
+    pidfile = tmp_path / "desc.pid"
+    command = _TERM_IGNORING_DESCENDANT.format(pidfile=pidfile, tail="sleep 30 & wait")
+
+    async def scenario() -> None:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            command,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 10
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            assert time.monotonic() < deadline, "descendant never started"
+            await asyncio.sleep(0.05)
+        task = asyncio.create_task(shell_runner.executor._terminate_group_async(proc))
+        await asyncio.sleep(0.5)  # leader is gone on TERM; now inside the group-wait loop
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await proc.wait()
+
+    asyncio.run(scenario())
+    pid = int(pidfile.read_text().strip())
+    try:
+        assert _wait_pid_gone(pid), f"descendant {pid} survived cancellation"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_terminate_group_async_reaped_leader_still_kills_group(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The group is addressed as pgid == pid, so it is killed even if the leader
+    was already reaped before termination started."""
+    monkeypatch.setattr(shell_runner.executor, "TERMINATE_GRACE_S", 0.3)
+    pidfile = tmp_path / "desc.pid"
+    # leader exits right away; the TERM-ignoring member stays in the group
+    command = _TERM_IGNORING_DESCENDANT.format(pidfile=pidfile, tail="exit 0")
+
+    async def scenario() -> None:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            command,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        await proc.wait()  # leader reaped
+        await shell_runner.executor._terminate_group_async(proc)
+
+    asyncio.run(scenario())
+    pid = int(pidfile.read_text().strip())
+    try:
+        assert _wait_pid_gone(pid), f"descendant {pid} survived the group kill"
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)

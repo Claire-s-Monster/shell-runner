@@ -214,11 +214,13 @@ def test_kill_cannot_target_non_unit_row_through_unit_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sent: list[tuple[int, int]] = []
-    monkeypatch.setattr(srv.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    # A background job is its own group leader (pgid == pid), so it is killpg'd.
+    monkeypatch.setattr(srv.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    monkeypatch.setattr(srv.executor, "TERMINATE_GRACE_S", 0.1)  # the fake group never empties
     job_id = _job(db, tmp_path, kind="process", pid=424242)
     client.post("/tools/shell_kill", json={"job_id": job_id})
     assert backend.killed == []
-    assert [pid for pid, _ in sent] == [424242]
+    assert {pid for pid, _ in sent} == {424242}
 
 
 def test_kill_unknown_job_never_reaches_backend(
