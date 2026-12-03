@@ -181,6 +181,9 @@ class ApprovalRuleMatch:
     rule_id: int
     text: str  # snapshot of the template, or 'verb @ cwd_prefix' (ids change on replace)
     outcome: str  # 'honoured' | 'manifest_not_approved'
+    # issue #156: Persistence.rule_epoch() read BEFORE the rule was looked up; the dispatcher
+    # re-reads it before the spawn. Not telemetry, so it is left out of comparisons.
+    epoch: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

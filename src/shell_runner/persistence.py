@@ -318,6 +318,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_script_approvals_active_key
     ON script_approvals(template, pin_sha256, script_paths) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_script_approvals_template ON script_approvals(template);
 CREATE INDEX IF NOT EXISTS idx_script_approvals_prompt ON script_approvals(source_prompt_id);
+
+-- issue #156: bumped in the same transaction as every rule revocation, so a dispatcher can
+-- tell that a rule it matched may have been revoked before the process was spawned.
+CREATE TABLE IF NOT EXISTS rule_epoch (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    epoch INTEGER NOT NULL
+);
 """
 
 # issue #100: one row per reusable rule removed by a decision on a prompt.
@@ -582,8 +589,42 @@ class Persistence:
     def _init_schema(self) -> None:
         with self._write_conn() as conn:
             conn.executescript(_SCHEMA_SQL)
+            conn.execute("INSERT OR IGNORE INTO rule_epoch (id, epoch) VALUES (1, 0)")
             self._migrate_schema(conn)
             self._purge_sentinel_verb_rules(conn)
+
+    @staticmethod
+    def _bump_rule_epoch(conn: sqlite3.Connection) -> None:
+        """Mark that a persistent rule stopped being active (issue #156).
+
+        Must run on the transaction that revokes the rule, so the bump is atomic with it.
+        """
+        # upsert (SQLite >= 3.24): recreates a missing singleton row instead of a silent no-op
+        conn.execute(
+            "INSERT INTO rule_epoch (id, epoch) VALUES (1, 1) "
+            "ON CONFLICT(id) DO UPDATE SET epoch = epoch + 1"
+        )
+
+    def rule_epoch(self) -> int:
+        """Current revocation epoch (issue #156); changes whenever a rule is revoked."""
+        with self._conn() as conn:
+            row = conn.execute("SELECT epoch FROM rule_epoch WHERE id = 1").fetchone()
+        return int(row["epoch"]) if row is not None else 0
+
+    def rule_still_active(self, kind: str, rule_id: int) -> bool:
+        """Whether the rule row (``kind`` as in RuleMatch/ApprovalRuleMatch) is still in force.
+
+        Rules are never updated in place (a replace deletes or revokes the row and inserts a
+        new id), so this single-row check answers "was THIS rule revoked" (issue #156).
+        """
+        if kind == "script":
+            sql = "SELECT 1 FROM script_approvals WHERE id = ? AND revoked_at IS NULL"
+        elif kind == "verb":
+            sql = "SELECT 1 FROM verb_approvals WHERE id = ?"
+        else:  # 'template' | 'template_global'
+            sql = "SELECT 1 FROM template_approvals WHERE id = ?"
+        with self._conn() as conn:
+            return conn.execute(sql, (rule_id,)).fetchone() is not None
 
     @staticmethod
     def _purge_sentinel_verb_rules(conn: sqlite3.Connection) -> None:
@@ -605,6 +646,7 @@ class Persistence:
             (SENTINEL_PREFIX,),
         )
         if cursor.rowcount > 0:
+            Persistence._bump_rule_epoch(conn)
             logger.warning(
                 "removed %d verb approval(s) created from sentinel-template prompts "
                 "(issues #117/#122)",
@@ -886,8 +928,12 @@ class Persistence:
         duration_ms: int,
         decision_path: list[str] | None = None,
         only_if_running: bool = False,
+        append_path: str | None = None,
     ) -> None:
         """Reconcile a shell_calls row once a real outcome is known.
+
+        append_path (issue #156): one step appended to the row's stored decision_path,
+        for callers that must not replace the path (decision_path=None) but have to mark it.
 
         Exists to fix up the row pre-written as decision="running" by the
         issue #46 inline-budget-divert path (_prewrite_inline_budget_telemetry
@@ -925,6 +971,11 @@ class Persistence:
         if decision_path is not None:
             set_clauses.append("decision_path_json = ?")
             params.append(json.dumps(decision_path))
+        elif append_path is not None:
+            set_clauses.append(
+                "decision_path_json = json_insert(COALESCE(decision_path_json, '[]'), '$[#]', ?)"
+            )
+            params.append(append_path)
         params.append(call_id)
         where = "WHERE id = ?"
         if only_if_running:
@@ -1462,6 +1513,8 @@ class Persistence:
             "WHERE source_prompt_id = ? AND revoked_at IS NULL",
             (_now_utc(), prompt_id),
         ).rowcount
+        if n > 0:
+            Persistence._bump_rule_epoch(conn)
         return n
 
     @staticmethod
@@ -1499,6 +1552,7 @@ class Persistence:
             conn.execute(
                 "UPDATE script_approvals SET revoked_at = ? WHERE id = ?", (now, old["id"])
             )
+            Persistence._bump_rule_epoch(conn)
             if old["source_prompt_id"] and old["source_prompt_id"] != source_prompt_id:
                 # the replaced rule's own one-run grant must not outlive it
                 Persistence._deny_script_grant(
@@ -1575,6 +1629,7 @@ class Persistence:
             conn.execute(
                 "UPDATE script_approvals SET revoked_at = ? WHERE id = ?", (now, row["id"])
             )
+            self._bump_rule_epoch(conn)
             if source:
                 self._deny_script_grant(conn, source, approver_agent_id, reason)
             conn.execute("COMMIT")
@@ -1960,13 +2015,15 @@ class Persistence:
                 rule_agent_id=old["agent_id"],
                 cwd_prefix=None,
             )
-        conn.execute(
+        deleted = conn.execute(
             """
             DELETE FROM template_approvals
             WHERE template = ? AND COALESCE(agent_id, '') = ?
             """,
             (template, scope_key),
-        )
+        ).rowcount
+        if deleted > 0:
+            Persistence._bump_rule_epoch(conn)
         cur = conn.execute(
             """
             INSERT INTO template_approvals
@@ -2155,13 +2212,15 @@ class Persistence:
                 rule_agent_id=old["agent_id"],
                 cwd_prefix=old["cwd_prefix"],
             )
-        conn.execute(
+        deleted = conn.execute(
             """
             DELETE FROM verb_approvals
             WHERE verb = ? AND cwd_prefix = ? AND COALESCE(agent_id, '') = ?
             """,
             (verb, cwd_prefix, scope_key),
-        )
+        ).rowcount
+        if deleted > 0:
+            Persistence._bump_rule_epoch(conn)
         cur = conn.execute(
             """
             INSERT INTO verb_approvals

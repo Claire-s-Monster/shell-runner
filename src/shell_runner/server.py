@@ -46,6 +46,7 @@ from .classifier import (
 )
 from .executor import (
     OUTPUT_TAIL_BYTES,
+    RULE_REVOKED_MARKER,
     ExecutionResult,
     discard_job_tracking,
     execute,
@@ -230,15 +231,37 @@ _MANIFEST_NOT_APPROVED_WHY = (
 )
 
 
+RULE_REVOKED = RULE_REVOKED_MARKER  # decision_path step: the approving rule was revoked
+_RULE_REVOKED_WHY = (
+    "; the approval rule that covered this command was revoked before it was dispatched "
+    "(issue #156): it was not run. approve_once/approve_template/approve_verb/approve_script "
+    "again if it should run"
+)
+_RULE_REVOKED_NOTE = (
+    "The approval rule that covered this command was revoked before it was dispatched; "
+    "the command was not run."
+)
+_RULE_RECHECK_ATTEMPTS = 3  # re-matches after an unrelated revocation, then fail closed
+
+
+class _RuleRevokedError(Exception):
+    """The persistent rule that approved a dispatch was revoked before the spawn (#156)."""
+
+
 class _UnpinnableManifestError(Exception):
     """The runner's manifest cannot be pinned: no runner rule may be honoured."""
 
 
-def _approval_rule(match: RuleMatch, outcome: str) -> ApprovalRuleMatch | None:
-    """The telemetry record of the rule row behind ``match`` (None: no row identified)."""
+def _approval_rule(
+    match: RuleMatch, outcome: str, epoch: int | None = None
+) -> ApprovalRuleMatch | None:
+    """The telemetry record of the rule row behind ``match`` (None: no row identified).
+
+    epoch (issue #156): the rule epoch read before ``match`` was looked up.
+    """
     if match.kind is None or match.rule_id is None or match.snapshot is None:
         return None
-    return ApprovalRuleMatch(match.kind, match.rule_id, match.snapshot, outcome)
+    return ApprovalRuleMatch(match.kind, match.rule_id, match.snapshot, outcome, epoch)
 
 
 def _rule_columns(rule: ApprovalRuleMatch | None) -> dict[str, Any]:
@@ -321,6 +344,8 @@ def _apply_template_approval(
             memo.append(pins)
         return memo[0]
 
+    # Read BEFORE the rules: a revocation after this read changes the epoch (issue #156).
+    epoch = db.rule_epoch()
     try:
         # 2. Exact-template promotion first. A template with a leaked masking sentinel
         # would match a whole family of commands, so it never matches (issue #117).
@@ -374,7 +399,7 @@ def _apply_template_approval(
         tier=new_final_tier,
         command_tier=approved_tier,
         decision_path=tuple(new_path),
-        approval_rule=_approval_rule(match, "honoured"),
+        approval_rule=_approval_rule(match, "honoured", epoch),
     )
 
 
@@ -485,6 +510,7 @@ async def _apply_script_approval(
         return cls  # env prefixes / env-style wrappers are never looked up
     if PERMISSIVENESS[Tier.AUTO_CAPPED] > _cap_permissiveness(cls.agent_cap):
         return cls
+    epoch = await asyncio.to_thread(db.rule_epoch)  # before the rules are read (issue #156)
     found = await asyncio.to_thread(_match_script_approval, cls.template, req.command, req.cwd)
     if found is None:
         return cls
@@ -501,29 +527,34 @@ async def _apply_script_approval(
             decision_path=(*cls.decision_path, SCRIPT_APPROVAL_CHANGED),
             approval_rule=ApprovalRuleMatch("script", approval_id, cls.template, "script_changed"),
         )
-    return await _dispatch_approved(
-        req,
-        _DispatchContext(
-            template=cls.template,
-            command_tier=int(cls.command_tier),  # the pre-approval classification
-            final_tier=int(Tier.AUTO_CAPPED),
-            matched_rule_pattern=cls.matched_rule.pattern if cls.matched_rule else None,
-            matched_rule_category=cls.matched_rule.category if cls.matched_rule else None,
-            decision_path=[
-                *cls.decision_path,
-                f"approved_script #{approval_id}: {cls.command_tier.name} -> AUTO_CAPPED",
-            ],
-            normalizer_warnings=list(cls.normalizer_warnings),
-            protected_path_match=cls.protected_path_json,
-            flagged=int(cls.flagged),
-            approval_rule=ApprovalRuleMatch("script", approval_id, cls.template, "honoured"),
-            script_stats=stats,
-            script_paths=paths,
-        ),
-        telemetry_writer,
-        catalog_writer,
-        t0,
-    )
+    try:
+        return await _dispatch_approved(
+            req,
+            _DispatchContext(
+                template=cls.template,
+                command_tier=int(cls.command_tier),  # the pre-approval classification
+                final_tier=int(Tier.AUTO_CAPPED),
+                matched_rule_pattern=cls.matched_rule.pattern if cls.matched_rule else None,
+                matched_rule_category=cls.matched_rule.category if cls.matched_rule else None,
+                decision_path=[
+                    *cls.decision_path,
+                    f"approved_script #{approval_id}: {cls.command_tier.name} -> AUTO_CAPPED",
+                ],
+                normalizer_warnings=list(cls.normalizer_warnings),
+                protected_path_match=cls.protected_path_json,
+                flagged=int(cls.flagged),
+                approval_rule=ApprovalRuleMatch(
+                    "script", approval_id, cls.template, "honoured", epoch
+                ),
+                script_stats=stats,
+                script_paths=paths,
+            ),
+            telemetry_writer,
+            catalog_writer,
+            t0,
+        )
+    except _RuleRevokedError:
+        return dataclasses.replace(cls, decision_path=(*cls.decision_path, RULE_REVOKED))
 
 
 def _approved_pin_unchanged(
@@ -863,6 +894,7 @@ async def _run_with_inline_budget(
     req: ExecuteRequest,
     telemetry_id: str,
     pin_guard: Callable[[], bool] | None = None,
+    epoch_guard: Callable[[], bool] | None = None,
 ) -> tuple[ExecutionResult | None, str | None]:
     """Run req, diverting to the background job path if it would outlive the
     inline budget (issue #46).
@@ -877,7 +909,11 @@ async def _run_with_inline_budget(
     """
     budget = inline_budget_s()
     if budget <= 0 or req.timeout_s <= budget:
-        guard_kwargs: dict[str, Any] = {"pin_guard": pin_guard} if pin_guard is not None else {}
+        guard_kwargs: dict[str, Any] = {}
+        if pin_guard is not None:
+            guard_kwargs["pin_guard"] = pin_guard
+        if epoch_guard is not None:
+            guard_kwargs["epoch_guard"] = epoch_guard
         return (
             await asyncio.to_thread(
                 execute,
@@ -897,6 +933,7 @@ async def _run_with_inline_budget(
         persistence=db,
         track_completion=True,
         pin_guard=pin_guard,
+        epoch_guard=epoch_guard,
     )
     try:
         finished = await wait_for_job(job_id, budget)
@@ -1196,6 +1233,67 @@ def _pin_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
     return lambda: script_pin.pin_content_unchanged(stats, paths)
 
 
+def _epoch_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
+    """The revocation check of a persistent-rule run (None: no rule behind it, issue #156)."""
+    rule = ctx.approval_rule
+    if rule is None or rule.epoch is None:
+        return None
+    seen = [rule.epoch]  # the newest epoch at which this rule was known to be active
+
+    def guard() -> bool:
+        current = db.rule_epoch()
+        if current == seen[0]:
+            return True
+        # Some rule was revoked: only block if it was this one (rules are never updated in
+        # place, so the row id alone identifies it).
+        if not db.rule_still_active(rule.kind, rule.rule_id):
+            return False
+        seen[0] = current
+        return True
+
+    return guard
+
+
+async def _rematch_rule(req: ExecuteRequest, rule: ApprovalRuleMatch) -> ApprovalRuleMatch | None:
+    """The same rule matched again for this command, with a fresh epoch (None: it no longer
+    matches). The epoch is read before the rules, as at the first match."""
+    if rule.kind == "script":
+        epoch = await asyncio.to_thread(db.rule_epoch)
+        found = await asyncio.to_thread(_match_script_approval, rule.text, req.command, req.cwd)
+        if found is None or found[0] != rule.rule_id or found[1] is None:
+            return None
+        return dataclasses.replace(rule, epoch=epoch)
+    cls = await offload.classify_async(req.command, req.cwd, req.agent_id)
+    cls = await offload.run_bounded(
+        _apply_template_approval, cls, req.agent_id, req.cwd, req.detach, req.command
+    )
+    new = cls.approval_rule
+    if (
+        new is None
+        or new.outcome != "honoured"
+        or (new.kind, new.rule_id)
+        != (
+            rule.kind,
+            rule.rule_id,
+        )
+    ):
+        return None
+    return new
+
+
+async def _recheck_rule_epoch(req: ExecuteRequest, rule: ApprovalRuleMatch) -> ApprovalRuleMatch:
+    """Right before the spawn: keep ``rule`` if no rule was revoked since it matched, or if
+    it still matches after an unrelated revocation. Raises _RuleRevokedError otherwise."""
+    for _ in range(_RULE_RECHECK_ATTEMPTS):
+        if await asyncio.to_thread(db.rule_epoch) == rule.epoch:
+            return rule
+        fresh = await _rematch_rule(req, rule)
+        if fresh is None:
+            break
+        rule = fresh
+    raise _RuleRevokedError
+
+
 def _detach_cap_error(cap: int) -> HTTPException:
     return HTTPException(
         status_code=429,
@@ -1281,6 +1379,13 @@ async def _dispatch_approved(
                 was_denied=False,
             )
 
+    rule = ctx.approval_rule
+    if rule is not None and rule.epoch is not None and not req.detach:
+        # issue #156: a rule revoked since it matched must not run the command. The executor
+        # guard (epoch_guard) closes the window between this check and the spawn.
+        rule = await _recheck_rule_epoch(req, rule)
+        ctx = dataclasses.replace(ctx, approval_rule=rule)
+
     if req.detach:
         # timeout_s is deliberately not passed: the unit's RuntimeMaxSec is the ceiling.
         telemetry_id = str(uuid.uuid4())
@@ -1354,6 +1459,7 @@ async def _dispatch_approved(
             agent_id=req.agent_id,
             persistence=db,
             pin_guard=_pin_guard(ctx),
+            epoch_guard=_epoch_guard(ctx),
         )
         return ExecuteResponse(
             decision="running",
@@ -1393,7 +1499,10 @@ async def _dispatch_approved(
         )
 
     exec_result, diverted_job_id = await _run_with_inline_budget(
-        req=req, telemetry_id=telemetry_id, pin_guard=_pin_guard(ctx)
+        req=req,
+        telemetry_id=telemetry_id,
+        pin_guard=_pin_guard(ctx),
+        epoch_guard=_epoch_guard(ctx),
     )
     duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -1421,6 +1530,8 @@ async def _dispatch_approved(
         raise RuntimeError("inline budget helper returned neither a result nor a job_id")
 
     decision_path = list(ctx.decision_path)
+    if exec_result.rule_revoked:  # stopped by the epoch guard (issue #156): visible in the audit
+        decision_path.append(RULE_REVOKED)
     approval_note: str | None = None
     # issue #42 — the approval was already consumed. If the approved command
     # turns out to be a SQLite busy-handler no-op, make that legible instead of
@@ -1536,7 +1647,21 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
     cls = await offload.run_bounded(
         _apply_template_approval, cls, req.agent_id, req.cwd, req.detach, req.command
     )
+    return await _execute_classified(req, cls, telemetry_writer, catalog_writer, t0)
 
+
+async def _execute_classified(
+    req: ExecuteRequest,
+    cls: ClassificationResult,
+    telemetry_writer: TelemetryWriter | None,
+    catalog_writer: CatalogWriter | None,
+    t0: float,
+) -> ExecuteResponse:
+    """Path B once the command is classified and any template/verb promotion applied.
+
+    T0 is denied, T1/T2 dispatched, T3/T4 prompt. Re-entered with the rule-free
+    classification when the promoting rule was revoked before dispatch (issue #156).
+    """
     # DENY
     if cls.tier == Tier.DENY:
         duration_ms = int((time.monotonic() - t0) * 1000)
@@ -1615,24 +1740,31 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
 
     # T1/T2 — auto-execute
     if cls.tier in (Tier.AUTO_LOG, Tier.AUTO_CAPPED):
-        return await _dispatch_approved(
-            req,
-            _DispatchContext(
-                template=cls.template,
-                command_tier=int(cls.command_tier),
-                final_tier=int(cls.tier),
-                matched_rule_pattern=cls.matched_rule.pattern if cls.matched_rule else None,
-                matched_rule_category=cls.matched_rule.category if cls.matched_rule else None,
-                decision_path=list(cls.decision_path),
-                normalizer_warnings=list(cls.normalizer_warnings),
-                protected_path_match=cls.protected_path_json,
-                flagged=int(cls.flagged),
-                approval_rule=cls.approval_rule,
-            ),
-            telemetry_writer,
-            catalog_writer,
-            t0,
-        )
+        try:
+            return await _dispatch_approved(
+                req,
+                _DispatchContext(
+                    template=cls.template,
+                    command_tier=int(cls.command_tier),
+                    final_tier=int(cls.tier),
+                    matched_rule_pattern=cls.matched_rule.pattern if cls.matched_rule else None,
+                    matched_rule_category=cls.matched_rule.category if cls.matched_rule else None,
+                    decision_path=list(cls.decision_path),
+                    normalizer_warnings=list(cls.normalizer_warnings),
+                    protected_path_match=cls.protected_path_json,
+                    flagged=int(cls.flagged),
+                    approval_rule=cls.approval_rule,
+                ),
+                telemetry_writer,
+                catalog_writer,
+                t0,
+            )
+        except _RuleRevokedError:
+            # The promoting rule is gone: decide again on the rule-free classification, which
+            # is T0 (deny), T1/T2 (dispatched with no rule, so no guards) or T3/T4 (prompt).
+            base = await offload.classify_async(req.command, req.cwd, req.agent_id)
+            base = dataclasses.replace(base, decision_path=(*base.decision_path, RULE_REVOKED))
+            return await _execute_classified(req, base, telemetry_writer, catalog_writer, t0)
 
     # Durability (issue #26 P2 Part B): a prior approve_once approval survives
     # the subagent that generated the original prompt (extended TTL — see
@@ -1811,6 +1943,9 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
         why += _MANIFEST_NOT_APPROVED_WHY
     if SCRIPT_APPROVAL_CHANGED in cls.decision_path:
         why += _SCRIPT_CHANGED_WHY
+    revoked = RULE_REVOKED in cls.decision_path
+    if revoked:
+        why += _RULE_REVOKED_WHY
     detach_rerun = ""
     if req.detach:
         why += (
@@ -1847,6 +1982,7 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
         duration_ms=duration_ms,
         telemetry_id=telemetry_id,
         prompt=prompt_info,
+        approval_note=_RULE_REVOKED_NOTE if revoked else None,
     )
     # issue #119: the shell_calls row above stays decision="prompt_required"; the wait
     # does not update it (#119 plan, "Spec deviations" item 5).
