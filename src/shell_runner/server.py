@@ -2890,28 +2890,39 @@ async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
     if job["kind"] == "unit":
         return await _kill_unit_job(job)
     sig = getattr(signal, body.sig, signal.SIGTERM)
+    # The row was confirmed "running" above with no await since, so job["pid"]
+    # still belongs to this job (no recycled pid/pgid of a finished job).
+    # issue #46 — persist the terminal status ourselves, before signalling and
+    # waiting out the grace period: this is what makes an external shell_kill
+    # distinguishable from an executor timeout in the DB afterwards. _watch()
+    # (executor.py) skips its own update once the row is already terminal, so
+    # this write is not clobbered by the watcher recording its own outcome.
+    await asyncio.to_thread(
+        db.update_job_status, body.job_id, status="killed", finished_at=_now_iso()
+    )
     try:
-        os.kill(job["pid"], sig)
-        # issue #46 — persist the terminal status ourselves: this is what makes
-        # an external shell_kill distinguishable from an executor timeout in
-        # the DB afterwards. _watch() (executor.py) now skips its own update
-        # once the row is already terminal, so this write is not clobbered by
-        # the background watcher racing to record its own outcome.
-        await asyncio.to_thread(
-            db.update_job_status, body.job_id, status="killed", finished_at=_now_iso()
-        )
-        logger.info(
-            "shell_kill terminated job %s (pid %d) with %s",
-            body.job_id,
-            job["pid"],
-            body.sig,
-        )
-        return ShellKillResponse(killed=True, sig=body.sig)
+        escalated = await executor.kill_job_process(job["pid"], sig)
     except ProcessLookupError:
-        await asyncio.to_thread(
-            db.update_job_status, body.job_id, status="killed", finished_at=_now_iso()
-        )
         return ShellKillResponse(killed=True, reason="process already gone, status updated")
+    except Exception:
+        # The signal failed (e.g. PermissionError): don't leave a lying "killed"
+        # row. Conditional on status still being "killed" so a concurrent
+        # _watch/kill outcome is not clobbered. Re-raise: same error as before.
+        await asyncio.to_thread(
+            db.update_job_status,
+            body.job_id,
+            status=job["status"],
+            only_if_status="killed",
+        )
+        raise
+    logger.info(
+        "shell_kill terminated job %s (pid %d) with %s (escalated=%s)",
+        body.job_id,
+        job["pid"],
+        body.sig,
+        escalated,
+    )
+    return ShellKillResponse(killed=True, sig=body.sig, escalated=escalated)
 
 
 @app.get("/health", response_model=HealthResponse)

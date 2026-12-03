@@ -100,6 +100,7 @@ DEFAULT_TIMEOUT_S = 30
 # after SIGTERM before we escalate to SIGKILL. Module-level so tests can
 # monkeypatch it to keep timeout tests fast.
 TERMINATE_GRACE_S = 3.0
+_GROUP_POLL_S = 0.05  # probe interval while waiting for the whole group to exit
 
 DEFAULT_INLINE_BUDGET_S = 20
 
@@ -444,29 +445,130 @@ def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
     window. Callers still call communicate() afterwards to drain any
     buffered pipe output.
     """
+    pgid = _own_leader_pgid(proc.pid)
+    deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
     try:
         proc.wait(timeout=TERMINATE_GRACE_S)
-        return
     except subprocess.TimeoutExpired:
-        pass
-    _signal_group(proc.pid, signal.SIGKILL)
+        _signal_group(proc.pid, signal.SIGKILL)
+        return
+    if pgid is None:
+        return
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            _sigkill_group(pgid)
+            return
+        time.sleep(_GROUP_POLL_S)
 
 
 async def _terminate_group_async(proc: asyncio.subprocess.Process) -> None:
     """Async counterpart of _terminate_group_sync for the background job path.
 
-    SIGTERM the process group led by proc, then SIGKILL it if still alive
-    after TERMINATE_GRACE_S. Callers must still await proc.wait() afterwards
-    to finish reaping.
+    SIGTERM the process group led by proc, wait (bounded by TERMINATE_GRACE_S)
+    for the whole group to exit, then SIGKILL it if any member remains.
+    Callers must still await proc.wait() afterwards to finish reaping.
     """
+    pgid = _own_leader_pgid(proc.pid)
+    deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
     try:
         await asyncio.wait_for(proc.wait(), timeout=TERMINATE_GRACE_S)
-        return
     except TimeoutError:
+        _signal_group(proc.pid, signal.SIGKILL)
+        return
+    if pgid is None:
+        return
+    await _wait_group_gone_async(pgid, deadline)
+
+
+async def _wait_group_gone_async(pgid: int, deadline: float) -> bool:
+    """Poll until group pgid is empty; SIGKILL it at the deadline.
+
+    Returns True if escalation to SIGKILL happened. Polling stops at the first
+    ESRCH (see _group_alive). Does not wait on the leader with os.kill(pid, 0):
+    an unreaped zombie leader would look alive.
+    """
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            _sigkill_group(pgid)
+            return True
+        await asyncio.sleep(_GROUP_POLL_S)
+    return False
+
+
+async def _terminate_pgid_async(pgid: int, first_sig: int) -> bool:
+    """Signal group pgid with first_sig, wait up to TERMINATE_GRACE_S for it to
+    empty, then SIGKILL any survivor. Returns True if it had to escalate."""
+    deadline = time.monotonic() + TERMINATE_GRACE_S
+    try:
+        os.killpg(pgid, first_sig)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
         pass
-    _signal_group(proc.pid, signal.SIGKILL)
+    return await _wait_group_gone_async(pgid, deadline)
+
+
+_TERMINATING_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT})
+
+
+async def kill_job_process(pid: int, sig: int) -> bool:
+    """Deliver sig to the process group of background job pid (shell_kill).
+
+    Returns True if a terminating signal was ignored by some group member and
+    the group had to be SIGKILLed after TERMINATE_GRACE_S. Non-terminating
+    signals and SIGKILL are delivered without waiting. Falls back to signalling
+    the bare pid where killpg is unsafe (see _own_leader_pgid). Raises
+    ProcessLookupError if the process is gone. The caller must have just
+    confirmed the job row is non-terminal, so pid/pgid is not a recycled one.
+    """
+    pgid = _own_leader_pgid(pid)
+    if pgid is None:
+        os.kill(pid, sig)
+        return False
+    if sig not in _TERMINATING_SIGNALS:
+        os.killpg(pgid, sig)
+        return False
+    return await _terminate_pgid_async(pgid, sig)
+
+
+def _own_leader_pgid(pid: int) -> int | None:
+    """pgid of the child's group, or None if it is missing or shell-runner's own."""
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        return None
+    return None if pgid == os.getpgid(0) else pgid
+
+
+def _group_alive(pgid: int) -> bool:
+    """True while any member of process group pgid exists.
+
+    killpg(pgid, 0) raising ESRCH means the group is empty; EPERM means a
+    member exists that we cannot signal, so it counts as alive. A pgid cannot
+    be reused while any member exists, so a True answer is never about an
+    unrelated group; callers stop probing at the first False and never
+    signal afterwards.
+
+    Out of scope: descendants that call setsid/setpgid leave the group and
+    are not tracked here. Detached (systemd) runs use their cgroup kill.
+    """
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _sigkill_group(pgid: int) -> None:
+    """SIGKILL group pgid; only called right after _group_alive returned True."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def execute(

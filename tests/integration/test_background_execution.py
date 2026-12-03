@@ -324,6 +324,131 @@ async def test_shell_kill_terminates_running_job(job_dir: Path) -> None:
     assert final["status"] in {"killed", "failed"}
 
 
+async def _start_term_ignoring_job(client: AsyncClient, tmp_path: Path, ignore: bool) -> tuple:
+    """Background job whose leader dies on TERM; optionally with a TERM-ignoring member."""
+    pidfile = tmp_path / "member.pid"
+    member = f"sh -c 'trap \"\" TERM USR1; echo $$ > {pidfile}; exec sleep 60' & " if ignore else ""
+    command = member + "sleep 30 & wait"
+    agent_id = "focused-ghc-ci-analyzer"
+    # Compound commands classify as prompt_required: prompt -> approve_once ->
+    # token-less resubmit, as in test_background_timeout_sends_sigterm_before_sigkill.
+    prompt = await client.post(
+        "/execute", json={"command": command, "cwd": str(tmp_path), "agent_id": agent_id}
+    )
+    approve = await client.post(
+        "/approve_pending",
+        json={
+            "prompt_id": prompt.json()["prompt"]["id"],
+            "decision": "approve_once",
+            "approver_agent_id": "primary",
+        },
+    )
+    assert approve.status_code == 200
+    resp = await client.post(
+        "/execute",
+        json={
+            "command": command,
+            "cwd": str(tmp_path),
+            "agent_id": agent_id,
+            "run_in_background": True,
+            "timeout_s": 60,
+        },
+    )
+    data = resp.json()
+    assert data["decision"] == "running", f"expected background, got {data}"
+    pid = None
+    if ignore:
+        deadline = asyncio.get_running_loop().time() + 10
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            assert asyncio.get_running_loop().time() < deadline, "member never started"
+            await asyncio.sleep(0.05)
+        pid = int(pidfile.read_text().strip())
+    else:
+        await asyncio.sleep(0.3)
+    return data["job_id"], pid
+
+
+async def _pid_gone(pid: int, timeout_s: float = 10.0) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def test_shell_kill_escalates_for_term_ignoring_member(
+    job_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shell_runner.executor.TERMINATE_GRACE_S", 0.5)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        job_id, pid = await _start_term_ignoring_job(client, tmp_path, ignore=True)
+        try:
+            kill = await client.post("/tools/shell_kill", json={"job_id": job_id, "sig": "SIGTERM"})
+            assert kill.json()["killed"] is True
+            assert kill.json()["escalated"] is True
+            assert await _pid_gone(pid), f"member {pid} survived shell_kill"
+        finally:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+async def test_shell_kill_cooperative_job_does_not_escalate(
+    job_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shell_runner.executor.TERMINATE_GRACE_S", 5.0)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        job_id, _ = await _start_term_ignoring_job(client, tmp_path, ignore=False)
+        start = asyncio.get_running_loop().time()
+        kill = await client.post("/tools/shell_kill", json={"job_id": job_id, "sig": "SIGTERM"})
+        elapsed = asyncio.get_running_loop().time() - start
+    assert kill.json()["killed"] is True
+    assert kill.json()["escalated"] is False
+    assert elapsed < 3.0
+
+
+async def test_shell_kill_non_terminating_signal_does_not_escalate(
+    job_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shell_runner.executor.TERMINATE_GRACE_S", 0.3)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        job_id, pid = await _start_term_ignoring_job(client, tmp_path, ignore=True)
+        try:
+            kill = await client.post("/tools/shell_kill", json={"job_id": job_id, "sig": "SIGUSR1"})
+            assert kill.json()["escalated"] is False
+            await asyncio.sleep(0.8)  # well past the shrunken grace period
+            os.kill(pid, 0)  # raises if the TERM-ignoring member was killed
+        finally:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+async def test_shell_kill_signal_failure_restores_row_status(
+    job_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        job_id, _ = await _start_term_ignoring_job(client, tmp_path, ignore=False)
+
+        def _deny(pgid: int, sig: int) -> None:
+            raise PermissionError(1, "Operation not permitted")
+
+        with monkeypatch.context() as m:
+            m.setattr("shell_runner.executor.os.killpg", _deny)
+            kill = await client.post("/tools/shell_kill", json={"job_id": job_id, "sig": "SIGUSR1"})
+        assert kill.status_code == 500
+        row = server_module.db.get_job(job_id)
+        assert row["status"] == "running"
+        await client.post("/tools/shell_kill", json={"job_id": job_id, "sig": "SIGKILL"})
+
+
 async def test_shell_kill_reconciles_shell_calls_row(job_dir: Path) -> None:
     """issue #49: killing a background job must reconcile its shell_calls row
     (decision="executed") without disturbing the jobs row's terminal

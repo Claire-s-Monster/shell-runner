@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import os
 import signal
@@ -118,6 +119,111 @@ def test_execute_timeout_kills_whole_process_group(tmp_path: Path) -> None:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+_TERM_IGNORING_DESCENDANT = (
+    "sh -c 'trap \"\" TERM; echo $$ > {pidfile}; exec sleep 60' & "
+    "while [ ! -s {pidfile} ]; do sleep 0.05; done; {tail}"
+)
+
+
+def _wait_pid_gone(pid: int, deadline_s: float = 10.0) -> bool:
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_execute_timeout_kills_sigterm_ignoring_descendant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Leader exits on SIGTERM but a descendant ignores it: the group must still
+    be SIGKILLed after the grace period (issue #165)."""
+    monkeypatch.setattr(shell_runner.executor, "TERMINATE_GRACE_S", 0.5)
+    pidfile = tmp_path / "desc.pid"
+    command = _TERM_IGNORING_DESCENDANT.format(pidfile=pidfile, tail="sleep 30 & wait")
+    result = execute(command=command, cwd=str(tmp_path), timeout_s=1)
+    assert result.timed_out is True
+    pid = int(pidfile.read_text().strip())
+    try:
+        assert _wait_pid_gone(pid), f"descendant {pid} survived the group kill"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_terminate_group_sync_fast_path_for_cooperative_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A cooperative kill returns promptly, not after TERMINATE_GRACE_S."""
+    monkeypatch.setattr(shell_runner.executor, "TERMINATE_GRACE_S", 5.0)
+    start = time.monotonic()
+    result = execute(command="sleep 30 & wait", cwd=str(tmp_path), timeout_s=1)
+    elapsed = time.monotonic() - start
+    assert result.timed_out is True
+    assert elapsed < 3.5, f"normal kill took {elapsed}s; fast path regressed"
+
+
+def test_terminate_group_async_kills_sigterm_ignoring_descendant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(shell_runner.executor, "TERMINATE_GRACE_S", 0.5)
+    pidfile = tmp_path / "desc.pid"
+    command = _TERM_IGNORING_DESCENDANT.format(pidfile=pidfile, tail="sleep 30 & wait")
+
+    async def scenario() -> float:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            command,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 10
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            assert time.monotonic() < deadline, "descendant never started"
+            await asyncio.sleep(0.05)
+        start = time.monotonic()
+        await shell_runner.executor._terminate_group_async(proc)
+        elapsed = time.monotonic() - start
+        await proc.wait()
+        return elapsed
+
+    elapsed = asyncio.run(scenario())
+    pid = int(pidfile.read_text().strip())
+    try:
+        assert _wait_pid_gone(pid), f"descendant {pid} survived the group kill"
+        assert elapsed < 5
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_terminate_group_async_fast_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(shell_runner.executor, "TERMINATE_GRACE_S", 5.0)
+
+    async def scenario() -> float:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            "sleep 30 & wait",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        await asyncio.sleep(0.3)
+        start = time.monotonic()
+        await shell_runner.executor._terminate_group_async(proc)
+        elapsed = time.monotonic() - start
+        await proc.wait()
+        return elapsed
+
+    assert asyncio.run(scenario()) < 2.0
 
 
 def test_execute_missing_cwd_returns_cwd_jail_code(tmp_path: Path) -> None:
