@@ -9,6 +9,8 @@ hashed; the executor re-checks them just before the spawn (never spawned), right
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
 import sys
 import threading
@@ -19,12 +21,17 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+import shell_runner.server as server_module
 from shell_runner import executor, script_pin
+from shell_runner.classifier import ApprovalRuleMatch, Tier
 from shell_runner.persistence import Persistence
-from shell_runner.server import _DispatchContext, _pin_guard, app
+from shell_runner.server import _DispatchContext, _epoch_guard, _pin_guard, app
 
 AGENT = "focused-code-modifier"
+AGENT_FREE = "focused-ghc-ci-analyzer"  # ALWAYS_APPROVE cap: template/verb rules apply uncapped
 CHANGED = executor.PIN_CHANGED_EXIT
+# Generous cap for polls that exit as soon as their condition holds (never a timing assertion).
+POLL_DEADLINE_S = 60
 
 
 @pytest.fixture(autouse=True)
@@ -181,6 +188,404 @@ def test_an_untouched_script_still_runs(client: TestClient, approved: Path, tmp_
     assert result["stdout"].strip() == "original"
 
 
+# --- a rule revoked between its match and the spawn never runs (issue #156) --------------
+
+
+def _exec(client: TestClient, command: str, cwd: Path, timeout_s: int = 10) -> dict:
+    resp = client.post(
+        "/execute",
+        json={"command": command, "cwd": str(cwd), "agent_id": AGENT_FREE, "timeout_s": timeout_s},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _decide(client: TestClient, prompt_id: str, decision: str, **extra: Any) -> None:
+    resp = client.post(
+        "/approve_pending",
+        json={
+            "prompt_id": prompt_id,
+            "decision": decision,
+            "approver_agent_id": "primary",
+            **extra,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+
+def _before_dispatch(monkeypatch: pytest.MonkeyPatch, action: Any) -> list[int]:
+    """Run `action` once after a persistent rule matched and before _dispatch_approved starts."""
+    fired: list[int] = []
+    real = server_module._dispatch_approved
+
+    async def hooked(req: Any, ctx: Any, *args: Any, **kwargs: Any) -> Any:
+        if ctx.approval_rule is not None and not fired:
+            fired.append(1)
+            action()
+        return await real(req, ctx, *args, **kwargs)
+
+    monkeypatch.setattr(server_module, "_dispatch_approved", hooked)
+    return fired
+
+
+def _deny_prompt(prompt_id: str) -> None:
+    server_module.db.decide_prompt(
+        prompt_id=prompt_id, decision="deny", approver_agent_id="primary"
+    )
+
+
+def _revoked_before_dispatch(result: dict, marker: Path) -> None:
+    assert result["decision"] == "prompt_required", result
+    assert "revoked" in result["approval_note"]
+    assert "revoked before it was dispatched" in result["prompt"]["why"]
+    assert not marker.exists(), "a revoked rule ran the command"
+
+
+@pytest.fixture
+def marker_script(client: TestClient, tmp_path: Path) -> Path:
+    """job.sh (touches a marker) approved with approve_script; marker removed again."""
+    marker = tmp_path / "ran"
+    (tmp_path / "job.sh").write_text(f"touch {marker}\n")
+    _approve_script(client, tmp_path)
+    assert _run(client, tmp_path)["decision"] == "executed"
+    assert marker.exists()
+    marker.unlink()
+    return marker
+
+
+def _revoke_script_rule() -> None:
+    (rule,) = server_module.db.list_script_approvals()
+    assert server_module.db.revoke_script_approval(rule["id"], approver_agent_id="primary")
+
+
+def test_a_script_rule_revoked_after_the_match_does_not_run(
+    client: TestClient, tmp_path: Path, marker_script: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fired = _before_dispatch(monkeypatch, _revoke_script_rule)
+    result = _run(client, tmp_path)
+    assert fired
+    _revoked_before_dispatch(result, marker_script)
+
+
+_TOOL = "tool_xyz"
+
+
+def _approved_template(
+    client: TestClient, tmp_path: Path, decision: str, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """An unknown verb (T3 until a rule promotes it) promoted by approve_template /
+    approve_verb. It touches a marker, which is removed again."""
+    marker = tmp_path / "ran"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / _TOOL
+    tool.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("SHELL_RUNNER_EXTRA_PATH", str(bindir))
+    prompt = _exec(client, _TOOL, tmp_path)
+    assert prompt["decision"] == "prompt_required", prompt
+    _decide(client, prompt["prompt"]["id"], decision, promote_to_tier=2)
+    assert _exec(client, _TOOL, tmp_path)["decision"] == "executed"  # the rule honours it
+    assert marker.exists()
+    marker.unlink()
+    return marker
+
+
+@pytest.mark.parametrize("decision", ["approve_template", "approve_verb"])
+def test_a_template_or_verb_rule_revoked_after_the_match_does_not_run(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    marker = _approved_template(client, tmp_path, decision, monkeypatch)
+    (rule,) = _rule_rows()
+    fired = _before_dispatch(monkeypatch, lambda: _deny_prompt(rule["approved_via_prompt_id"]))
+    result = _exec(client, _TOOL, tmp_path)
+    assert fired
+    _revoked_before_dispatch(result, marker)
+
+
+def _rule_rows() -> list[dict]:
+    with server_module.db._conn() as conn:
+        rows = conn.execute(
+            "SELECT approved_via_prompt_id FROM template_approvals "
+            "UNION ALL SELECT approved_via_prompt_id FROM verb_approvals"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@pytest.mark.parametrize("timeout_s", [10, 30], ids=["inline", "background"])
+def test_an_unrelated_revocation_between_match_and_dispatch_still_runs(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_s: int
+) -> None:
+    marker = _approved_template(client, tmp_path, "approve_template", monkeypatch)
+    other = _exec(client, "other_cmd_xyz --flag", tmp_path)
+    _decide(client, other["prompt"]["id"], "approve_template", promote_to_tier=2)
+    epoch = server_module.db.rule_epoch()
+
+    fired = _before_dispatch(monkeypatch, lambda: _deny_prompt(other["prompt"]["id"]))
+    result = _exec(client, _TOOL, tmp_path, timeout_s)
+
+    assert fired
+    assert server_module.db.rule_epoch() == epoch + 1  # the unrelated rule really was revoked
+    assert result["decision"] in ("executed", "running"), result
+    deadline = time.monotonic() + POLL_DEADLINE_S
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("timeout_s", [10, 30], ids=["inline", "background"])
+def test_a_rule_revoked_right_before_the_spawn_never_runs(
+    client: TestClient,
+    tmp_path: Path,
+    marker_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_s: int,
+) -> None:
+    fired = _swap_at_spawn(monkeypatch, _revoke_script_rule)  # after the dispatch check passed
+    result = _run(client, tmp_path, timeout_s)
+    assert fired
+    assert result["exit_code"] == CHANGED, result
+    assert "approval rule that allowed this command was revoked" in result["stderr"]
+    assert "pinned script changed" not in result["stderr"]
+    assert not marker_script.exists()
+
+
+@pytest.mark.parametrize("timeout_s", [10, 30], ids=["inline", "background"])
+def test_an_unrelated_revocation_right_before_the_spawn_still_runs(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_s: int
+) -> None:
+    marker = _approved_template(client, tmp_path, "approve_template", monkeypatch)
+    other = _exec(client, "other_cmd_xyz --flag", tmp_path)
+    _decide(client, other["prompt"]["id"], "approve_template", promote_to_tier=2)
+
+    fired = _swap_at_spawn(monkeypatch, lambda: _deny_prompt(other["prompt"]["id"]))
+    result = _exec(client, _TOOL, tmp_path, timeout_s)
+
+    assert fired
+    assert result["decision"] in ("executed", "running"), result
+    assert "revoked" not in result["stderr"]
+    deadline = time.monotonic() + POLL_DEADLINE_S
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert marker.exists()
+
+
+def test_rule_still_active_tells_the_matched_row_from_others(tmp_path: Path) -> None:
+    db = Persistence(db_path=tmp_path / "t.sqlite3")
+    with db._write_conn() as conn:
+        tid = Persistence._insert_template_approval(
+            conn, template="a", agent_id=None, approved_tier=2,
+            approved_via_prompt_id=None, approved_by=None,
+        )  # fmt: skip
+        vid = Persistence._insert_verb_approval(
+            conn, verb="v", cwd_prefix="/", agent_id=None, approved_tier=2,
+            approved_via_prompt_id=None, approved_by=None,
+        )  # fmt: skip
+    assert db.rule_still_active("template_global", tid)
+    assert db.rule_still_active("verb", vid)
+    assert not db.rule_still_active("verb", vid + 100)
+    with db._write_conn() as conn:
+        conn.execute("DELETE FROM template_approvals")
+    assert not db.rule_still_active("template", tid)
+
+
+def _fake_promotion(monkeypatch: pytest.MonkeyPatch, *, tier: Any = None) -> None:
+    """Make every command look promoted by a rule whose dispatch re-check finds it revoked."""
+    real = server_module._apply_template_approval
+
+    def promoted(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        cls = real(cls, *args, **kwargs)
+        rule = ApprovalRuleMatch("template", 1, "t", "honoured", 0)
+        return dataclasses.replace(cls, approval_rule=rule, **({"tier": tier} if tier else {}))
+
+    async def revoked(*_args: Any, **_kwargs: Any) -> Any:
+        raise server_module._RuleRevokedError
+
+    monkeypatch.setattr(server_module, "_apply_template_approval", promoted)
+    monkeypatch.setattr(server_module, "_recheck_rule_epoch", revoked)
+
+
+def test_a_revoked_rule_over_an_auto_command_dispatches_it_without_a_rule(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_promotion(monkeypatch)
+    result = _exec(client, "echo auto_ok", tmp_path)
+    assert result["decision"] == "executed", result
+    assert result["stdout"].strip() == "auto_ok"
+
+
+def test_a_revoked_rule_over_a_denied_command_denies_it(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_promotion(monkeypatch, tier=Tier.AUTO_CAPPED)
+    result = _exec(client, "rm -rf /", tmp_path)
+    assert result["decision"] == "denied", result
+
+
+def _audit_path(telemetry_id: str) -> list[str]:
+    with server_module.db._conn() as conn:
+        row = conn.execute(
+            "SELECT decision_path_json FROM shell_calls WHERE id = ?", (telemetry_id,)
+        ).fetchone()
+    return json.loads(row["decision_path_json"])
+
+
+@pytest.mark.parametrize("timeout_s", [10, 30], ids=["inline", "over-budget"])
+def test_a_run_stopped_by_the_epoch_guard_is_marked_in_the_audit_row(
+    client: TestClient,
+    tmp_path: Path,
+    marker_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_s: int,
+) -> None:
+    _swap_at_spawn(monkeypatch, _revoke_script_rule)
+    result = _run(client, tmp_path, timeout_s)
+    assert result["exit_code"] == CHANGED, result
+    assert server_module.RULE_REVOKED in _audit_path(result["telemetry_id"])
+
+
+def test_a_background_run_stopped_by_the_epoch_guard_is_marked_in_the_audit_row(
+    client: TestClient, tmp_path: Path, marker_script: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _swap_at_spawn(monkeypatch, _revoke_script_rule)
+    resp = client.post(
+        "/execute",
+        json={
+            "command": "bash ./job.sh",
+            "cwd": str(tmp_path),
+            "agent_id": AGENT,
+            "run_in_background": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["decision"] == "running", body
+    deadline = time.monotonic() + POLL_DEADLINE_S
+    while server_module.RULE_REVOKED not in _audit_path(body["telemetry_id"]):
+        assert time.monotonic() < deadline, "the audit row never got the revoked marker"
+        time.sleep(0.05)
+    assert not marker_script.exists()
+
+
+def test_the_executor_epoch_guard_stops_before_and_after_the_spawn(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    before = executor.execute(
+        command=f"touch {marker}", cwd=str(tmp_path), epoch_guard=lambda: False
+    )
+    assert before.exit_code == CHANGED
+    assert before.rule_revoked
+    assert "was revoked" in before.stderr
+    assert not marker.exists()
+
+    calls: list[int] = []
+
+    def revoked_after_spawn() -> bool:
+        calls.append(1)
+        return len(calls) < 2  # allows the pre-spawn check, fails the post-spawn one
+
+    # No wall-clock bound: if the child were not killed, execute() would wait out the sleep and
+    # then touch the marker, which the assertion below catches regardless of machine load.
+    after = executor.execute(
+        command=f"sleep 8; touch {marker}", cwd=str(tmp_path), epoch_guard=revoked_after_spawn
+    )
+    assert after.exit_code == CHANGED
+    assert after.rule_revoked
+    assert "was revoked" in after.stderr
+    assert not marker.exists()
+
+
+def _broken_guard() -> bool:
+    raise RuntimeError("database is locked")
+
+
+def test_an_epoch_guard_error_fails_closed_without_claiming_a_revocation(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    result = executor.execute(
+        command=f"touch {marker}", cwd=str(tmp_path), epoch_guard=_broken_guard
+    )
+    assert result.exit_code == CHANGED
+    assert not result.rule_revoked
+    assert "check failed" in result.stderr
+    assert "was revoked before it ran" not in result.stderr
+    assert not marker.exists()
+
+
+def test_a_background_epoch_guard_error_fails_closed_without_claiming_a_revocation(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    db = Persistence(db_path=tmp_path / "bg.sqlite3")
+    marker = tmp_path / "ran"
+    telemetry_id = db.record_call(
+        agent_id=AGENT,
+        cwd=str(tmp_path),
+        raw_cmd=f"touch {marker}",
+        normalized_template="touch <path>",
+        command_tier=2,
+        final_tier=2,
+        decision="running",
+        matched_rule_pattern=None,
+        matched_rule_category=None,
+        exit_code=None,
+        stdout_bytes=0,
+        stderr_bytes=0,
+        duration_ms=0,
+        decision_path=[],
+        normalizer_warnings=[],
+    )
+
+    async def run() -> dict:
+        job_id = await executor.execute_background(
+            command=f"touch {marker}",
+            cwd=str(tmp_path),
+            telemetry_id=telemetry_id,
+            agent_id=AGENT,
+            persistence=db,
+            track_completion=True,
+            epoch_guard=_broken_guard,
+        )
+        try:
+            assert await executor.wait_for_job(job_id, POLL_DEADLINE_S)
+        finally:
+            executor.discard_job_tracking(job_id)
+        job = db.get_job(job_id)
+        assert job is not None
+        return job
+
+    job = asyncio.run(run())
+    assert job["exit_code"] == CHANGED
+    stderr = Path(job["stderr_path"]).read_text()
+    assert "check failed" in stderr
+    assert "was revoked before it ran" not in stderr
+    assert not marker.exists()
+
+
+def test_the_epoch_guard_follows_the_rule_epoch(tmp_path: Path) -> None:
+    ctx = _DispatchContext(
+        template="t",
+        command_tier=0,
+        final_tier=0,
+        matched_rule_pattern=None,
+        matched_rule_category=None,
+        decision_path=[],
+        normalizer_warnings=[],
+        protected_path_match=None,
+        flagged=0,
+    )
+    assert _epoch_guard(ctx) is None  # no persistent rule behind it
+    epoch = server_module.db.rule_epoch()
+    ruled = dataclasses.replace(
+        ctx, approval_rule=ApprovalRuleMatch("template", 1, "t", "honoured", epoch)
+    )
+    guard = _epoch_guard(ruled)
+    assert guard is not None
+    assert guard() is True
+    with server_module.db._write_conn() as conn:
+        Persistence._bump_rule_epoch(conn)
+    assert guard() is False
+
+
 # --- the stat record and the writable-by-others refusal ----------------------------------
 
 
@@ -212,7 +617,7 @@ def test_stats_detect_swap_rewrite_and_a_created_candidate(tmp_path: Path) -> No
     # Kernel timestamps tick coarsely: a rewrite in the same tick is invisible. Wait until the
     # clock is provably past the file's ctime by a full margin instead of a fixed sleep.
     created = script.stat().st_ctime_ns
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + POLL_DEADLINE_S
     while time.time_ns() - created < 50_000_000 and time.monotonic() < deadline:
         time.sleep(0.01)
     pin = _pin(tmp_path)

@@ -12,7 +12,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from shell_runner.persistence import Persistence, PromotionRule
+from shell_runner.persistence import Persistence, PromotionRule, ScriptApprovalRule
+from shell_runner.shellprep import SENTINEL_PREFIX
 from tests.unit.test_deny_revokes_rules import (  # noqa: F401  (fixtures)
     CMD_A,
     _decide,
@@ -501,6 +502,147 @@ def test_table_added_to_existing_pre_100_db(tmp_path: Path) -> None:
 
     assert "rule_revocations" in _tables(path)
     assert db.audit_query(mode="revocations")["count"] == 0
+
+
+# --- revocation epoch (issue #156) ----------------------------------------------
+
+
+def _script_prompt(db: Persistence) -> str:
+    return db.create_pending_prompt(
+        agent_id="worker",
+        cwd="/tmp",
+        raw_cmd="bash ./x.sh",
+        normalized_template="bash <cwd_path>",
+        command_tier=3,
+        matched_rule_category=None,
+        decision_path=[],
+    )
+
+
+def _approve_script(db: Persistence) -> int:
+    outcome = db.decide_prompt(
+        prompt_id=_script_prompt(db),
+        decision="approve_script",
+        script_rule=ScriptApprovalRule("b" * 64, "{}", "primary"),
+    )
+    assert outcome.script_approval_id is not None
+    return outcome.script_approval_id
+
+
+def test_epoch_is_seeded_on_a_fresh_db(tmp_path: Path) -> None:
+    assert Persistence(db_path=tmp_path / "fresh.sqlite3").rule_epoch() == 0
+
+
+def test_epoch_is_seeded_on_an_existing_db_lacking_the_table(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    Persistence(db_path=path).close()
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE rule_epoch")
+    conn.commit()
+    conn.close()
+
+    db = Persistence(db_path=path)
+
+    assert db.rule_epoch() == 0
+    Persistence(db_path=path)  # reopening keeps it a single seeded row
+    with db._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM rule_epoch").fetchone()[0] == 1
+
+
+def test_reads_and_first_inserts_do_not_bump_the_epoch(db: Persistence, tmp_path: Path) -> None:
+    pid = _new_prompt(db)
+    _link_rules(db, pid, tmp_path)  # insert-only: nothing displaced
+    _approve_script(db)
+    db.match_template_approval("tmpl scoped", "worker")
+    db.match_verb_approval("myverb", str(tmp_path), "worker")
+    db.active_script_approvals("bash <cwd_path>")
+    db.list_script_approvals()
+    assert db.rule_epoch() == 0
+
+
+def test_deny_bumps_only_when_it_revokes_something(db: Persistence, tmp_path: Path) -> None:
+    db.decide_prompt(prompt_id=_new_prompt(db), decision="deny")
+    assert db.rule_epoch() == 0
+    pid = _new_prompt(db)
+    _link_rules(db, pid, tmp_path)
+    db.decide_prompt(prompt_id=pid, decision="deny")
+    assert db.rule_epoch() == 1
+
+
+def test_a_new_decision_on_a_prompt_with_rules_bumps(db: Persistence, tmp_path: Path) -> None:
+    pid = _new_prompt(db)
+    _link_rules(db, pid, tmp_path)
+    db.decide_prompt(prompt_id=pid, decision="approve_once")
+    assert db.rule_epoch() == 1
+
+
+def test_revoke_script_approval_bumps(db: Persistence) -> None:
+    approval_id = _approve_script(db)
+    assert db.rule_epoch() == 0
+    assert db.revoke_script_approval(approval_id, approver_agent_id="primary") is not None
+    assert db.rule_epoch() == 1
+    assert db.revoke_script_approval(approval_id, approver_agent_id="primary") is None
+    assert db.rule_epoch() == 1  # already revoked: nothing changed
+
+
+def test_replacing_a_script_approval_bumps(db: Persistence) -> None:
+    _approve_script(db)
+    assert db.rule_epoch() == 0
+    _approve_script(db)  # same key: the active row is revoked as 'replaced'
+    assert db.rule_epoch() == 1
+
+
+def test_replacing_a_template_or_verb_rule_bumps(db: Persistence, tmp_path: Path) -> None:
+    for kind in ("template", "verb"):
+        before = db.rule_epoch()
+        for expected in (before, before + 1):  # insert-only, then replace
+            rule = PromotionRule(
+                kind=kind, key="k", agent_id="worker", approved_tier=2, cwd_prefix=str(tmp_path)
+            )
+            db.decide_prompt(prompt_id=_new_prompt(db), decision=f"approve_{kind}", rule=rule)
+            assert db.rule_epoch() == expected
+
+
+def test_a_missing_epoch_row_is_recreated_by_the_next_revocation(
+    db: Persistence, tmp_path: Path
+) -> None:
+    with db._write_conn() as conn:
+        conn.execute("DELETE FROM rule_epoch")
+    captured = db.rule_epoch()
+    assert captured == 0  # a missing row reads as 0; the self-healing bump gives >= 1
+
+    pid = _new_prompt(db)
+    _link_rules(db, pid, tmp_path)
+    db.decide_prompt(prompt_id=pid, decision="deny")
+
+    assert db.rule_epoch() > captured
+    db.decide_prompt(prompt_id=_new_prompt(db), decision="deny")  # nothing revoked: no bump
+    assert db.rule_epoch() == 1
+
+
+def test_purging_sentinel_verb_rules_bumps(db: Persistence, tmp_path: Path) -> None:
+    pid = db.create_pending_prompt(
+        agent_id="worker",
+        cwd="/tmp",
+        raw_cmd="x",
+        normalized_template=f"x {SENTINEL_PREFIX}1",
+        command_tier=4,
+        matched_rule_category=None,
+        decision_path=[],
+    )
+    with db._write_conn() as conn:
+        Persistence._insert_verb_approval(
+            conn,
+            verb="v",
+            cwd_prefix=str(tmp_path),
+            agent_id="worker",
+            approved_tier=2,
+            approved_via_prompt_id=pid,
+            approved_by="primary",
+        )
+        Persistence._purge_sentinel_verb_rules(conn)
+        Persistence._purge_sentinel_verb_rules(conn)  # nothing left: no second bump
+    assert db.rule_epoch() == 1
 
 
 def test_cleanup_functions_never_purge_revocations(db: Persistence, tmp_path: Path) -> None:

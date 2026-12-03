@@ -51,8 +51,46 @@ PIN_CHANGED_MESSAGE = (
 )
 
 
+RULE_REVOKED_MESSAGE = (
+    "shell-runner: the approval rule that allowed this command was revoked before it ran "
+    "(issue #156); it was not run, or was stopped right after it started, and its result "
+    "must not be trusted. Approve the command again if it should run.\n"
+)
+
+
+GUARD_ERROR_MESSAGE = (
+    "shell-runner: the approval-rule check failed (database error) before the command could "
+    "be confirmed as still approved; the run was stopped (fail closed), not because the rule "
+    "was revoked. Its result must not be trusted. Retry the command.\n"
+)
+
+# decision_path step the audit row of such a run carries (issue #156)
+RULE_REVOKED_MARKER = "approval_rule_revoked_before_dispatch"
+
+
 class _PinChangedError(Exception):
-    """The pin guard reported a change right after spawn."""
+    """A guard reported a change right after spawn; args[0] is the stderr message."""
+
+
+def _guard_stop_message(
+    pin_guard: Callable[[], bool] | None, epoch_guard: Callable[[], bool] | None
+) -> str | None:
+    """The message of the guard that forbids the run (None: both allow it).
+
+    epoch_guard (rule revoked since the match) is cheap and checked first; pin_guard
+    re-hashes the pinned files.
+    """
+    if epoch_guard is not None:
+        try:
+            allowed = epoch_guard()
+        except Exception:
+            logger.exception("rule epoch guard failed; stopping the run (fail closed)")
+            return GUARD_ERROR_MESSAGE
+        if not allowed:
+            return RULE_REVOKED_MESSAGE
+    if pin_guard is not None and not pin_guard():
+        return PIN_CHANGED_MESSAGE
+    return None
 
 
 OUTPUT_HEAD_BYTES = 4096
@@ -286,6 +324,8 @@ class ExecutionResult:
     stderr_full_path: str | None
     duration_ms: int
     timed_out: bool
+    # issue #156: stopped (or never spawned) because its approving rule was revoked
+    rule_revoked: bool = False
 
 
 def _build_truncated(raw: bytes, head: int, tail: int) -> tuple[str, bool]:
@@ -438,12 +478,16 @@ def execute(
     truncate_threshold: int = OUTPUT_HEAD_BYTES + OUTPUT_TAIL_BYTES,
     overflow_dir: str = str(_OVERFLOW_DIR),
     pin_guard: Callable[[], bool] | None = None,
+    epoch_guard: Callable[[], bool] | None = None,
 ) -> ExecutionResult:
     """Run command via /bin/bash with cwd jail, env stripping, timeout, output truncation.
 
     pin_guard (approve_script runs): called right after the spawn and again once the command
     finished; False means a pinned file changed since it was hashed. The child is then
     killed (first call) and the result is failed with PIN_CHANGED_EXIT.
+
+    epoch_guard (persistent-rule runs, issue #156): called before and right after the spawn
+    only; False means the approving rule was revoked. Same outcome, with a message saying so.
     """
     resolved, cwd_error = resolve_cwd(cwd)
     if cwd_error is not None:
@@ -460,16 +504,18 @@ def execute(
     # Build restricted environment
     env = _build_env(env_passthrough)
 
-    if pin_guard is not None and not pin_guard():
-        # swapped or rewritten between the approval check and here: never spawn it
+    stop_message = _guard_stop_message(pin_guard, epoch_guard)
+    if stop_message is not None:
+        # swapped, rewritten or revoked between the approval check and here: never spawn it
         return ExecutionResult(
             exit_code=PIN_CHANGED_EXIT,
             stdout="",
-            stderr=PIN_CHANGED_MESSAGE,
+            stderr=stop_message,
             stdout_full_path=None,
             stderr_full_path=None,
             duration_ms=0,
             timed_out=False,
+            rule_revoked=stop_message == RULE_REVOKED_MESSAGE,
         )
 
     t0 = time.monotonic()
@@ -491,8 +537,9 @@ def execute(
         raw_stderr = str(exc).encode()
     else:
         try:
-            if pin_guard is not None and not pin_guard():
-                raise _PinChangedError
+            stop_message = _guard_stop_message(pin_guard, epoch_guard)
+            if stop_message is not None:
+                raise _PinChangedError(stop_message)
             raw_stdout, raw_stderr = proc.communicate(timeout=min(timeout_s, MAX_TIMEOUT_S))
             exit_code = proc.returncode
         except _PinChangedError:
@@ -528,9 +575,10 @@ def execute(
             raise
         if pin_guard is not None and not pin_changed and not pin_guard():
             pin_changed = True  # rewritten while it ran: what ran is not what was approved
+            stop_message = PIN_CHANGED_MESSAGE
         if pin_changed:
             exit_code = PIN_CHANGED_EXIT
-            raw_stderr = PIN_CHANGED_MESSAGE.encode() + raw_stderr
+            raw_stderr = (stop_message or PIN_CHANGED_MESSAGE).encode() + raw_stderr
 
     duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -562,6 +610,7 @@ def execute(
         stderr_full_path=stderr_full_path,
         duration_ms=duration_ms,
         timed_out=timed_out,
+        rule_revoked=pin_changed and stop_message == RULE_REVOKED_MESSAGE,
     )
 
 
@@ -806,6 +855,26 @@ async def _pin_guard_changed(pin_guard: Callable[[], bool] | None) -> bool:
         return True
 
 
+async def _guard_stop_message_async(
+    pin_guard: Callable[[], bool] | None, epoch_guard: Callable[[], bool] | None
+) -> str | None:
+    """_guard_stop_message with both guards run off the event loop (errors count as stop).
+
+    An epoch_guard error fails closed but is reported as a failed check, not as a revocation.
+    """
+    if epoch_guard is not None:
+        try:
+            allowed = await asyncio.to_thread(epoch_guard)
+        except Exception:
+            logger.exception("rule epoch guard failed; stopping the run (fail closed)")
+            return GUARD_ERROR_MESSAGE
+        if not allowed:
+            return RULE_REVOKED_MESSAGE
+    if await _pin_guard_changed(pin_guard):
+        return PIN_CHANGED_MESSAGE
+    return None
+
+
 async def execute_background(
     *,
     command: str,
@@ -817,11 +886,14 @@ async def execute_background(
     env_passthrough: list[str] | None = None,
     track_completion: bool = False,
     pin_guard: Callable[[], bool] | None = None,
+    epoch_guard: Callable[[], bool] | None = None,
 ) -> str:
     """Spawn command in background, persist a jobs row, return job_id immediately.
 
     pin_guard (approve_script runs): checked right after the spawn (False kills the job) and
     again when it exits; a change fails the job with PIN_CHANGED_EXIT and a note on stderr.
+    epoch_guard (persistent-rule runs, issue #156): checked before and right after the spawn
+    only; False (the approving rule was revoked) fails the job the same way, with its own note.
 
     The asyncio watcher task handles timeout and final status update.
     Foreground execution path is completely unchanged.
@@ -850,7 +922,8 @@ async def execute_background(
 
     # swapped or rewritten between the approval check and here: spawn a no-op instead of the
     # command; the job then fails with PIN_CHANGED_EXIT (see _watch)
-    pin_changed = await _pin_guard_changed(pin_guard)
+    stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
+    pin_changed = stop_message is not None
 
     stdout_file = stdout_path.open("wb")
     stderr_file = stderr_path.open("wb")
@@ -879,9 +952,11 @@ async def execute_background(
     stderr_file.close()
 
     try:
-        if not pin_changed and await _pin_guard_changed(pin_guard):
-            pin_changed = True  # swapped between the pre-spawn check and the spawn: stop it now
-            await _terminate_group_async(proc)
+        if not pin_changed:
+            stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
+            if stop_message is not None:
+                pin_changed = True  # changed between the pre-spawn check and the spawn: stop it
+                await _terminate_group_async(proc)
     except asyncio.CancelledError:
         # Cancelled during the awaited re-hash: the child is not tracked yet, so kill it here.
         await asyncio.shield(_terminate_group_async(proc))
@@ -927,7 +1002,7 @@ async def execute_background(
                 if changed:
                     rc = PIN_CHANGED_EXIT
                     with contextlib.suppress(OSError), stderr_path.open("ab") as fh:
-                        fh.write(PIN_CHANGED_MESSAGE.encode())
+                        fh.write((stop_message or PIN_CHANGED_MESSAGE).encode())
                 status = "completed" if rc == 0 else "failed"
                 logger.debug("Background job %s exited on its own (exit_code=%s)", job_id, rc)
                 if _job_is_terminal(persistence, job_id):
@@ -1001,6 +1076,11 @@ async def execute_background(
                             duration_ms=duration_ms,
                             decision_path=None,  # preserve the prewritten path
                             only_if_running=True,
+                            append_path=(
+                                RULE_REVOKED_MARKER
+                                if stop_message == RULE_REVOKED_MESSAGE
+                                else None
+                            ),
                         )
 
                     if closing:
@@ -1133,4 +1213,7 @@ def job_result(*, job_id: str, persistence: Persistence) -> ExecutionResult | No
         stderr_full_path=row.get("stderr_path") if stderr_truncated else None,
         duration_ms=0,
         timed_out=row.get("status") == "timed_out",
+        # the watcher appends the revoked note after the command's own stderr (issue #156)
+        rule_revoked=exit_code == PIN_CHANGED_EXIT
+        and raw_stderr.endswith(RULE_REVOKED_MESSAGE.encode()),
     )
