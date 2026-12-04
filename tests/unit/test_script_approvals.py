@@ -691,8 +691,43 @@ def test_old_instance_deny_of_a_closed_source_prompt_deactivates(
     _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
     rule_id, template, pid = _rule_of(db)
     epoch = db.rule_epoch()
+    with sqlite3.connect(db.db_path) as conn:
+        if state == "expired":  # genuinely expired and not consumed
+            conn.execute(
+                "UPDATE pending_prompts SET expires_at = '2000-01-01T00:00:00+00:00', "
+                "consumed_at = NULL WHERE id = ?",
+                (pid,),
+            )
+        elif state == "missing":  # the pending_prompts row is gone
+            conn.execute("DELETE FROM pending_prompts WHERE id = ?", (pid,))
     _old_instance_decision(db, pid, "deny", state=state)
     _assert_inactive(db, rule_id, template, epoch)
+
+
+def test_listing_marks_predicate_dead_rules_inactive(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+    rule_id, _template, pid = _rule_of(db)
+    [live] = client.post("/script_approvals", json={}).json()["approvals"]
+    assert live["active"] is True
+    _old_instance_decision(db, pid, "deny")
+    [dead] = client.post("/script_approvals", json={}).json()["approvals"]
+    assert (dead["id"], dead["active"], dead["revoked_at"]) == (rule_id, False, None)
+
+
+def test_latest_decision_lookup_uses_the_index_without_a_sort(db: Persistence) -> None:
+    with sqlite3.connect(db.db_path) as conn:
+        plan = " ".join(
+            r[3]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT effective_decision FROM prompt_decisions "
+                "WHERE prompt_id = ? ORDER BY id DESC LIMIT 1",
+                ("p",),
+            )
+        )
+    assert "idx_prompt_decisions_prompt" in plan
+    assert "TEMP B-TREE" not in plan.upper()
 
 
 def test_consumed_or_expired_source_prompt_keeps_the_rule_active(

@@ -2466,6 +2466,7 @@ def _script_approval_info(row: dict) -> ScriptApprovalInfo:
         approved_by=row["approved_by"],
         source_prompt_id=row["source_prompt_id"],
         revoked_at=row["revoked_at"],
+        active=row.get("active", row["revoked_at"] is None),
     )
 
 

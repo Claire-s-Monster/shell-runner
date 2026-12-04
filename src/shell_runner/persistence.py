@@ -397,6 +397,14 @@ SCHEMA_VERSION = 1
 # row or bumping rule_epoch, but they always append a prompt_decisions row, so the history
 # is the cross-version source of truth. No history or no source prompt fails closed.
 # consumed_at/expires_at are deliberately ignored: a rule outlives its prompt's one run.
+# Known residual (issue #155 review): an old instance that denies an already PURGED source
+# prompt writes a history row only if it revoked orphaned rules, so with nothing to revoke the
+# latest row stays approve_script. Failing closed on a missing pending_prompts row would
+# instead kill valid rules whenever a non-default retention purges decided prompts (the
+# server passes retention=None, so this needs a non-default retention AND an old-instance
+# deny of an already-purged prompt). Drain or upgrade old instances before approve_script.
+# Lookup cost: idx_prompt_decisions_prompt(prompt_id) carries the rowid (= id), so
+# ORDER BY id DESC LIMIT 1 needs no temp b-tree sort; no (prompt_id, id) index is needed.
 _SCRIPT_ACTIVE_SQL = (
     "revoked_at IS NULL AND source_prompt_id IS NOT NULL AND "
     "(SELECT d.effective_decision FROM prompt_decisions d "
@@ -1604,15 +1612,20 @@ class Persistence:
         return [dict(r) for r in rows]
 
     def list_script_approvals(self, *, include_revoked: bool = False) -> list[dict]:
-        """Script approvals, newest first (issue #153); revoked ones only on request."""
+        """Script approvals, newest first (issue #153); revoked ones only on request.
+
+        Each row carries ``active`` (0/1), computed from the same predicate as execution
+        (issue #155): a non-revoked row whose source prompt was later re-decided by an old
+        instance is listed with active=0 rather than hidden.
+        """
         where = "" if include_revoked else "WHERE revoked_at IS NULL"
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id, template, pin_sha256, script_paths, created_at, approved_by, "
-                f"source_prompt_id, revoked_at FROM script_approvals {where} "  # noqa: S608
-                "ORDER BY id DESC"
+                "SELECT id, template, pin_sha256, script_paths, created_at, approved_by, "  # noqa: S608
+                f"source_prompt_id, revoked_at, ({_SCRIPT_ACTIVE_SQL}) AS active "
+                f"FROM script_approvals {where} ORDER BY id DESC"
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [{**dict(r), "active": bool(r["active"])} for r in rows]
 
     def revoke_script_approval(
         self, approval_id: int, *, approver_agent_id: str | None, reason: str | None = None
