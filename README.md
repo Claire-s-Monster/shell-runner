@@ -665,7 +665,20 @@ its key match:
   list and revoke (revoking bumps the rule epoch). The DB is read on every check, so another
   server on the same DB sees changes without a restart; a read failure treats the DB dirs as
   untrusted. `shell_get_pending` shows `untrusted_path_dirs`; the banner offers "Trust PATH
-  dir" for such prompts. Executables in a trusted dir are pinned like the configured ones.
+  dir" for such prompts. Executables in a trusted dir are pinned like the configured ones,
+  whether found through PATH or named by absolute path (also under `xargs`). A stored dir is
+  re-validated on every check with the add rules (plus: a POSIX ACL on the dir or a parent
+  counts as writable by others); one that became unsafe is untrusted again (logged). A PATH
+  entry is walked component by component, symlink targets included: any symlink in a dir the
+  server uid can write, or a `..` in the entry, makes it untrusted. A symlink repointed after
+  the check but before the spawn remains a TOCTOU window the pre-spawn re-check only narrows
+  (#158, #160).
+  *Trust boundary:* the approver identity is self-asserted across the whole server, exactly as
+  for `/approve_pending` (issue #29): a local caller that can reach the HTTP API and claim a
+  primary identity can trust a dir. This is a known, accepted boundary shared with the other
+  approver-gated routes, not specific to PATH trust.
+  *Rolling deploys:* servers between #154 and #157 do not implement the PATH rule. Upgrade or
+  drain every instance sharing the DB before relying on #157.
 - **Refused, never downgraded** (HTTP 400, nothing recorded): a command with nothing to pin,
   an unpinnable or unreadable script (the #95 guard answers 403), `detach=true`,
   path-guarded (redirect outside the cwd, broad search), non-durable (#98 env loaders) or

@@ -1767,17 +1767,26 @@ class Persistence:
         *,
         untrusted_path_dirs: list[str] | None,
         script_approval_sha256: str | None,
+        expected: tuple[str | None, str | None] | None = None,
     ) -> bool:
         """Record the untrusted spawn PATH dirs of a prompt (None/[] clears them) and its
         approve_script pin. Only an undecided, unconsumed prompt is touched. Returns
-        whether a row changed."""
+        whether a row changed.
+
+        `expected` makes it a compare-and-set: the stored (untrusted_path_dirs JSON,
+        script_approval_sha256) the new state was computed from. A concurrent refresh that
+        wrote first leaves it unmatched, so an older computation cannot overwrite it."""
         dirs_json = json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None
+        sql = (
+            "UPDATE pending_prompts SET untrusted_path_dirs = ?, script_approval_sha256 = ? "
+            "WHERE id = ? AND approve_decision IS NULL AND consumed_at IS NULL"
+        )
+        params: list[str | None] = [dirs_json, script_approval_sha256, prompt_id]
+        if expected is not None:
+            sql += " AND untrusted_path_dirs IS ? AND script_approval_sha256 IS ?"
+            params.extend(expected)
         with self._write_conn() as conn:
-            cur = conn.execute(
-                "UPDATE pending_prompts SET untrusted_path_dirs = ?, script_approval_sha256 = ? "
-                "WHERE id = ? AND approve_decision IS NULL AND consumed_at IS NULL",
-                (dirs_json, script_approval_sha256, prompt_id),
-            )
+            cur = conn.execute(sql, params)
             return cur.rowcount > 0
 
     @staticmethod

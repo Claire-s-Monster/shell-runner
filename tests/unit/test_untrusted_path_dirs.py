@@ -7,8 +7,10 @@ fails closed.
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
+import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -30,6 +32,21 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     executor.set_extra_dir_provider(None)
     yield
     executor.set_extra_dir_provider(previous)
+
+
+@pytest.fixture(autouse=True)
+def _tmp_ancestors_are_not_world_writable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The re-validation of DB dirs walks every parent: /tmp (an ancestor of tmp_path) is
+    world-writable, so it is shown as 0755 here and only the dirs under test count."""
+    ancestors = {str(p) for p in tmp_path.parents}
+    real_stat = executor._stat_path
+
+    def fake(path: str) -> SimpleNamespace:
+        st = real_stat(path)
+        mode = st.st_mode & ~stat.S_IWOTH if path in ancestors else st.st_mode
+        return SimpleNamespace(st_mode=mode, st_uid=st.st_uid, st_gid=st.st_gid)
+
+    monkeypatch.setattr(executor, "_stat_path", fake)
 
 
 @pytest.fixture
@@ -196,6 +213,144 @@ def test_revoking_a_db_dir_brings_the_refusal_back(
     assert str(helpers) in (script_pin.env_altering_reason(COMMAND) or "")
 
 
+# --- re-validation of DB dirs, symlink chains, ACLs (review of #169) -------------------------
+
+
+def test_a_db_dir_that_became_group_writable_is_untrusted_again(
+    monkeypatch: pytest.MonkeyPatch, helpers: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _path(monkeypatch, helpers)
+    executor.set_extra_dir_provider(lambda: [str(helpers)])
+    assert executor.untrusted_path_dirs() == []
+    real_stat = executor._stat_path
+
+    def widened(path: str) -> SimpleNamespace:
+        st = real_stat(path)
+        if path == str(helpers):  # now group-writable by a group that is not the owner's own
+            return SimpleNamespace(st_mode=st.st_mode | stat.S_IWGRP, st_uid=st.st_uid, st_gid=4242)
+        return st
+
+    monkeypatch.setattr(executor, "_stat_path", widened)
+    monkeypatch.setattr(executor, "private_group", lambda _uid, _gid: False)
+    assert executor.db_extra_dirs() == []
+    assert executor.untrusted_path_dirs() == [str(helpers)]
+    assert script_pin.resolve_head("helper") is None
+    assert "unsafe now" in caplog.text
+
+
+def test_a_db_dir_whose_parent_became_world_writable_is_untrusted_again(
+    monkeypatch: pytest.MonkeyPatch, helpers: Path
+) -> None:
+    _path(monkeypatch, helpers)
+    executor.set_extra_dir_provider(lambda: [str(helpers)])
+    assert executor.db_extra_dirs() == [str(helpers)]
+    real_stat = executor._stat_path
+
+    def widened(path: str) -> SimpleNamespace:
+        st = real_stat(path)
+        if path == str(helpers.parent):
+            return SimpleNamespace(st_mode=st.st_mode | stat.S_IWOTH, st_uid=st.st_uid, st_gid=0)
+        return st
+
+    monkeypatch.setattr(executor, "_stat_path", widened)
+    assert executor.db_extra_dirs() == []
+
+
+def test_an_extended_acl_on_a_db_dir_makes_it_untrusted(
+    monkeypatch: pytest.MonkeyPatch, helpers: Path
+) -> None:
+    _path(monkeypatch, helpers)
+    executor.set_extra_dir_provider(lambda: [str(helpers)])
+    assert executor.db_extra_dirs() == [str(helpers)]
+    monkeypatch.setattr(executor, "has_extended_acl", lambda p: p == str(helpers.parent))
+    assert executor.db_extra_dirs() == []
+    assert executor.untrusted_path_dirs() == [str(helpers)]
+
+
+def test_an_acl_breaks_a_root_owned_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    _path(monkeypatch, "/opt/games")
+    _root_owned(monkeypatch, {"/opt/games", "/opt", "/"})
+    monkeypatch.setattr(executor, "has_extended_acl", lambda p: p == "/opt")
+    assert executor.untrusted_path_dirs() == ["/opt/games"]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (errno.ENODATA, False),
+        (errno.ENOTSUP, False),
+        (errno.ENOENT, False),
+        (errno.EACCES, True),  # unsure: fail closed
+        (None, True),  # the xattr is present
+    ],
+)
+def test_has_extended_acl_reads_the_posix_acl_xattr(
+    monkeypatch: pytest.MonkeyPatch, code: int | None, expected: bool
+) -> None:
+    def fake(path: str, name: str) -> bytes:
+        assert name == "system.posix_acl_access"
+        if code is not None:
+            raise OSError(code, "x")
+        return b"\x02\x00\x00\x00"
+
+    monkeypatch.setattr(os, "getxattr", fake)
+    assert executor.has_extended_acl("/anything") is expected
+
+
+def test_an_entry_with_dotdot_components_is_untrusted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "x").mkdir()
+    assert executor.path_entry_real(f"{tmp_path}/x/../x") is None
+    _path(monkeypatch, "/usr/local/../bin")  # normpath would make it the trusted /usr/bin
+    assert executor.untrusted_path_dirs() == ["/usr/local/../bin"]
+
+
+def test_a_symlink_met_while_resolving_a_target_is_checked_too(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    (writable / "inner").symlink_to(real)  # the server uid could repoint this one
+    protected = tmp_path / "protected"
+    protected.mkdir()
+    (protected / "entry").symlink_to(writable / "inner")  # a "protected" link through it
+    monkeypatch.setattr(executor, "_writable_by_server", lambda p: p == str(writable))
+    assert executor.path_entry_real(str(protected / "entry")) is None
+    monkeypatch.setattr(executor, "_writable_by_server", lambda _p: False)
+    assert executor.path_entry_real(str(protected / "entry")) == str(real)
+
+
+def test_a_symlink_loop_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "a").symlink_to(tmp_path / "b")
+    (tmp_path / "b").symlink_to(tmp_path / "a")
+    monkeypatch.setattr(executor, "_writable_by_server", lambda _p: False)
+    assert executor.path_entry_real(str(tmp_path / "a")) is None
+
+
+def test_an_absolute_helper_in_a_db_dir_is_pinned_like_a_path_one(
+    monkeypatch: pytest.MonkeyPatch, helpers: Path
+) -> None:
+    _path(monkeypatch, helpers)
+    tool = str(helpers / "helper")
+    cwd = str(helpers.parent)
+    assert script_pin.resolve_head(tool) is None  # untrusted: unpinned
+    executor.set_extra_dir_provider(lambda: [str(helpers)])
+    assert script_pin.resolve_head(tool) == tool
+    for command in (tool, f"nice {tool}"):
+        pin = script_pin.approval_pin(command, cwd)
+        assert pin is not None, command
+        assert list(pin.paths) == [os.path.realpath(tool)], command
+    # xargs treats the absolute head as it treats the bare one (no longer "direct"/unpinnable)
+    absolute = script_pin.approval_pin(f"echo a | xargs {tool}", cwd)
+    bare = script_pin.approval_pin("echo a | xargs helper", cwd)
+    assert absolute is not None
+    assert bare is not None
+    assert absolute.paths == bare.paths
+
+
 # --- persistence ---------------------------------------------------------------------------
 
 
@@ -290,4 +445,33 @@ def test_set_prompt_path_state_only_touches_an_undecided_prompt(db: Persistence)
     db.approve_prompt(prompt_id=prompt_id, decision="deny", approver_agent_id="primary")
     assert not db.set_prompt_path_state(
         prompt_id, untrusted_path_dirs=["/x"], script_approval_sha256=None
+    )
+
+
+def test_set_prompt_path_state_is_a_compare_and_set_when_given_the_expected_state(
+    db: Persistence,
+) -> None:
+    prompt_id = db.create_pending_prompt(
+        agent_id="a",
+        cwd="/",
+        raw_cmd="x",
+        normalized_template="x",
+        command_tier=3,
+        matched_rule_category=None,
+        decision_path=[],
+        untrusted_path_dirs=["/opt/bin"],
+    )
+    old = ('["/opt/bin"]', None)
+    assert db.set_prompt_path_state(
+        prompt_id, untrusted_path_dirs=None, script_approval_sha256="new", expected=old
+    )
+    # an older computation still holding the first state cannot overwrite the newer one
+    assert not db.set_prompt_path_state(
+        prompt_id, untrusted_path_dirs=["/opt/bin"], script_approval_sha256=None, expected=old
+    )
+    row = db.get_pending_prompt(prompt_id)
+    assert row is not None
+    assert (row["untrusted_path_dirs"], row["script_approval_sha256"]) == (None, "new")
+    assert db.set_prompt_path_state(
+        prompt_id, untrusted_path_dirs=None, script_approval_sha256="newer", expected=(None, "new")
     )

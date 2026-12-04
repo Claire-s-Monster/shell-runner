@@ -1913,7 +1913,7 @@ def _trusted_name(head: str) -> str | None:
     """Bare command name for `head` (no slash, or inside a trusted bin dir), else None."""
     if "/" not in head:
         return head
-    if posixpath.dirname(head) in trusted_bin_dirs():
+    if posixpath.dirname(head) in _head_bin_dirs():
         return posixpath.basename(head)
     return None
 
@@ -1938,11 +1938,18 @@ def _extra_bin_dirs() -> list[str]:
     return dirs
 
 
+def _head_bin_dirs() -> list[str]:
+    """The dirs whose executables, named by absolute path, count as the bare verb: the
+    trusted bin dirs plus the DB-trusted PATH dirs (issue #157), so an absolute head there
+    is pinned exactly like a PATH-resolved one, in wrappers and xargs alike."""
+    return [*trusted_bin_dirs(), *_extra_bin_dirs()]
+
+
 def user_tool_head(head: str) -> str | None:
     """The path a bare or trusted-bin-dir head is found at when that is a configured user
     tool dir (~/.local/bin, ...), whatever it links to; None otherwise."""
     if "/" in head:
-        candidate: str | None = head if posixpath.dirname(head) in trusted_bin_dirs() else None
+        candidate: str | None = head if posixpath.dirname(head) in _head_bin_dirs() else None
     else:
         candidate = shutil.which(head, path=spawn_path())
     if candidate is None:
@@ -2791,7 +2798,7 @@ class _Analyzer:
         elif name in (".", "source"):
             self.source(args)
         else:
-            if "/" in head and posixpath.dirname(head) not in trusted_bin_dirs():
+            if "/" in head and posixpath.dirname(head) not in _head_bin_dirs():
                 self.add_file(head, direct_executable=True)
             elif self.resolve_heads:
                 self.bare_head = self.bare_head or "/" not in head
@@ -3553,7 +3560,7 @@ class _Analyzer:
         for reason in tail.non_durable:  # `xargs env VAR=... cmd` loader variables
             self.non_durable(reason)
         name = posixpath.basename(head)
-        is_direct = "/" in head and posixpath.dirname(head) not in trusted_bin_dirs()
+        is_direct = "/" in head and posixpath.dirname(head) not in _head_bin_dirs()
         if (
             tail.unpinnable
             or any(r.script for r in tail.refs)

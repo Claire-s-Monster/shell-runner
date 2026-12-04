@@ -22,14 +22,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import grp
 import json
 import logging
 import math
 import os
-import pwd
 import signal
-import stat
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping
@@ -1275,8 +1272,12 @@ def _pin_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
     return lambda: script_pin.pin_content_unchanged(stats, paths)
 
 
-def _epoch_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
-    """The revocation check of a persistent-rule run (None: no rule behind it, issue #156)."""
+def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[[], bool] | None:
+    """The revocation check of a persistent-rule run (None: no rule behind it, issue #156).
+
+    `command`, when given, is the command line of a script-rule run: its environment check
+    (spawn PATH included) is re-run on every call, so a trusted PATH dir revoked or made
+    writable after the last check stops the run (issue #157)."""
     rule = ctx.approval_rule
     if rule is None or rule.epoch is None:
         return None
@@ -1286,6 +1287,8 @@ def _epoch_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
         # issue #155: an older instance's deny of a script rule's source prompt leaves the
         # epoch alone, so a script rule is checked on every call.
         if rule.kind == "script":
+            if command is not None and script_pin.env_altering_reason(command) is not None:
+                return False
             return db.rule_still_active(rule.kind, rule.rule_id)
         current = db.rule_epoch()
         if current == seen[0]:
@@ -1514,7 +1517,7 @@ async def _dispatch_approved(
             agent_id=req.agent_id,
             persistence=db,
             pin_guard=_pin_guard(ctx),
-            epoch_guard=_epoch_guard(ctx),
+            epoch_guard=_epoch_guard(ctx, req.command),
         )
         return ExecuteResponse(
             decision="running",
@@ -1557,7 +1560,7 @@ async def _dispatch_approved(
         req=req,
         telemetry_id=telemetry_id,
         pin_guard=_pin_guard(ctx),
-        epoch_guard=_epoch_guard(ctx),
+        epoch_guard=_epoch_guard(ctx, req.command),
     )
     duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -2589,26 +2592,10 @@ def _dir_stat(path: Path) -> os.stat_result:
     return path.stat()
 
 
-def _private_group(uid: int, gid: int) -> bool:
-    """Whether `gid` is `uid`'s own primary group with nobody else in it. Unsure: False."""
-    try:
-        if pwd.getpwuid(uid).pw_gid != gid or grp.getgrgid(gid).gr_mem:
-            return False
-        return all(p.pw_gid != gid or p.pw_uid == uid for p in pwd.getpwall())
-    except (KeyError, OSError):
-        return False
-
-
 def _unsafe_dir_reason(part: Path) -> str | None:
-    """Why `part` (the dir or a parent) makes executables in it replaceable by others."""
-    st = _dir_stat(part)
-    if st.st_mode & stat.S_IWOTH:
-        return f"{part} is world-writable, so anyone could replace executables there"
-    if st.st_uid not in (0, os.geteuid()):
-        return f"{part} is owned by uid {st.st_uid}, neither root nor the server's user"
-    if st.st_mode & stat.S_IWGRP and not _private_group(st.st_uid, st.st_gid):
-        return f"{part} is group-writable by a group other than its owner's private group"
-    return None
+    """Why `part` (the dir or a parent) makes executables in it replaceable by others. The
+    rules are the executor's, which applies them again on every trust check."""
+    return executor.unsafe_dir_reason(part, _dir_stat(part))
 
 
 def _validate_extra_dir(path: str, prompt_cwd: str | None) -> str:
@@ -2648,23 +2635,38 @@ def _extra_dir_info(row: dict) -> ExtraPathDirInfo:
     return ExtraPathDirInfo.model_validate(row)
 
 
+_PATH_STATE_ATTEMPTS = 4
+
+
 async def _refresh_prompt_path_state(prompt: dict) -> None:
     """Recompute a still-pending prompt's approve_script pin and untrusted PATH dirs, the way
     they are computed when the prompt is created (issue #157). Does nothing for a decided or
-    consumed prompt."""
-    if prompt.get("approve_decision") is not None or prompt.get("consumed_at") is not None:
-        return
-    command, cwd = prompt["raw_cmd"], prompt["cwd"]
-    cls = await offload.classify_async(command, cwd, prompt["agent_id"])
-    no_pin = bool(prompt["detach"]) or _script_approval_refusal(cls) is not None
-    approval_sha = await asyncio.to_thread(_approval_pin_sha, command, cwd, no_pin)
-    dirs = await asyncio.to_thread(_untrusted_dirs_for, command, cwd, no_pin)
-    await asyncio.to_thread(
-        db.set_prompt_path_state,
-        prompt["id"],
-        untrusted_path_dirs=dirs,
-        script_approval_sha256=approval_sha,
-    )
+    consumed prompt.
+
+    The write is a compare-and-set on the state it was computed from: when a concurrent
+    refresh wrote first, the row is re-read and the state recomputed (it then sees every
+    dir trusted so far), so an older computation never overwrites a newer one."""
+    for _ in range(_PATH_STATE_ATTEMPTS):
+        if prompt.get("approve_decision") is not None or prompt.get("consumed_at") is not None:
+            return
+        command, cwd = prompt["raw_cmd"], prompt["cwd"]
+        cls = await offload.classify_async(command, cwd, prompt["agent_id"])
+        no_pin = bool(prompt["detach"]) or _script_approval_refusal(cls) is not None
+        approval_sha = await asyncio.to_thread(_approval_pin_sha, command, cwd, no_pin)
+        dirs = await asyncio.to_thread(_untrusted_dirs_for, command, cwd, no_pin)
+        done = await asyncio.to_thread(
+            db.set_prompt_path_state,
+            prompt["id"],
+            untrusted_path_dirs=dirs,
+            script_approval_sha256=approval_sha,
+            expected=(prompt.get("untrusted_path_dirs"), prompt.get("script_approval_sha256")),
+        )
+        if done:
+            return
+        fresh = await asyncio.to_thread(db.get_pending_prompt, prompt["id"])
+        if fresh is None:
+            return
+        prompt = fresh
 
 
 @app.post(
@@ -2688,7 +2690,9 @@ async def add_extra_path_dir_route(req: AddExtraPathDirRequest) -> AddExtraPathD
         prompt = await asyncio.to_thread(db.get_pending_prompt, req.prompt_id)
         if prompt is None:
             raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
-        if approver == prompt["agent_id"]:
+        if approver == prompt["agent_id"] or is_primary_identity(prompt["agent_id"]):
+            # the same checks as /approve_pending: a different primary alias (`primary` vs
+            # `primary-session-1`) of the prompt's own agent is still self-approval
             raise HTTPException(
                 status_code=403,
                 detail="self-approval not allowed: approver must differ from the executing agent",

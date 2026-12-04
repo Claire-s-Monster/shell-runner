@@ -57,6 +57,8 @@ def stat_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         )
 
     monkeypatch.setattr(srv, "_dir_stat", fake)
+    # the executor re-validates every stored dir with the same rules on each trust check
+    monkeypatch.setattr(executor, "_stat_path", lambda path: fake(Path(path)))
     return overrides
 
 
@@ -224,14 +226,113 @@ def test_a_dir_owned_by_another_user_is_rejected(
     assert "owned by uid 4242" in resp.json()["detail"]
 
 
-def test_a_private_group_may_write(client: TestClient, tmp_path: Path) -> None:
+def test_a_private_group_may_write(
+    client: TestClient,
+    tmp_path: Path,
+    stat_overrides: dict[str, dict[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     directory = tmp_path / "mine"
     directory.mkdir()
-    directory.chmod(0o775)
-    st = directory.stat()
-    if not srv._private_group(st.st_uid, st.st_gid):
-        pytest.skip("the test user's group is not a private group")
-    assert _add(client, str(directory)).status_code == 200
+    # group-writable, group reported private independently of the host's account database
+    stat_overrides[str(directory)] = {"mode_or": stat.S_IWGRP, "gid": 4242}
+    # (the host's /tmp parents are group-writable too: every group counts as private here)
+    monkeypatch.setattr(executor, "private_group", lambda _uid, _gid: True)
+    resp = _add(client, str(directory))
+    assert resp.status_code == 200, resp.text
+    assert srv.db.active_extra_path_dirs() == [os.path.realpath(directory)]
+    # ... and still trusted when re-validated on a later check
+    assert executor.db_extra_dirs() == [os.path.realpath(directory)]
+    monkeypatch.setattr(executor, "private_group", lambda _uid, _gid: False)
+    assert executor.db_extra_dirs() == []  # no longer a private group: untrusted again
+    monkeypatch.setattr(executor, "private_group", lambda _uid, _gid: True)
+    assert executor.db_extra_dirs() == [os.path.realpath(directory)]
+
+
+def test_a_dir_with_an_extended_acl_is_rejected(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "acl"
+    directory.mkdir()
+    monkeypatch.setattr(executor, "has_extended_acl", lambda p: p == str(directory))
+    resp = _add(client, str(directory))
+    assert resp.status_code == 400
+    assert "ACL" in resp.json()["detail"]
+    assert srv.db.list_extra_path_dirs() == []
+
+
+@pytest.mark.parametrize("prompt_agent", ["primary-session-1", "Primary", "primary"])
+def test_a_primary_alias_cannot_trust_for_a_primary_prompt(
+    client: TestClient, helpers: Path, project: Path, prompt_agent: str
+) -> None:
+    prompt_id = srv.db.create_pending_prompt(
+        agent_id=prompt_agent,
+        cwd=str(project),
+        raw_cmd="bash ./x.sh",
+        normalized_template="bash ./x.sh",
+        command_tier=3,
+        matched_rule_category=None,
+        decision_path=[],
+    )
+    for approver in ("primary", "primary-session-2"):
+        resp = _add(client, str(helpers), approver=approver, prompt_id=prompt_id)
+        assert resp.status_code == 403
+        assert "self-approval" in resp.json()["detail"]
+    assert srv.db.list_extra_path_dirs() == []
+
+
+def test_a_refresh_that_lost_a_race_recomputes_instead_of_overwriting(
+    client: TestClient, helpers: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt = _prompt(client, project)
+    stale = srv.db.get_pending_prompt(prompt["id"])
+    assert stale is not None
+    assert stale["untrusted_path_dirs"] is not None
+    # a concurrent request trusted the dir and refreshed first
+    _add(client, str(helpers), prompt_id=prompt["id"])
+    assert _pending(client, prompt["id"])["untrusted_path_dirs"] is None
+    # this refresh started from the older state: its CAS fails, it re-reads and recomputes
+    asyncio.run(srv._refresh_prompt_path_state(stale))
+    row = _pending(client, prompt["id"])
+    assert (row["untrusted_path_dirs"], row["script_pinned"]) == (None, True)
+
+
+def test_approve_script_re_validates_at_decision_time_after_a_revoke(
+    client: TestClient, helpers: Path, project: Path
+) -> None:
+    dir_id = _add(client, str(helpers)).json()["dir"]["id"]
+    resp = client.post(
+        "/execute", json={"command": "helper", "cwd": str(project), "agent_id": AGENT}
+    )
+    prompt = _pending(client, resp.json()["prompt"]["id"])
+    assert prompt["script_pinned"] is True
+    client.post("/extra_path_dirs/revoke", json={"id": dir_id, "approver_agent_id": PRIMARY})
+    # the stored pin is stale, but the decision recomputes the PATH state and refuses
+    refused = client.post(
+        "/approve_pending",
+        json={
+            "prompt_id": prompt["id"],
+            "decision": "approve_script",
+            "approver_agent_id": PRIMARY,
+        },
+    )
+    assert refused.status_code == 400
+    assert "spawn PATH contains untrusted dir(s)" in refused.json()["detail"]
+
+
+def test_the_epoch_guard_re_runs_the_environment_check_before_the_spawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rule = ApprovalRuleMatch("script", 1, "t", "honoured", 0)
+    monkeypatch.setattr(srv.db, "rule_still_active", lambda _k, _i: True)
+    guard = srv._epoch_guard(SimpleNamespace(approval_rule=rule), "helper")  # type: ignore[arg-type]
+    assert guard is not None
+    monkeypatch.setattr(srv.script_pin, "env_altering_reason", lambda _c: None)
+    assert guard() is True
+    monkeypatch.setattr(
+        srv.script_pin, "env_altering_reason", lambda _c: "spawn PATH contains untrusted dir(s): x"
+    )
+    assert guard() is False  # a PATH dir revoked after the last check stops the run
 
 
 # --- add / list / revoke -------------------------------------------------------------------
