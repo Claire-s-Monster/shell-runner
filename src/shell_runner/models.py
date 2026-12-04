@@ -258,6 +258,8 @@ class ScriptApprovalInfo(BaseModel):
     approved_by: str | None = None
     source_prompt_id: str | None = None
     revoked_at: str | None = None
+    # False when revoked or when the source prompt's latest decision is no longer approve_script
+    active: bool = True
 
 
 class ScriptApprovalsResponse(BaseModel):

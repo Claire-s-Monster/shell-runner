@@ -1242,6 +1242,10 @@ def _epoch_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
     seen = [rule.epoch]  # the newest epoch at which this rule was known to be active
 
     def guard() -> bool:
+        # issue #155: an older instance's deny of a script rule's source prompt leaves the
+        # epoch alone, so a script rule is checked on every call.
+        if rule.kind == "script":
+            return db.rule_still_active(rule.kind, rule.rule_id)
         current = db.rule_epoch()
         if current == seen[0]:
             return True
@@ -1284,7 +1288,14 @@ async def _rematch_rule(req: ExecuteRequest, rule: ApprovalRuleMatch) -> Approva
 
 async def _recheck_rule_epoch(req: ExecuteRequest, rule: ApprovalRuleMatch) -> ApprovalRuleMatch:
     """Right before the spawn: keep ``rule`` if no rule was revoked since it matched, or if
-    it still matches after an unrelated revocation. Raises _RuleRevokedError otherwise."""
+    it still matches after an unrelated revocation. Raises _RuleRevokedError otherwise.
+
+    A script rule is also checked directly: an older instance denying its source prompt
+    does not bump the epoch (issue #155)."""
+    if rule.kind == "script" and not await asyncio.to_thread(
+        db.rule_still_active, rule.kind, rule.rule_id
+    ):
+        raise _RuleRevokedError
     for _ in range(_RULE_RECHECK_ATTEMPTS):
         if await asyncio.to_thread(db.rule_epoch) == rule.epoch:
             return rule
@@ -2455,6 +2466,7 @@ def _script_approval_info(row: dict) -> ScriptApprovalInfo:
         approved_by=row["approved_by"],
         source_prompt_id=row["source_prompt_id"],
         revoked_at=row["revoked_at"],
+        active=row.get("active", row["revoked_at"] is None),
     )
 
 
