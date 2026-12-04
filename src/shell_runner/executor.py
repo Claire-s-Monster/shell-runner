@@ -11,11 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import grp
 import logging
 import os
+import pwd
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -176,6 +181,216 @@ def trusted_bin_dirs() -> list[str]:
         if path not in dirs and os.path.isdir(path):
             dirs.append(path)
     return dirs
+
+
+def _no_extra_dirs() -> list[str]:
+    return []
+
+
+_extra_dir_provider: Callable[[], list[str]] = _no_extra_dirs
+
+
+def set_extra_dir_provider(provider: Callable[[], list[str]] | None) -> None:
+    """Install the callable returning the DB-trusted PATH dirs (issue #157). It is called on
+    every trust check, so a change made by another server on the shared DB applies without a
+    restart. None restores the default (no DB dirs)."""
+    global _extra_dir_provider  # noqa: PLW0603
+    _extra_dir_provider = provider or _no_extra_dirs
+
+
+def db_extra_dirs() -> list[str]:
+    """Realpaths of the DB-trusted PATH dirs. A provider failure yields [] (fail closed: the
+    DB dirs then count as untrusted, so a PATH holding one is refused)."""
+    try:
+        stored = list(_extra_dir_provider())
+    except Exception:
+        logger.warning("extra PATH dir provider failed; DB dirs untrusted", exc_info=True)
+        return []
+    dirs: list[str] = []
+    for entry in stored:
+        real = os.path.realpath(entry)
+        # the same rules as when the dir was added: it (or a parent) may have become
+        # writable by others since
+        why = unsafe_chain_reason(real)
+        if why is not None:
+            logger.warning("trusted PATH dir %s is unsafe now, untrusted: %s", entry, why)
+            continue
+        dirs.append(real)
+    return dirs
+
+
+def server_env_bin_dirs() -> list[str]:
+    """The running interpreter's own bin dirs (issue #157): dirname(realpath(sys.executable))
+    and <sys.prefix>/bin, realpath-normalised and de-duplicated."""
+    dirs: list[str] = []
+    for entry in (
+        os.path.dirname(os.path.realpath(sys.executable)),
+        os.path.join(sys.prefix, "bin"),
+    ):
+        real = os.path.realpath(entry)
+        if real not in dirs:
+            dirs.append(real)
+    return dirs
+
+
+def _configured_extra_entries() -> list[str]:
+    """Expanded SHELL_RUNNER_EXTRA_PATH / default entries whether or not they exist, so a
+    configured-but-missing dir is trusted like the ones _build_env appends."""
+    raw = os.environ.get("SHELL_RUNNER_EXTRA_PATH")
+    entries = DEFAULT_EXTRA_PATH if raw is None else raw.split(":")
+    return [os.path.expanduser(e) for e in entries if e]
+
+
+def _literal_trusted_dirs() -> set[str]:
+    """Normalised system and configured dirs, trusted by name (symlinks included)."""
+    return {os.path.normpath(d) for d in [*TRUSTED_SYSTEM_BIN_DIRS, *_configured_extra_entries()]}
+
+
+def static_trusted_path_dirs() -> set[str]:
+    """Realpaths of the PATH dirs trusted without the DB: system, configured, server env bin."""
+    return {os.path.realpath(d) for d in _literal_trusted_dirs()} | set(server_env_bin_dirs())
+
+
+def _stat_path(path: str) -> os.stat_result:
+    return os.stat(path)
+
+
+def _writable_by_server(path: str) -> bool:
+    return os.access(path, os.W_OK)
+
+
+_ACL_XATTR = "system.posix_acl_access"
+_NO_ACL_ERRNOS = frozenset({errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+
+
+def has_extended_acl(path: str) -> bool:
+    """Whether `path` carries a POSIX access ACL. The kernel stores the xattr only when the
+    ACL goes beyond the base mode bits, so its presence means another user or group may have
+    write access the mode does not show. A missing xattr, an unsupporting filesystem or a
+    missing path count as no ACL; any other error fails closed."""
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        return False
+    try:
+        getxattr(path, _ACL_XATTR)
+    except OSError as exc:
+        return exc.errno not in _NO_ACL_ERRNOS and exc.errno != errno.ENOENT
+    return True
+
+
+def private_group(uid: int, gid: int) -> bool:
+    """Whether `gid` is `uid`'s own primary group with nobody else in it. Unsure: False."""
+    try:
+        if pwd.getpwuid(uid).pw_gid != gid or grp.getgrgid(gid).gr_mem:
+            return False
+        return all(p.pw_gid != gid or p.pw_uid == uid for p in pwd.getpwall())
+    except (KeyError, OSError):
+        return False
+
+
+def unsafe_dir_reason(part: Path | str, st: os.stat_result) -> str | None:
+    """Why dir `part` (a trusted PATH dir or one of its parents, with stat result `st`) makes
+    executables below it replaceable by others (issue #157), else None."""
+    if st.st_mode & stat.S_IWOTH:
+        return f"{part} is world-writable, so anyone could replace executables there"
+    if st.st_uid not in (0, os.geteuid()):
+        return f"{part} is owned by uid {st.st_uid}, neither root nor the server's user"
+    if st.st_mode & stat.S_IWGRP and not private_group(st.st_uid, st.st_gid):
+        return f"{part} is group-writable by a group other than its owner's private group"
+    if has_extended_acl(str(part)):
+        return f"{part} has an extended POSIX ACL that may grant others write access"
+    return None
+
+
+def unsafe_chain_reason(real: str) -> str | None:
+    """Why `real` or one of its parents fails unsafe_dir_reason (or cannot be stat'ed)."""
+    path = Path(real)
+    for part in (path, *path.parents):
+        try:
+            st = _stat_path(str(part))
+        except OSError:
+            return f"cannot stat {part}"
+        why = unsafe_dir_reason(part, st)
+        if why is not None:
+            return why
+    return None
+
+
+def _root_owned_chain(real: str) -> bool:
+    """Whether `real` and every parent up to / are root-owned and neither group- nor
+    world-writable (no ACL either): the server uid cannot change anything in them."""
+    path = real
+    while True:
+        try:
+            st = _stat_path(path)
+        except OSError:
+            return False
+        if st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or has_extended_acl(path):
+            return False
+        parent = os.path.dirname(path)
+        if parent == path:
+            return True
+        path = parent
+
+
+_MAX_SYMLINK_HOPS = 40
+
+
+def path_entry_real(entry: str) -> str | None:
+    """The physical path of an absolute PATH entry, or None when it cannot be relied on.
+
+    Every component is walked, including those of symlink targets (and `..` inside them): if
+    a symlink sits in a dir the server uid can write, the server could repoint it, so the
+    entry is None. An entry whose own text has `..` components is refused too, since the
+    shell resolves it physically after any symlink before it. A repoint between this check
+    and the spawn stays a TOCTOU window that the pre-spawn re-check only narrows (#158/#160).
+    """
+    parts = entry.split("/")
+    if ".." in parts:
+        return None
+    pending = [p for p in reversed(parts) if p and p != "."]
+    current = "/"
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":  # only from a symlink target: `current` is already physical
+            current = os.path.dirname(current)
+            continue
+        nxt = os.path.join(current, part)
+        if os.path.islink(nxt):
+            hops += 1
+            if hops > _MAX_SYMLINK_HOPS or _writable_by_server(current):
+                return None
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            if target.startswith("/"):
+                current = "/"
+            pending.extend(p for p in reversed(target.split("/")) if p and p != ".")
+            continue
+        current = nxt
+    return current
+
+
+def untrusted_path_dirs() -> list[str]:
+    """Absolute spawn PATH entries outside the trusted set, order-preserving, de-duplicated
+    (issue #157). Trusted: system and configured dirs (even if missing), the server's env bin,
+    the DB list and dirs only root can change. Non-literal entries are judged by realpath, and
+    only when no symlink on their path is repointable by the server uid. Relative or empty
+    entries are not listed here (script_pin refuses those separately)."""
+    literal = _literal_trusted_dirs()
+    trusted = static_trusted_path_dirs() | set(db_extra_dirs())
+    out: list[str] = []
+    for entry in spawn_path().split(":"):
+        if not entry.startswith("/") or entry in out:
+            continue
+        if ".." not in entry.split("/") and os.path.normpath(entry) in literal:
+            continue  # `..` entries skip the by-name shortcut: path_entry_real refuses them
+        real = path_entry_real(entry)
+        if real is None or not (real in trusted or _root_owned_chain(real)):
+            out.append(entry)
+    return out
 
 
 def _build_env(env_passthrough: list[str] | None) -> dict[str, str]:

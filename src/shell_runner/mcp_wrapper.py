@@ -192,7 +192,8 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Read-only inspection of pending T3/T4 approval prompts. Returns "
             "raw_cmd, normalized_template, cwd, agent_id, command_tier and a "
-            "scope_warning for each prompt. Omit prompt_id to list all outstanding "
+            "scope_warning for each prompt (and untrusted_path_dirs, the spawn PATH dirs "
+            "that make approve_script unavailable, or null). Omit prompt_id to list all outstanding "
             "prompts; the list also carries total and total_t4 (uncapped counts of "
             "live pending prompts, overall and tier 4). Exists because the approver is otherwise deciding blind "
             "(issue #37), and because normalization can silently widen what "
@@ -380,6 +381,38 @@ TOOLS: dict[str, dict[str, Any]] = {
             "required": ["id", "approver_agent_id"],
             "properties": {
                 "id": {"type": "integer", "description": "script approval id"},
+                "approver_agent_id": {
+                    "type": "string",
+                    "description": "REQUIRED. 'primary' or 'primary-session-<id>'",
+                },
+                "reason": {"type": ["string", "null"]},
+            },
+        },
+    },
+    "shell_list_extra_path_dirs": {
+        "description": (
+            "Read-only list of the PATH dirs the approver trusted for approve_script pinning "
+            "(issue #157; trusted via the banner or HTTP only), newest first. Revoked ones "
+            "only with include_revoked=true."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "include_revoked": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    "shell_revoke_extra_path_dir": {
+        "description": (
+            "Revoke a trusted PATH dir by id (from shell_list_extra_path_dirs); approve_script "
+            "is refused again while the spawn PATH holds it. PRIMARY SESSION ONLY: "
+            "approver_agent_id is REQUIRED (self-asserted, issue #29)."
+        ),
+        "schema": {
+            "type": "object",
+            "required": ["id", "approver_agent_id"],
+            "properties": {
+                "id": {"type": "integer", "description": "trusted PATH dir id"},
                 "approver_agent_id": {
                     "type": "string",
                     "description": "REQUIRED. 'primary' or 'primary-session-<id>'",

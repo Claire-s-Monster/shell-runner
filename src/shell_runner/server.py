@@ -9,6 +9,9 @@ Routes:
     POST /audit           — read-only audit query over shell_calls (rows or per-agent summary)
     POST /script_approvals        — list approve_script rules (issue #153)
     POST /script_approvals/revoke — revoke one approve_script rule (issue #153)
+    POST /extra_path_dirs         — trust a PATH dir for approve_script pinning (issue #157)
+    GET  /extra_path_dirs         — list the trusted PATH dirs
+    POST /extra_path_dirs/revoke  — revoke a trusted PATH dir
     GET  /health          — service health stats
     POST /mcp             — MCP JSON-RPC 2.0 endpoint (Claude Code "type": "http" transport)
     GET  /mcp             — SSE keepalive stream for MCP server-push notifications
@@ -60,6 +63,8 @@ from .executor import (
 )
 from .mcp_wrapper import TOOLS
 from .models import (
+    AddExtraPathDirRequest,
+    AddExtraPathDirResponse,
     ApproveRequest,
     ApproveResponse,
     AuditRequest,
@@ -70,12 +75,17 @@ from .models import (
     ExecutePromptState,
     ExecuteRequest,
     ExecuteResponse,
+    ExtraPathDirInfo,
+    ExtraPathDirsRequest,
+    ExtraPathDirsResponse,
     GetPendingRequest,
     GetPendingResponse,
     HealthResponse,
     ObserveRequest,
     ObserveResponse,
     PendingPromptDetail,
+    RevokeExtraPathDirRequest,
+    RevokeExtraPathDirResponse,
     RevokeScriptApprovalRequest,
     RevokeScriptApprovalResponse,
     ScriptApprovalInfo,
@@ -112,6 +122,9 @@ logger = logging.getLogger(__name__)
 
 _db_path = os.environ.get("SHELL_RUNNER_DB", str(DEFAULT_DB_PATH))
 db = Persistence(db_path=_db_path)
+# issue #157: the executor reads the trusted PATH dirs from the DB on every check, so a dir
+# added or revoked through another server on the shared DB applies without a restart
+executor.set_extra_dir_provider(lambda: db.active_extra_path_dirs())
 
 HEALTH_STATS_TIMEOUT_S = 2.0
 
@@ -430,6 +443,21 @@ def _approval_pin_sha(command: str, cwd: str, detach: bool) -> str | None:
     return pin.sha256 if script_pin.approval_pin_usable(pin) else script_pin.UNPINNABLE
 
 
+def _untrusted_dirs_for(command: str, cwd: str, no_pin: bool) -> list[str] | None:
+    """The untrusted spawn PATH dirs that are the ONLY thing keeping approve_script from
+    `command` (issue #157), else None: a command that is not otherwise script-approvable
+    (`no_pin`, another env reason, no usable script pin) gets none. Blocking: run in a thread."""
+    if no_pin:
+        return None
+    dirs = executor.untrusted_path_dirs()
+    if not dirs or script_pin.env_altering_reason(command, check_untrusted_path=False):
+        return None
+    pin = script_pin.approval_pin(command, cwd)
+    if pin is None or not script_pin.approval_pin_usable(pin):
+        return None
+    return dirs
+
+
 def _script_approval_refusal(cls: ClassificationResult) -> str | None:
     """Why no script approval may cover this classified command (None: one may)."""
     if Tier.DENY in (cls.command_tier, cls.tier):
@@ -575,6 +603,8 @@ def _approved_pin_unchanged(
         return False
     if prompt.get("approve_decision") != "approve_script":
         return True
+    if script_pin.env_altering_reason(command) is not None:
+        return False  # e.g. a trusted PATH dir was revoked since the approval (issue #157)
     return script_pin.approval_pin_matches(
         command, cwd, prompt.get("script_approval_sha256"), None, stats_out, paths_out
     )
@@ -598,6 +628,11 @@ async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> Scr
     if prompt["detach"]:
         raise refuse("detach=true runs are bound to their own one-shot approval")
     env_reason = await asyncio.to_thread(script_pin.env_altering_reason, prompt["raw_cmd"])
+    if env_reason is not None and env_reason.startswith(script_pin.UNTRUSTED_PATH_REASON_PREFIX):
+        raise refuse(
+            f"{env_reason}: executables there are never pinned; trust the dir via the "
+            "banner's Trust PATH dir action, or use approve_once"
+        )
     if env_reason is not None:
         raise refuse(
             f"{env_reason}: env assignments and env/exec-style wrappers can change which "
@@ -986,6 +1021,9 @@ async def _reprompt_script_changed(
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
+        untrusted_path_dirs=await asyncio.to_thread(
+            _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
+        ),
     )
     refused = cls.script_unpinnable or (
         pin is not None and pin.storage_sha == script_pin.UNPINNABLE
@@ -1234,8 +1272,12 @@ def _pin_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
     return lambda: script_pin.pin_content_unchanged(stats, paths)
 
 
-def _epoch_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
-    """The revocation check of a persistent-rule run (None: no rule behind it, issue #156)."""
+def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[[], bool] | None:
+    """The revocation check of a persistent-rule run (None: no rule behind it, issue #156).
+
+    `command`, when given, is the command line of a script-rule run: its environment check
+    (spawn PATH included) is re-run on every call, so a trusted PATH dir revoked or made
+    writable after the last check stops the run (issue #157)."""
     rule = ctx.approval_rule
     if rule is None or rule.epoch is None:
         return None
@@ -1245,6 +1287,8 @@ def _epoch_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
         # issue #155: an older instance's deny of a script rule's source prompt leaves the
         # epoch alone, so a script rule is checked on every call.
         if rule.kind == "script":
+            if command is not None and script_pin.env_altering_reason(command) is not None:
+                return False
             return db.rule_still_active(rule.kind, rule.rule_id)
         current = db.rule_epoch()
         if current == seen[0]:
@@ -1263,6 +1307,8 @@ async def _rematch_rule(req: ExecuteRequest, rule: ApprovalRuleMatch) -> Approva
     """The same rule matched again for this command, with a fresh epoch (None: it no longer
     matches). The epoch is read before the rules, as at the first match."""
     if rule.kind == "script":
+        if await asyncio.to_thread(script_pin.env_altering_reason, req.command) is not None:
+            return None  # the environment check, PATH included, is re-run (issue #157)
         epoch = await asyncio.to_thread(db.rule_epoch)
         found = await asyncio.to_thread(_match_script_approval, rule.text, req.command, req.cwd)
         if found is None or found[0] != rule.rule_id or found[1] is None:
@@ -1471,7 +1517,7 @@ async def _dispatch_approved(
             agent_id=req.agent_id,
             persistence=db,
             pin_guard=_pin_guard(ctx),
-            epoch_guard=_epoch_guard(ctx),
+            epoch_guard=_epoch_guard(ctx, req.command),
         )
         return ExecuteResponse(
             decision="running",
@@ -1514,7 +1560,7 @@ async def _dispatch_approved(
         req=req,
         telemetry_id=telemetry_id,
         pin_guard=_pin_guard(ctx),
-        epoch_guard=_epoch_guard(ctx),
+        epoch_guard=_epoch_guard(ctx, req.command),
     )
     duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -1894,6 +1940,9 @@ async def _execute_classified(
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
+        untrusted_path_dirs=await asyncio.to_thread(
+            _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
+        ),
     )
     prompt_id = prompt_row["id"]
     duration_ms = int((time.monotonic() - t0) * 1000)
@@ -2158,7 +2207,19 @@ def _prompt_detail(row: dict) -> PendingPromptDetail:
             not row.get("detach")
             and row.get("script_approval_sha256") not in (None, script_pin.UNPINNABLE)
         ),
+        untrusted_path_dirs=_stored_dirs(row.get("untrusted_path_dirs")),
     )
+
+
+def _stored_dirs(raw: str | None) -> list[str] | None:
+    """A prompt's untrusted_path_dirs JSON as a list; None when absent, empty or malformed."""
+    try:
+        dirs = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    if isinstance(dirs, list) and dirs and all(isinstance(d, str) for d in dirs):
+        return dirs
+    return None
 
 
 @app.post(
@@ -2510,6 +2571,192 @@ async def revoke_script_approval_route(
     if row is None:
         raise HTTPException(status_code=404, detail=f"no active script approval with id {req.id}")
     return RevokeScriptApprovalResponse(revoked=True, approval=_script_approval_info(row))
+
+
+# --- trusted PATH dirs (issue #157) -----------------------------------------------------
+
+
+def _require_primary_approver(approver_agent_id: str | None) -> str:
+    if not approver_agent_id or not is_primary_identity(approver_agent_id):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "approver_agent_id is required and must be a primary identity "
+                "(e.g. 'primary' or 'primary-session-<id>')"
+            ),
+        )
+    return approver_agent_id
+
+
+def _dir_stat(path: Path) -> os.stat_result:
+    return path.stat()
+
+
+def _unsafe_dir_reason(part: Path) -> str | None:
+    """Why `part` (the dir or a parent) makes executables in it replaceable by others. The
+    rules are the executor's, which applies them again on every trust check."""
+    return executor.unsafe_dir_reason(part, _dir_stat(part))
+
+
+def _validate_extra_dir(path: str, prompt_cwd: str | None) -> str:
+    """The realpath of `path` when it may be trusted as a PATH dir, else a 400.
+
+    It must be absolute, an existing directory, not under the prompt's cwd, and (unless it is
+    already system/configured/env-bin trusted) neither it nor any parent may be world-writable,
+    group-writable (other than by the owner's private group) or owned by anyone but root or the
+    server's user. Blocking: run in a thread.
+    """
+
+    def bad(why: str) -> HTTPException:
+        return HTTPException(status_code=400, detail=f"cannot trust PATH dir {path!r}: {why}")
+
+    if "\x00" in path or not os.path.isabs(path):
+        raise bad("the path must be absolute")
+    real = Path(os.path.realpath(path))
+    if not real.is_dir():
+        raise bad("not an existing directory")
+    if str(real) in executor.static_trusted_path_dirs():
+        return str(real)  # a no-op for the caller: nothing is stored
+    for part in (real, *real.parents):
+        try:
+            why = _unsafe_dir_reason(part)
+        except OSError:
+            raise bad(f"cannot stat {part}") from None
+        if why:
+            raise bad(why)
+    if prompt_cwd:
+        cwd_real = Path(os.path.realpath(prompt_cwd))
+        if cwd_real != Path("/") and (real == cwd_real or real.is_relative_to(cwd_real)):
+            raise bad("it is inside the prompt's cwd, which the command's own code can write")
+    return str(real)
+
+
+def _extra_dir_info(row: dict) -> ExtraPathDirInfo:
+    return ExtraPathDirInfo.model_validate(row)
+
+
+_PATH_STATE_ATTEMPTS = 4
+
+
+async def _refresh_prompt_path_state(prompt: dict) -> None:
+    """Recompute a still-pending prompt's approve_script pin and untrusted PATH dirs, the way
+    they are computed when the prompt is created (issue #157). Does nothing for a decided or
+    consumed prompt.
+
+    The write is a compare-and-set on the state it was computed from: when a concurrent
+    refresh wrote first, the row is re-read and the state recomputed (it then sees every
+    dir trusted so far), so an older computation never overwrites a newer one."""
+    for _ in range(_PATH_STATE_ATTEMPTS):
+        if prompt.get("approve_decision") is not None or prompt.get("consumed_at") is not None:
+            return
+        command, cwd = prompt["raw_cmd"], prompt["cwd"]
+        cls = await offload.classify_async(command, cwd, prompt["agent_id"])
+        no_pin = bool(prompt["detach"]) or _script_approval_refusal(cls) is not None
+        approval_sha = await asyncio.to_thread(_approval_pin_sha, command, cwd, no_pin)
+        dirs = await asyncio.to_thread(_untrusted_dirs_for, command, cwd, no_pin)
+        done = await asyncio.to_thread(
+            db.set_prompt_path_state,
+            prompt["id"],
+            untrusted_path_dirs=dirs,
+            script_approval_sha256=approval_sha,
+            expected=(prompt.get("untrusted_path_dirs"), prompt.get("script_approval_sha256")),
+        )
+        if done:
+            return
+        fresh = await asyncio.to_thread(db.get_pending_prompt, prompt["id"])
+        if fresh is None:
+            return
+        prompt = fresh
+
+
+@app.post(
+    "/extra_path_dirs",
+    response_model=AddExtraPathDirResponse,
+    responses={
+        400: {"description": "The dir cannot be trusted"},
+        403: {"description": "Approver identity rejected"},
+        404: {"description": "Prompt not found"},
+    },
+)
+async def add_extra_path_dir_route(req: AddExtraPathDirRequest) -> AddExtraPathDirResponse:
+    """Trust a PATH dir: executables found there are pinned for approve_script (issue #157).
+
+    Primary session only (self-asserted identity, issue #29); with prompt_id the prompt's
+    pin and untrusted_path_dirs are refreshed so the Script action can be offered.
+    """
+    approver = _require_primary_approver(req.approver_agent_id)
+    prompt = None
+    if req.prompt_id is not None:
+        prompt = await asyncio.to_thread(db.get_pending_prompt, req.prompt_id)
+        if prompt is None:
+            raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
+        if approver == prompt["agent_id"] or is_primary_identity(prompt["agent_id"]):
+            # the same checks as /approve_pending: a different primary alias (`primary` vs
+            # `primary-session-1`) of the prompt's own agent is still self-approval
+            raise HTTPException(
+                status_code=403,
+                detail="self-approval not allowed: approver must differ from the executing agent",
+            )
+    real = await asyncio.to_thread(_validate_extra_dir, req.path, prompt["cwd"] if prompt else None)
+    row: dict | None = None
+    note: str | None = None
+    if real in executor.static_trusted_path_dirs():
+        note = f"{real} is already trusted (system, configured or server env bin dir)"
+    else:
+        stored, created = await asyncio.to_thread(
+            db.add_extra_path_dir,
+            real,
+            added_by=approver,
+            reason=req.reason,
+            source_prompt_id=req.prompt_id,
+        )
+        row = stored
+        if created:
+            logger.info("PATH dir %s trusted by %s (reason: %s)", real, approver, req.reason)
+        else:
+            note = f"{real} was already trusted (id {stored['id']})"
+    detail = None
+    if prompt is not None:
+        await _refresh_prompt_path_state(prompt)
+        fresh = await asyncio.to_thread(db.get_pending_prompt, prompt["id"])
+        detail = _prompt_detail(fresh) if fresh is not None else None
+    return AddExtraPathDirResponse(
+        added=row is not None and note is None,
+        dir=_extra_dir_info(row) if row is not None else None,
+        note=note,
+        prompt=detail,
+    )
+
+
+async def _list_extra_path_dirs(include_revoked: bool) -> ExtraPathDirsResponse:
+    rows = await asyncio.to_thread(db.list_extra_path_dirs, active_only=not include_revoked)
+    return ExtraPathDirsResponse(dirs=[_extra_dir_info(r) for r in rows])
+
+
+@app.get("/extra_path_dirs", response_model=ExtraPathDirsResponse)
+async def list_extra_path_dirs_route(include_revoked: bool = False) -> ExtraPathDirsResponse:
+    """List the trusted PATH dirs (issue #157). Read-only, like /pending."""
+    return await _list_extra_path_dirs(include_revoked)
+
+
+@app.post(
+    "/extra_path_dirs/revoke",
+    response_model=RevokeExtraPathDirResponse,
+    responses={
+        403: {"description": "Approver identity rejected"},
+        404: {"description": "No active trusted PATH dir with this id"},
+    },
+)
+async def revoke_extra_path_dir_route(req: RevokeExtraPathDirRequest) -> RevokeExtraPathDirResponse:
+    """Revoke a trusted PATH dir (issue #157): a PATH holding it is refused again."""
+    approver = _require_primary_approver(req.approver_agent_id)
+    row = await asyncio.to_thread(
+        db.revoke_extra_path_dir, req.id, revoked_by=approver, reason=req.reason
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"no active trusted PATH dir with id {req.id}")
+    logger.info("PATH dir %s revoked by %s (reason: %s)", row["path"], approver, req.reason)
+    return RevokeExtraPathDirResponse(revoked=True, dir=_extra_dir_info(row))
 
 
 async def _refresh_unit_job(job: dict) -> dict:
@@ -3227,6 +3474,22 @@ async def _dispatch_tool_call(request: Request, params: dict[str, Any]) -> dict[
             logger.exception("Invalid arguments for shell_revoke_script_approval")
             return {"error": "invalid arguments"}
         return (await revoke_script_approval_route(revoke_req)).model_dump()
+
+    if tool_name == "shell_list_extra_path_dirs":
+        try:
+            list_dirs_req = ExtraPathDirsRequest(**arguments)
+        except Exception:
+            logger.exception("Invalid arguments for shell_list_extra_path_dirs")
+            return {"error": "invalid arguments"}
+        return (await _list_extra_path_dirs(list_dirs_req.include_revoked)).model_dump()
+
+    if tool_name == "shell_revoke_extra_path_dir":
+        try:
+            revoke_dir_req = RevokeExtraPathDirRequest(**arguments)
+        except Exception:
+            logger.exception("Invalid arguments for shell_revoke_extra_path_dir")
+            return {"error": "invalid arguments"}
+        return (await revoke_extra_path_dir_route(revoke_dir_req)).model_dump()
 
     if tool_name == "shell_health":
         return (await health_route()).model_dump()

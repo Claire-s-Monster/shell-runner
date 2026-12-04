@@ -648,6 +648,37 @@ its key match:
   binaries (`ls`, `curl`, a `~/.local/bin` symlink to `/usr/bin/...`) and the server's own
   environment are never script-approvable. The `approve_once` pin and the classification
   are unchanged.
+- **Trusted PATH dirs (issue #157).** Executables found in a PATH dir that is not trusted are
+  never pinned, so `approve_script` is **refused** (reason `spawn PATH contains untrusted
+  dir(s): ...`) whenever the child's PATH holds such a dir. Trusted: the system bin dirs, dirs
+  whose whole chain up to `/` is root-owned and not group/world-writable (e.g. `/usr/games`),
+  the configured `SHELL_RUNNER_EXTRA_PATH` dirs (even if missing), the server's own env bin
+  (derived from the running interpreter: `dirname(realpath(sys.executable))` and
+  `<sys.prefix>/bin`) and a revocable DB list (compared by realpath; an entry reached through a
+  symlink the server uid could repoint is untrusted). Adding to the DB list is HTTP/banner
+  only, deliberately not an MCP tool: `POST /extra_path_dirs` (`path`, `approver_agent_id`,
+  `reason?`, `prompt_id?`) needs a primary approver; the dir must be absolute, existing, not under
+  the prompt's cwd, and neither it nor any parent may be world-writable, group-writable (except
+  by the owner's private group) or owned by anyone but root or the server user;
+  `prompt_id` re-pins that pending prompt. `shell_list_extra_path_dirs` (`GET /extra_path_dirs`)
+  and `shell_revoke_extra_path_dir(id, approver_agent_id)` (`POST /extra_path_dirs/revoke`)
+  list and revoke (revoking bumps the rule epoch). The DB is read on every check, so another
+  server on the same DB sees changes without a restart; a read failure treats the DB dirs as
+  untrusted. `shell_get_pending` shows `untrusted_path_dirs`; the banner offers "Trust PATH
+  dir" for such prompts. Executables in a trusted dir are pinned like the configured ones,
+  whether found through PATH or named by absolute path (also under `xargs`). A stored dir is
+  re-validated on every check with the add rules (plus: a POSIX ACL on the dir or a parent
+  counts as writable by others); one that became unsafe is untrusted again (logged). A PATH
+  entry is walked component by component, symlink targets included: any symlink in a dir the
+  server uid can write, or a `..` in the entry, makes it untrusted. A symlink repointed after
+  the check but before the spawn remains a TOCTOU window the pre-spawn re-check only narrows
+  (#158, #160).
+  *Trust boundary:* the approver identity is self-asserted across the whole server, exactly as
+  for `/approve_pending` (issue #29): a local caller that can reach the HTTP API and claim a
+  primary identity can trust a dir. This is a known, accepted boundary shared with the other
+  approver-gated routes, not specific to PATH trust.
+  *Rolling deploys:* servers between #154 and #157 do not implement the PATH rule. Upgrade or
+  drain every instance sharing the DB before relying on #157.
 - **Refused, never downgraded** (HTTP 400, nothing recorded): a command with nothing to pin,
   an unpinnable or unreadable script (the #95 guard answers 403), `detach=true`,
   path-guarded (redirect outside the cwd, broad search), non-durable (#98 env loaders) or

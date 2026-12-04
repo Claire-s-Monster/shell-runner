@@ -325,6 +325,22 @@ CREATE TABLE IF NOT EXISTS rule_epoch (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     epoch INTEGER NOT NULL
 );
+
+-- issue #157: PATH dirs the approver trusted, besides the system/configured/env-bin dirs.
+-- Executables found there are pinned for approve_script. Revoked rows are kept as the record.
+CREATE TABLE IF NOT EXISTS extra_path_dirs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    added_by TEXT,
+    reason TEXT,
+    source_prompt_id TEXT,
+    revoked_at TEXT,
+    revoked_by TEXT,
+    revoke_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_extra_path_dirs_path ON extra_path_dirs(path);
 """
 
 # issue #100: one row per reusable rule removed by a decision on a prompt.
@@ -477,6 +493,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("shell_calls", "approval_rule_outcome", "TEXT"),
     # issue #153: the approve_script pin (script_pin.approval_pin; NULL = nothing to pin)
     ("pending_prompts", "script_approval_sha256", "TEXT"),
+    # issue #157: JSON list of the spawn PATH dirs that made approve_script unavailable
+    ("pending_prompts", "untrusted_path_dirs", "TEXT"),
 )
 
 JOB_KINDS = frozenset({"process", "monitor", "unit"})
@@ -1095,9 +1113,11 @@ class Persistence:
         script_sha256: str | None = None,
         script_paths: str | None = None,
         script_approval_sha256: str | None = None,
+        untrusted_path_dirs: list[str] | None = None,
     ) -> str:
         """Insert a pending prompt; script_sha256/script_paths hold the #95 content pin,
-        script_approval_sha256 the pin an approve_script would bind (#153)."""
+        script_approval_sha256 the pin an approve_script would bind (#153),
+        untrusted_path_dirs the spawn PATH dirs that blocked that pin (#157)."""
         prompt_id = str(uuid.uuid4())
         now = datetime.now(UTC)
         expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat()
@@ -1108,8 +1128,8 @@ class Persistence:
                     id, created_at, expires_at, agent_id, cwd, raw_cmd,
                     normalized_template, command_tier, matched_rule_category,
                     decision_path_json, detach, script_sha256, script_paths,
-                    script_approval_sha256
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    script_approval_sha256, untrusted_path_dirs
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
@@ -1126,6 +1146,7 @@ class Persistence:
                     script_sha256,
                     script_paths,
                     script_approval_sha256,
+                    json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None,
                 ),
             )
         return prompt_id
@@ -1144,6 +1165,7 @@ class Persistence:
         script_sha256: str | None = None,
         script_paths: str | None = None,
         script_approval_sha256: str | None = None,
+        untrusted_path_dirs: list[str] | None = None,
     ) -> tuple[dict, bool]:
         """Reuse an identical open prompt, else insert one (issue #119).
 
@@ -1190,6 +1212,7 @@ class Persistence:
                     script_sha256=script_sha256,
                     script_paths=script_paths,
                     script_approval_sha256=script_approval_sha256,
+                    untrusted_path_dirs=untrusted_path_dirs,
                 )
             )
             row = conn.execute(
@@ -1668,6 +1691,104 @@ class Persistence:
             conn.execute("COMMIT")
         return {**dict(row), "revoked_at": now}
 
+    # --- trusted PATH dirs (issue #157) --------------------------------------------------
+
+    def add_extra_path_dir(
+        self,
+        path: str,
+        *,
+        added_by: str | None,
+        reason: str | None = None,
+        source_prompt_id: str | None = None,
+    ) -> tuple[dict, bool]:
+        """Trust PATH dir `path` (already validated, realpath). Returns (row, created);
+        an already-active path returns its existing row with created=False."""
+        with self._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM extra_path_dirs WHERE path = ? AND revoked_at IS NULL", (path,)
+            ).fetchone()
+            created = row is None
+            if row is None:
+                cur = conn.execute(
+                    "INSERT INTO extra_path_dirs (path, added_at, added_by, reason, "
+                    "source_prompt_id) VALUES (?, ?, ?, ?, ?)",
+                    (path, _now_utc(), added_by, reason, source_prompt_id),
+                )
+                row = conn.execute(
+                    "SELECT * FROM extra_path_dirs WHERE id = ?", (cur.lastrowid,)
+                ).fetchone()
+            conn.execute("COMMIT")
+        return dict(row), created
+
+    def list_extra_path_dirs(self, *, active_only: bool = True) -> list[dict]:
+        """Trusted PATH dirs, newest first; revoked ones only with active_only=False."""
+        where = "WHERE revoked_at IS NULL" if active_only else ""
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM extra_path_dirs {where} ORDER BY id DESC"  # noqa: S608
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def active_extra_path_dirs(self) -> list[str]:
+        """Paths of the active trusted PATH dirs (the executor reads this on every check)."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT path FROM extra_path_dirs WHERE revoked_at IS NULL"
+            ).fetchall()
+        return [r["path"] for r in rows]
+
+    def revoke_extra_path_dir(
+        self, dir_id: int, *, revoked_by: str | None, reason: str | None = None
+    ) -> dict | None:
+        """Revoke one active trusted PATH dir; None if unknown or already revoked. Bumps the
+        rule epoch in the same transaction, so an approved run in flight is re-checked."""
+        with self._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM extra_path_dirs WHERE id = ? AND revoked_at IS NULL", (dir_id,)
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            now = _now_utc()
+            conn.execute(
+                "UPDATE extra_path_dirs SET revoked_at = ?, revoked_by = ?, revoke_reason = ? "
+                "WHERE id = ?",
+                (now, revoked_by, reason, dir_id),
+            )
+            self._bump_rule_epoch(conn)
+            conn.execute("COMMIT")
+        return {**dict(row), "revoked_at": now, "revoked_by": revoked_by, "revoke_reason": reason}
+
+    def set_prompt_path_state(
+        self,
+        prompt_id: str,
+        *,
+        untrusted_path_dirs: list[str] | None,
+        script_approval_sha256: str | None,
+        expected: tuple[str | None, str | None] | None = None,
+    ) -> bool:
+        """Record the untrusted spawn PATH dirs of a prompt (None/[] clears them) and its
+        approve_script pin. Only an undecided, unconsumed prompt is touched. Returns
+        whether a row changed.
+
+        `expected` makes it a compare-and-set: the stored (untrusted_path_dirs JSON,
+        script_approval_sha256) the new state was computed from. A concurrent refresh that
+        wrote first leaves it unmatched, so an older computation cannot overwrite it."""
+        dirs_json = json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None
+        sql = (
+            "UPDATE pending_prompts SET untrusted_path_dirs = ?, script_approval_sha256 = ? "
+            "WHERE id = ? AND approve_decision IS NULL AND consumed_at IS NULL"
+        )
+        params: list[str | None] = [dirs_json, script_approval_sha256, prompt_id]
+        if expected is not None:
+            sql += " AND untrusted_path_dirs IS ? AND script_approval_sha256 IS ?"
+            params.extend(expected)
+        with self._write_conn() as conn:
+            cur = conn.execute(sql, params)
+            return cur.rowcount > 0
+
     @staticmethod
     def _deny_script_grant(
         conn: sqlite3.Connection, prompt_id: str, approver_agent_id: str | None, reason: str | None
@@ -1869,7 +1990,8 @@ class Persistence:
                 SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                        command_tier, matched_rule_category, expires_at,
                        approve_token, approve_decision, approved_at, consumed_at,
-                       created_at, detach, script_sha256, script_approval_sha256
+                       created_at, detach, script_sha256, script_approval_sha256,
+                       untrusted_path_dirs
                 FROM pending_prompts WHERE id = ?
                 """,
                 (prompt_id,),
@@ -1898,7 +2020,7 @@ class Persistence:
             SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                    command_tier, matched_rule_category, expires_at,
                    approve_token, approve_decision, approved_at, consumed_at,
-                   created_at, detach, script_approval_sha256
+                   created_at, detach, script_approval_sha256, untrusted_path_dirs
             FROM pending_prompts
             {where}
             ORDER BY created_at DESC, id

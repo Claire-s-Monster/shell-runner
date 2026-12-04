@@ -63,10 +63,10 @@ def test_initialize_sets_protocol_version_header(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_tools_list_returns_thirteen_tools(client: TestClient) -> None:
+def test_tools_list_returns_fifteen_tools(client: TestClient) -> None:
     resp = _post(client, "tools/list", req_id=2)
     tools = resp["result"]["tools"]
-    assert len(tools) == 13
+    assert len(tools) == 15
     names = {t["name"] for t in tools}
     assert names == {
         "shell_execute",
@@ -82,6 +82,8 @@ def test_tools_list_returns_thirteen_tools(client: TestClient) -> None:
         "shell_kill",
         "shell_list_script_approvals",
         "shell_revoke_script_approval",
+        "shell_list_extra_path_dirs",
+        "shell_revoke_extra_path_dir",
     }
 
 

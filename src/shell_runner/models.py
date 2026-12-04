@@ -151,6 +151,10 @@ class PendingPromptDetail(BaseModel):
     # issue #153: the command has a usable approve_script pin (a script file whose content
     # can be bound); the banner offers "Approve script" only then.
     script_pinned: bool = False
+    # issue #157: spawn PATH dirs outside the trusted set that make approve_script unavailable
+    # (null when none, and when the command is not otherwise script-approvable); the banner
+    # trusts them via POST /extra_path_dirs
+    untrusted_path_dirs: list[str] | None = None
 
 
 class ApproveRequest(BaseModel):
@@ -277,6 +281,53 @@ class RevokeScriptApprovalRequest(BaseModel):
 class RevokeScriptApprovalResponse(BaseModel):
     revoked: bool
     approval: ScriptApprovalInfo | None = None
+
+
+class AddExtraPathDirRequest(BaseModel):
+    """Trust a PATH dir for approve_script pinning (issue #157); approver rules as for approvals."""
+
+    path: str
+    approver_agent_id: str | None = None
+    reason: str | None = None
+    prompt_id: str | None = None
+
+
+class ExtraPathDirInfo(BaseModel):
+    id: int
+    path: str
+    added_at: str
+    added_by: str | None = None
+    reason: str | None = None
+    source_prompt_id: str | None = None
+    revoked_at: str | None = None
+    revoked_by: str | None = None
+
+
+class AddExtraPathDirResponse(BaseModel):
+    added: bool
+    dir: ExtraPathDirInfo | None = None
+    note: str | None = None
+    # the prompt_id's refreshed state when one was given and is still pending
+    prompt: PendingPromptDetail | None = None
+
+
+class ExtraPathDirsRequest(BaseModel):
+    include_revoked: bool = False
+
+
+class ExtraPathDirsResponse(BaseModel):
+    dirs: list[ExtraPathDirInfo]
+
+
+class RevokeExtraPathDirRequest(BaseModel):
+    id: int
+    approver_agent_id: str | None = None
+    reason: str | None = None
+
+
+class RevokeExtraPathDirResponse(BaseModel):
+    revoked: bool
+    dir: ExtraPathDirInfo | None = None
 
 
 class HealthResponse(BaseModel):
