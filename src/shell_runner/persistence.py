@@ -388,6 +388,22 @@ CREATE INDEX IF NOT EXISTS idx_prompt_decisions_prompt ON prompt_decisions(promp
 CREATE INDEX IF NOT EXISTS idx_prompt_decisions_decided_at ON prompt_decisions(decided_at, id);
 """
 
+# Informational schema marker stored in PRAGMA user_version; nothing gates on it.
+SCHEMA_VERSION = 1
+
+# issue #155: a script_approvals row (alias-free) is active only while it is not revoked AND
+# its source prompt's latest decision (by id, not decided_at) is still approve_script.
+# Instances that predate approve_script deny or re-decide that prompt without revoking the
+# row or bumping rule_epoch, but they always append a prompt_decisions row, so the history
+# is the cross-version source of truth. No history or no source prompt fails closed.
+# consumed_at/expires_at are deliberately ignored: a rule outlives its prompt's one run.
+_SCRIPT_ACTIVE_SQL = (
+    "revoked_at IS NULL AND source_prompt_id IS NOT NULL AND "
+    "(SELECT d.effective_decision FROM prompt_decisions d "
+    "WHERE d.prompt_id = script_approvals.source_prompt_id "
+    "ORDER BY d.id DESC LIMIT 1) = 'approve_script'"
+)
+
 # Default pending-prompt TTL (seconds); also the basis for undoing approve_once's
 # extension when a prompt is re-decided (issue #96).
 DEFAULT_PROMPT_TTL_S = 300
@@ -589,6 +605,7 @@ class Persistence:
     def _init_schema(self) -> None:
         with self._write_conn() as conn:
             conn.executescript(_SCHEMA_SQL)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("INSERT OR IGNORE INTO rule_epoch (id, epoch) VALUES (1, 0)")
             self._migrate_schema(conn)
             self._purge_sentinel_verb_rules(conn)
@@ -616,9 +633,11 @@ class Persistence:
 
         Rules are never updated in place (a replace deletes or revokes the row and inserts a
         new id), so this single-row check answers "was THIS rule revoked" (issue #156).
+        A script rule also stops being in force when its source prompt is denied or
+        re-decided by an older instance that never revokes the row (issue #155).
         """
         if kind == "script":
-            sql = "SELECT 1 FROM script_approvals WHERE id = ? AND revoked_at IS NULL"
+            sql = f"SELECT 1 FROM script_approvals WHERE id = ? AND {_SCRIPT_ACTIVE_SQL}"  # noqa: S608
         elif kind == "verb":
             sql = "SELECT 1 FROM verb_approvals WHERE id = ?"
         else:  # 'template' | 'template_global'
@@ -1573,12 +1592,13 @@ class Persistence:
         first; a rule matches only when its script_paths map equals the current pin's.
 
         The cheap first step of the execution-time lookup (issue #153): the command is
-        only hashed when this returns rows.
+        only hashed when this returns rows. A row whose source prompt is no longer
+        approve_script per prompt_decisions is excluded (issue #155, old-instance deny).
         """
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id, pin_sha256, script_paths FROM script_approvals "
-                "WHERE template = ? AND revoked_at IS NULL ORDER BY id DESC",
+                "SELECT id, pin_sha256, script_paths FROM script_approvals "  # noqa: S608
+                f"WHERE template = ? AND {_SCRIPT_ACTIVE_SQL} ORDER BY id DESC",
                 (template,),
             ).fetchall()
         return [dict(r) for r in rows]

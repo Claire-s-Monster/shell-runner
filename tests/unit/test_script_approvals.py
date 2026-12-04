@@ -6,10 +6,12 @@ The rule is keyed on the normalized template plus the script content pin, is glo
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,9 +19,9 @@ from fastapi.testclient import TestClient
 
 from shell_runner import executor, rules, script_pin
 from shell_runner import server as srv
-from shell_runner.classifier import classify
-from shell_runner.models import ExecuteResponse
-from shell_runner.persistence import Persistence, ScriptApprovalRule
+from shell_runner.classifier import ApprovalRuleMatch, classify
+from shell_runner.models import ExecuteRequest, ExecuteResponse
+from shell_runner.persistence import SCHEMA_VERSION, Persistence, ScriptApprovalRule
 
 AGENT = "focused-code-modifier"  # AUTO_CAPPED cap
 OTHER_AGENT = "focused-ghc-ci-analyzer"  # ALWAYS_APPROVE cap (uncapped)
@@ -323,17 +325,29 @@ def test_plain_forms_are_not_env_altering(command: str) -> None:
     assert script_pin.env_altering_reason(command) is None
 
 
+def _raw_rule(db: Persistence, template: str, sha256: str, paths_json: str) -> int:
+    """A script approval row plus the approve_script decision that (issue #155) makes it
+    active, without going through a prompt."""
+    with sqlite3.connect(db.db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at, "
+            "source_prompt_id) VALUES (?, ?, ?, 'now', 'raw-src')",
+            (template, sha256, paths_json),
+        )
+        conn.execute(
+            "INSERT INTO prompt_decisions (prompt_id, decided_at, requested_decision, "
+            "effective_decision, prompt_state, prompt_updated, revoked_rules) "
+            "VALUES ('raw-src', 'now', 'approve_script', 'approve_script', 'live', 1, 0)"
+        )
+        return int(cur.lastrowid or 0)
+
+
 def _insert_rule_for(db: Persistence, command: str, pinned_command: str, cwd: Path) -> None:
     """A script approval with `command`'s template and `pinned_command`'s pin."""
     template = classify(command, str(cwd), AGENT).template
     pin = script_pin.approval_pin(pinned_command, str(cwd))
     assert pin is not None
-    with sqlite3.connect(db.db_path) as conn:
-        conn.execute(
-            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at) "
-            "VALUES (?, ?, ?, 'now')",
-            (template, pin.sha256, pin.paths_json),
-        )
+    _raw_rule(db, template, pin.sha256, pin.paths_json)
 
 
 @pytest.mark.parametrize(
@@ -623,6 +637,182 @@ def test_deny_of_the_source_prompt_revokes_its_script_approval(
     assert (entry["rule_kind"], entry["cause"]) == ("script", "deny")
 
 
+# --- old-instance decisions (issue #155) ------------------------------------------------
+
+
+def _old_instance_decision(
+    db: Persistence, prompt_id: str, decision: str, *, state: str = "live"
+) -> None:
+    """What a pre-approve_script instance does to a prompt: append a prompt_decisions row
+    (and set the live prompt's decision); it never touches script_approvals or rule_epoch."""
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "INSERT INTO prompt_decisions (prompt_id, decided_at, requested_decision, "
+            "effective_decision, previous_decision, prompt_state, prompt_updated, "
+            "revoked_rules) VALUES (?, '2000-01-01T00:00:00+00:00', ?, ?, 'approve_script', "
+            "?, ?, 0)",
+            (prompt_id, decision, decision, state, int(state == "live")),
+        )
+        if state == "live":
+            conn.execute(
+                "UPDATE pending_prompts SET approve_decision = ? WHERE id = ?",
+                (decision, prompt_id),
+            )
+
+
+def _rule_of(db: Persistence) -> tuple[int, str, str]:
+    [row] = _active(db)
+    return row["id"], row["template"], row["source_prompt_id"]
+
+
+def _assert_inactive(db: Persistence, rule_id: int, template: str, epoch: int) -> None:
+    assert db.active_script_approvals(template) == []
+    assert db.rule_still_active("script", rule_id) is False
+    assert db.rule_epoch() == epoch  # nothing revoked it: only the predicate did
+
+
+@pytest.mark.parametrize("decision", ["deny", "approve_once"])
+def test_old_instance_decision_on_a_live_source_prompt_deactivates(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path, decision: str
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+    rule_id, template, pid = _rule_of(db)
+    assert db.rule_still_active("script", rule_id) is True
+    epoch = db.rule_epoch()
+    _old_instance_decision(db, pid, decision)
+    _assert_inactive(db, rule_id, template, epoch)
+    assert len(_active(db)) == 1  # the row itself is untouched
+
+
+@pytest.mark.parametrize("state", ["consumed", "expired", "missing"])
+def test_old_instance_deny_of_a_closed_source_prompt_deactivates(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path, state: str
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    rule_id, template, pid = _rule_of(db)
+    epoch = db.rule_epoch()
+    _old_instance_decision(db, pid, "deny", state=state)
+    _assert_inactive(db, rule_id, template, epoch)
+
+
+def test_consumed_or_expired_source_prompt_keeps_the_rule_active(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)  # consumes the source prompt
+    rule_id, template, pid = _rule_of(db)
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "UPDATE pending_prompts SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
+            (pid,),
+        )
+    assert [r["id"] for r in db.active_script_approvals(template)] == [rule_id]
+    assert db.rule_still_active("script", rule_id) is True
+
+
+def test_the_latest_decision_by_id_decides_not_decided_at(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+    rule_id, _template, pid = _rule_of(db)
+    _old_instance_decision(db, pid, "deny")  # decided_at is year 2000, but it is the newest id
+    assert db.rule_still_active("script", rule_id) is False
+
+
+def test_missing_decision_history_or_source_fails_closed(db: Persistence) -> None:
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at, "
+            "source_prompt_id) VALUES ('t', 'p', '{}', 'now', 'no-history')"
+        )
+        conn.execute(
+            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at) "
+            "VALUES ('t', 'q', '{}', 'now')"
+        )
+    assert db.active_script_approvals("t") == []
+    assert [db.rule_still_active("script", i) for i in (1, 2)] == [False, False]
+
+
+def test_old_instance_deny_stops_the_next_run_auto_executing(
+    client: TestClient, db: Persistence, calls: list, script: Path, tmp_path: Path
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    assert _execute(client, SCRIPT_CMD, tmp_path)["decision"] == "executed"
+    _old_instance_decision(db, _rule_of(db)[2], "deny", state="consumed")
+    n_calls = len(calls)
+    result = _execute(client, SCRIPT_CMD, tmp_path)
+    assert result["decision"] != "executed"
+    assert len(calls) == n_calls
+
+
+def test_old_instance_deny_between_match_and_dispatch_blocks_the_run(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    rule_id, template, pid = _rule_of(db)
+    req = ExecuteRequest(command=SCRIPT_CMD, cwd=str(tmp_path), agent_id=AGENT)
+    rule = ApprovalRuleMatch("script", rule_id, template, "honoured", epoch=db.rule_epoch())
+    assert asyncio.run(srv._recheck_rule_epoch(req, rule)) is rule
+
+    guard = srv._epoch_guard(SimpleNamespace(approval_rule=rule))  # type: ignore[arg-type]
+    assert guard is not None
+    assert guard() is True
+
+    _old_instance_decision(db, pid, "deny", state="consumed")  # epoch unchanged
+    assert db.rule_epoch() == rule.epoch
+    with pytest.raises(srv._RuleRevokedError):
+        asyncio.run(srv._recheck_rule_epoch(req, rule))
+    assert guard() is False
+
+
+def test_user_version_is_the_schema_version_and_init_is_idempotent(tmp_path: Path) -> None:
+    path = tmp_path / "v.sqlite3"
+    Persistence(db_path=path)
+    Persistence(db_path=path)
+
+    def _version() -> int:
+        with sqlite3.connect(path) as conn:
+            return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+    assert _version() == SCHEMA_VERSION
+
+
+def test_an_erroring_epoch_guard_stops_a_script_run(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _approve_and_use_once(client, SCRIPT_CMD, tmp_path)
+    rule_id, template, _pid = _rule_of(db)
+    rule = ApprovalRuleMatch("script", rule_id, template, "honoured", epoch=db.rule_epoch())
+    guard = srv._epoch_guard(SimpleNamespace(approval_rule=rule))  # type: ignore[arg-type]
+
+    def _boom(*_a: Any) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "rule_still_active", _boom)
+    msg = asyncio.run(executor._guard_stop_message_async(None, guard))
+    assert msg == executor.GUARD_ERROR_MESSAGE
+
+
+def test_replacing_a_predicate_dead_rule_keeps_only_the_new_one_active(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+    old_id, template, old_pid = _rule_of(db)
+    _old_instance_decision(db, old_pid, "deny")
+    assert db.rule_still_active("script", old_id) is False
+
+    new_prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    assert _decide(client, new_prompt["id"]).status_code == 200
+    [new] = _active(db)
+    assert new["id"] != old_id
+    assert db.rule_still_active("script", new["id"]) is True
+    assert db.rule_still_active("script", old_id) is False
+    assert [r["id"] for r in db.active_script_approvals(template)] == [new["id"]]
+
+
 # --- what a script approval never lifts -------------------------------------------------
 
 
@@ -631,13 +821,7 @@ def _insert_rule(db: Persistence, command: str, cwd: Path, agent: str = AGENT) -
     cls = classify(command, str(cwd), agent)
     pin = script_pin.approval_pin(command, str(cwd))
     assert pin is not None
-    with sqlite3.connect(db.db_path) as conn:
-        cur = conn.execute(
-            "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at) "
-            "VALUES (?, ?, ?, 'now')",
-            (cls.template, pin.sha256, pin.paths_json),
-        )
-        return int(cur.lastrowid or 0)
+    return _raw_rule(db, cls.template, pin.sha256, pin.paths_json)
 
 
 def test_a_deny_rule_still_wins(
