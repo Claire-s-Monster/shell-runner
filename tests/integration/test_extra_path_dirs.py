@@ -49,10 +49,13 @@ def stat_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
     def fake(path: Path) -> SimpleNamespace:
         st = real_stat(path)
         tweak = overrides.get(str(path), {})
-        mode = st.st_mode & ~stat.S_IWOTH if str(path) in ancestors else st.st_mode
+        mode = st.st_mode & ~(stat.S_IWOTH | stat.S_IWGRP) if str(path) in ancestors else st.st_mode
+        uid = st.st_uid
+        if str(path) in ancestors and uid == executor._overflow_uid() and uid != os.geteuid():
+            uid = 0  # root-owned /tmp seen through PrivateUsers: outside the system prefixes
         return SimpleNamespace(
             st_mode=mode | tweak.get("mode_or", 0),
-            st_uid=tweak.get("uid", st.st_uid),
+            st_uid=tweak.get("uid", uid),
             st_gid=tweak.get("gid", st.st_gid),
         )
 
