@@ -15,7 +15,9 @@ import logging
 import os
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -176,6 +178,123 @@ def trusted_bin_dirs() -> list[str]:
         if path not in dirs and os.path.isdir(path):
             dirs.append(path)
     return dirs
+
+
+def _no_extra_dirs() -> list[str]:
+    return []
+
+
+_extra_dir_provider: Callable[[], list[str]] = _no_extra_dirs
+
+
+def set_extra_dir_provider(provider: Callable[[], list[str]] | None) -> None:
+    """Install the callable returning the DB-trusted PATH dirs (issue #157). It is called on
+    every trust check, so a change made by another server on the shared DB applies without a
+    restart. None restores the default (no DB dirs)."""
+    global _extra_dir_provider  # noqa: PLW0603
+    _extra_dir_provider = provider or _no_extra_dirs
+
+
+def db_extra_dirs() -> list[str]:
+    """Realpaths of the DB-trusted PATH dirs. A provider failure yields [] (fail closed: the
+    DB dirs then count as untrusted, so a PATH holding one is refused)."""
+    try:
+        return [os.path.realpath(d) for d in _extra_dir_provider()]
+    except Exception:
+        logger.warning("extra PATH dir provider failed; DB dirs untrusted", exc_info=True)
+        return []
+
+
+def server_env_bin_dirs() -> list[str]:
+    """The running interpreter's own bin dirs (issue #157): dirname(realpath(sys.executable))
+    and <sys.prefix>/bin, realpath-normalised and de-duplicated."""
+    dirs: list[str] = []
+    for entry in (
+        os.path.dirname(os.path.realpath(sys.executable)),
+        os.path.join(sys.prefix, "bin"),
+    ):
+        real = os.path.realpath(entry)
+        if real not in dirs:
+            dirs.append(real)
+    return dirs
+
+
+def _configured_extra_entries() -> list[str]:
+    """Expanded SHELL_RUNNER_EXTRA_PATH / default entries whether or not they exist, so a
+    configured-but-missing dir is trusted like the ones _build_env appends."""
+    raw = os.environ.get("SHELL_RUNNER_EXTRA_PATH")
+    entries = DEFAULT_EXTRA_PATH if raw is None else raw.split(":")
+    return [os.path.expanduser(e) for e in entries if e]
+
+
+def _literal_trusted_dirs() -> set[str]:
+    """Normalised system and configured dirs, trusted by name (symlinks included)."""
+    return {os.path.normpath(d) for d in [*TRUSTED_SYSTEM_BIN_DIRS, *_configured_extra_entries()]}
+
+
+def static_trusted_path_dirs() -> set[str]:
+    """Realpaths of the PATH dirs trusted without the DB: system, configured, server env bin."""
+    return {os.path.realpath(d) for d in _literal_trusted_dirs()} | set(server_env_bin_dirs())
+
+
+def _stat_path(path: str) -> os.stat_result:
+    return os.stat(path)
+
+
+def _writable_by_server(path: str) -> bool:
+    return os.access(path, os.W_OK)
+
+
+def _root_owned_chain(real: str) -> bool:
+    """Whether `real` and every parent up to / are root-owned and neither group- nor
+    world-writable: the server uid cannot change anything in them."""
+    path = real
+    while True:
+        try:
+            st = _stat_path(path)
+        except OSError:
+            return False
+        if st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+        parent = os.path.dirname(path)
+        if parent == path:
+            return True
+        path = parent
+
+
+def path_entry_real(entry: str) -> str | None:
+    """The realpath of an absolute PATH entry, or None when it differs from its lexical path
+    through a symlink that the server uid could repoint (its parent dir is writable)."""
+    real = os.path.realpath(entry)
+    lexical = os.path.normpath(entry)
+    if real == lexical:
+        return real
+    current = "/"
+    for part in lexical.split("/"):
+        if not part:
+            continue
+        parent, current = current, os.path.join(current, part)
+        if os.path.islink(current) and _writable_by_server(parent):
+            return None
+    return real
+
+
+def untrusted_path_dirs() -> list[str]:
+    """Absolute spawn PATH entries outside the trusted set, order-preserving, de-duplicated
+    (issue #157). Trusted: system and configured dirs (even if missing), the server's env bin,
+    the DB list and dirs only root can change. Non-literal entries are judged by realpath, and
+    only when no symlink on their path is repointable by the server uid. Relative or empty
+    entries are not listed here (script_pin refuses those separately)."""
+    literal = _literal_trusted_dirs()
+    trusted = static_trusted_path_dirs() | set(db_extra_dirs())
+    out: list[str] = []
+    for entry in spawn_path().split(":"):
+        if not entry.startswith("/") or entry in out or os.path.normpath(entry) in literal:
+            continue
+        real = path_entry_real(entry)
+        if real is None or not (real in trusted or _root_owned_chain(real)):
+            out.append(entry)
+    return out
 
 
 def _build_env(env_passthrough: list[str] | None) -> dict[str, str]:

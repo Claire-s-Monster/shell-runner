@@ -1440,6 +1440,85 @@ def test_a_refused_script_approval_keeps_the_row_actionable() -> None:
     assert "script changed" in (result.detail or "")
 
 
+# --- trusting untrusted PATH dirs (issue #157) ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "dirs"),
+    [
+        (["/opt/a", "/opt/b"], ["/opt/a", "/opt/b"]),
+        (["/opt/a", "/opt/a"], ["/opt/a"]),
+        (None, []),
+        ("/opt/a", []),
+        ([1, None, "relative", "/opt/ok"], ["/opt/ok"]),
+        (["/opt/a\x1b[31m"], []),  # an entry cleaning would change is dropped, not edited
+        ([f"/d{i}" for i in range(40)], [f"/d{i}" for i in range(banner.MAX_TRUST_DIRS)]),
+    ],
+)
+def test_rows_carry_the_untrusted_path_dirs(value: Any, dirs: list[str]) -> None:
+    [row] = banner.ordered_rows([{**prompt("p1"), "untrusted_path_dirs": value}])
+    assert row.untrusted_path_dirs == dirs
+
+
+def test_a_row_without_the_field_has_no_untrusted_dirs() -> None:
+    [row] = banner.ordered_rows([prompt("p1")])
+    assert row.untrusted_path_dirs == []
+
+
+def test_the_trust_request_names_the_dir_and_the_prompt() -> None:
+    assert banner.build_trust_request("p1", "/opt/a") == {
+        "path": "/opt/a",
+        "approver_agent_id": "primary",
+        "reason": "banner:trust-path-dir",
+        "prompt_id": "p1",
+    }
+
+
+def test_the_trust_url_is_scheme_host_port_plus_the_endpoint() -> None:
+    assert (
+        banner.extra_path_dirs_url("http://user:pw@127.0.0.1:4111/pending")
+        == "http://127.0.0.1:4111/extra_path_dirs"
+    )
+    with pytest.raises(ValueError, match="scheme"):
+        banner.extra_path_dirs_url("file:///pending")
+
+
+def test_trust_dirs_posts_once_per_dir_in_order() -> None:
+    send = FakeSend(200, {"added": True})
+    result = banner.trust_dirs("http://h/extra_path_dirs", "p1", ["/opt/a", "/opt/b"], send=send)
+    assert result == banner.ApproveResult(O.APPLIED)
+    assert [json.loads(body)["path"] for _, body, _ in send.calls] == ["/opt/a", "/opt/b"]
+    assert {json.loads(body)["prompt_id"] for _, body, _ in send.calls} == {"p1"}
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [(400, O.REFUSED), (403, O.REFUSED), (404, O.GONE), (500, O.ERROR)],
+)
+def test_trust_dirs_stops_at_the_first_failure(status: int, outcome: banner.Outcome) -> None:
+    send = FakeSend(status, {"detail": "no"})
+    result = banner.trust_dirs("http://h/x", "p1", ["/opt/a", "/opt/b"], send=send)
+    assert (result.outcome, result.detail) == (outcome, "no")
+    assert len(send.calls) == 1
+
+
+def test_trust_dirs_reports_a_transport_failure_without_raising() -> None:
+    send = FakeSend(raises=urllib.error.URLError("refused"))
+    result = banner.trust_dirs("http://h/x", "p1", ["/opt/a"], send=send)
+    assert result == banner.ApproveResult(O.ERROR, "unreachable")
+
+
+def test_trust_notes_and_dialog_text() -> None:
+    assert banner.trust_note(banner.ApproveResult(O.APPLIED)) == banner.TRUST_DONE_NOTE
+    assert banner.trust_note(banner.ApproveResult(O.REFUSED, "world-writable")) == "world-writable"
+    [row] = banner.ordered_rows([{**prompt("p1"), "untrusted_path_dirs": ["/opt/a", "/opt/b"]}])
+    text = "\n".join(banner.trust_dialog_lines(row))
+    assert "/opt/a" in text
+    assert "/opt/b" in text
+    assert "approve_script" in text
+    assert banner.TRUST_PATH_NOTE == "approve_script unavailable: untrusted PATH dir(s)"
+
+
 # --- module guards ---------------------------------------------------------------------
 
 

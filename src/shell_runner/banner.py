@@ -85,6 +85,9 @@ class BannerRow:
     label_args: tuple[object, object] = field(default=(None, None), compare=False, repr=False)
     # issue #153: the prompt has a usable script pin, so "Approve script" is offered
     script_pinned: bool = False
+    # issue #157: spawn PATH dirs outside the trusted set; approve_script is unavailable until
+    # they are trusted ("Trust PATH dir")
+    untrusted_path_dirs: list[str] = field(default_factory=list)
 
 
 LABEL_LIMIT = 28  # longest session label before the ellipsis
@@ -281,6 +284,18 @@ def named_row(row: BannerRow) -> BannerRow:
     )
 
 
+MAX_TRUST_DIRS = 16  # untrusted PATH dirs read from one row
+
+
+def _untrusted_dirs(raw: object) -> list[str]:
+    """The row's untrusted PATH dirs: absolute, free of control characters, capped. They are
+    sent back verbatim, so an entry that cleaning would change is dropped, not edited."""
+    if not isinstance(raw, list):
+        return []
+    dirs = [d for d in raw if isinstance(d, str) and d.startswith("/") and clean(d) == d]
+    return list(dict.fromkeys(dirs))[:MAX_TRUST_DIRS]
+
+
 def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
     prompt_id = raw.get("id")
     if not isinstance(prompt_id, str) or not prompt_id:
@@ -306,6 +321,7 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
         source_full=_compose_label(None, agent_id, cwd, DETAIL_LIMIT),
         label_args=(agent_id, cwd),
         script_pinned=raw.get("script_pinned") is True and raw.get("detach") is not True,
+        untrusted_path_dirs=_untrusted_dirs(raw.get("untrusted_path_dirs")),
     )
     return named_row(row) if resolve else row
 
@@ -477,6 +493,8 @@ APPROVE_TEMPLATE = "approve_template"
 APPROVE_GLOBAL = "approve_template_global"
 APPROVE_SCRIPT = "approve_script"  # issue #153: only for prompts with a script pin
 DENY = "deny"
+# issue #157: not a decision on the prompt: trusts its untrusted PATH dirs (POST /extra_path_dirs)
+TRUST_PATH = "trust_path_dirs"
 TEMPLATE_DECISIONS = frozenset({APPROVE_TEMPLATE, APPROVE_GLOBAL})
 REASONS = {
     APPROVE_ONCE: "banner:once",
@@ -485,9 +503,13 @@ REASONS = {
     APPROVE_SCRIPT: "banner:script",
     DENY: "banner:deny",
 }
+TRUST_REASON = "banner:trust-path-dir"
+TRUST_PATH_NOTE = "approve_script unavailable: untrusted PATH dir(s)"
+TRUST_DONE_NOTE = "PATH dir(s) trusted"
 APPROVER = "primary"  # self-asserted, issue #29
 PROMOTE_TIER = 2
 APPROVE_PATH = "/approve_pending"
+EXTRA_PATH_DIRS_PATH = "/extra_path_dirs"
 SEND_TIMEOUT_S = 5.0
 MAX_BODY_BYTES = 1_048_576
 READ_CHUNK_BYTES = 8192
@@ -501,19 +523,50 @@ Opener = Callable[..., Any]
 _PROXY_FREE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def approve_url(pending_url: str) -> str:
-    """Scheme + host + port of the /pending URL (credentials dropped) plus the approve path.
-
-    Raises ValueError unless the scheme is http or https and a host is present.
-    `urlsplit` lowercases the scheme.
-    """
+def _endpoint_url(pending_url: str, path: str) -> str:
     parts = urllib.parse.urlsplit(pending_url)
     if parts.scheme not in ("http", "https"):
         raise ValueError("unsupported URL scheme (only http and https are allowed)")
     if not parts.hostname:
         raise ValueError("URL has no host")
     host = parts.netloc.rpartition("@")[2]
-    return f"{parts.scheme}://{host}{APPROVE_PATH}"
+    return f"{parts.scheme}://{host}{path}"
+
+
+def approve_url(pending_url: str) -> str:
+    """Scheme + host + port of the /pending URL (credentials dropped) plus the approve path.
+
+    Raises ValueError unless the scheme is http or https and a host is present.
+    `urlsplit` lowercases the scheme.
+    """
+    return _endpoint_url(pending_url, APPROVE_PATH)
+
+
+def extra_path_dirs_url(pending_url: str) -> str:
+    """Like approve_url, for POST /extra_path_dirs (issue #157)."""
+    return _endpoint_url(pending_url, EXTRA_PATH_DIRS_PATH)
+
+
+def build_trust_request(prompt_id: str, path: str) -> dict[str, Any]:
+    """The POST /extra_path_dirs body that trusts one PATH dir for a pending prompt."""
+    return {
+        "path": path,
+        "approver_agent_id": APPROVER,
+        "reason": TRUST_REASON,
+        "prompt_id": prompt_id,
+    }
+
+
+def trust_dialog_lines(row: BannerRow) -> list[str]:
+    """The confirm dialog text for trusting a row's untrusted PATH dirs."""
+    return [
+        f"Command: {row.command}",
+        "Trust these PATH dir(s), one request each:",
+        *(f"  {d}" for d in row.untrusted_path_dirs),
+        "Executables found in a trusted dir are auto-pinned for approve_script: a later "
+        "change to one is detected, but anything already there is vouched for. Only trust "
+        "dirs that nobody else can write to. Revoke with shell_revoke_extra_path_dir.",
+    ]
 
 
 def build_request(prompt_id: str, decision: str) -> dict[str, Any]:
@@ -689,6 +742,45 @@ def approve(
     return result
 
 
+def classify_trust(status: int, raw: bytes) -> ApproveResult:
+    """The result of one POST /extra_path_dirs: 200 APPLIED; 400/403 REFUSED (the server's
+    reason is the detail); 404 GONE (the prompt vanished); anything else ERROR."""
+    data = _decode(raw)
+    detail = _text(data.get("detail")) if isinstance(data, dict) else None
+    if status == 200:
+        return ApproveResult(Outcome.APPLIED)
+    if status in (400, 403):
+        return ApproveResult(Outcome.REFUSED, detail)
+    if status == 404:
+        return ApproveResult(Outcome.GONE, detail)
+    return ApproveResult(Outcome.ERROR, detail)
+
+
+def trust_dirs(
+    url: str,
+    prompt_id: str,
+    dirs: Iterable[str],
+    send: Send = post_json,
+    timeout: float = SEND_TIMEOUT_S,
+) -> ApproveResult:
+    """Trust each PATH dir for `prompt_id`, one request per dir; stops at the first failure.
+
+    Never raises on transport problems. APPLIED only when every request succeeded.
+    """
+    result = ApproveResult(Outcome.ERROR)
+    for path in dirs:
+        body = json.dumps(build_trust_request(prompt_id, path)).encode()
+        try:
+            status, raw = send(url, body, timeout)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            log(f"trust request failed: {type(exc).__name__}: {exc}")
+            return ApproveResult(Outcome.ERROR, _transport_detail(exc))
+        result = classify_trust(status, raw)
+        if result.outcome is not Outcome.APPLIED:
+            return result
+    return result
+
+
 def _transport_detail(exc: Exception) -> str:
     """Short fixed text for a failed request; never the exception's own message."""
     if isinstance(exc, TimeoutError) or (isinstance(exc, OSError) and str(exc) == "timed out"):
@@ -715,6 +807,11 @@ def _downgrade_note(detail: str | None) -> str:
     if prefix:
         reason = reason[prefix.end() :].strip()
     return f"approved once: {reason}" if reason else "approved once, template not saved"
+
+
+def trust_note(result: ApproveResult) -> str:
+    """The short row text for a finished trust call."""
+    return TRUST_DONE_NOTE if result.outcome is Outcome.APPLIED else result_note(result)
 
 
 def result_note(result: ApproveResult) -> str:

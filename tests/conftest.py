@@ -60,6 +60,17 @@ def _isolated_rules_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _trusted_spawn_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every test a PATH of trusted dirs only (the interpreter's env bin + the system
+    bin dirs), so approve_script is not refused because of whatever the developer's shell
+    or CI puts on PATH (issue #157). Tests that need another PATH set it themselves."""
+    from shell_runner import executor
+
+    dirs = [*executor.server_env_bin_dirs(), "/usr/local/bin", "/usr/bin", "/bin"]
+    monkeypatch.setenv("PATH", ":".join(dict.fromkeys(dirs)))
+
+
+@pytest.fixture(autouse=True)
 def _close_write_conns():
     """Close shared Persistence write connections so tmp dbs don't leak handles."""
     yield

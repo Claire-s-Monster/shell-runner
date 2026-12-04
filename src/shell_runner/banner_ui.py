@@ -58,6 +58,7 @@ BUTTON_CLASSES = {
     banner.APPROVE_TEMPLATE: "banner-templ",
     banner.APPROVE_GLOBAL: "banner-glob",
     banner.APPROVE_SCRIPT: "banner-script",
+    banner.TRUST_PATH: "banner-trust",
 }
 CSS = f"""
 .banner-root {{ background-color: {BG}; color: {FG}; }}
@@ -79,7 +80,7 @@ CSS = f"""
 .banner-root button:disabled {{ color: {MUTED_FG}; }}
 .banner-once {{ color: {ONCE_FG}; }}
 .banner-deny {{ color: {DENY_FG}; }}
-.banner-templ, .banner-glob, .banner-script {{ color: {REUSE_FG}; }}
+.banner-templ, .banner-glob, .banner-script, .banner-trust {{ color: {REUSE_FG}; }}
 .banner-root button.banner-more {{ color: {MORE_FG}; background-color: transparent; border: none; }}
 .banner-root button.banner-more:disabled {{ color: {MUTED_FG}; }}
 """
@@ -92,10 +93,11 @@ ACTIONS = (
     (banner.APPROVE_TEMPLATE, "Templ."),
     (banner.APPROVE_GLOBAL, "Glob."),
     (banner.APPROVE_SCRIPT, "Script"),  # shown only for rows with a script pin (#153)
+    (banner.TRUST_PATH, "Trust PATH dir"),  # only for rows with untrusted PATH dirs (#157)
 )
 BUTTON_LABELS = dict(ACTIONS)
 # Persistent grants: each asks for confirmation in a dialog first.
-CONFIRMED_DECISIONS = banner.TEMPLATE_DECISIONS | {banner.APPROVE_SCRIPT}
+CONFIRMED_DECISIONS = banner.TEMPLATE_DECISIONS | {banner.APPROVE_SCRIPT, banner.TRUST_PATH}
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
 APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
@@ -204,6 +206,15 @@ def open_ui(ui_url: str) -> None:
         banner.log(f"xdg-open failed: {exc}")
 
 
+def trust_safely(url: str, prompt_id: str, dirs: tuple[str, ...]) -> banner.ApproveResult:
+    """Run trust_dirs for a worker thread; any exception becomes a logged ERROR."""
+    try:
+        return banner.trust_dirs(url, prompt_id, dirs)
+    except Exception as exc:  # a worker must never die with its row marked busy
+        banner.log(f"trust crashed: {type(exc).__name__}: {exc}")
+        return banner.ApproveResult(banner.Outcome.ERROR, "internal error")
+
+
 def approve_safely(
     url: str,
     prompt_id: str,
@@ -259,6 +270,7 @@ class _Banner:
         self.pango = pango
         self.args = args
         self.post_url = banner.approve_url(args.url)
+        self.trust_url = banner.extra_path_dirs_url(args.url)
         self.stop = threading.Event()
         self.code = 0
         # Main-thread-only state.
@@ -425,6 +437,8 @@ class _Banner:
         """Whether a confirmed (persistent) grant may be offered for `row`."""
         if decision == banner.APPROVE_SCRIPT:
             return row.script_pinned
+        if decision == banner.TRUST_PATH:
+            return bool(row.untrusted_path_dirs)
         return cls._reusable(row)
 
     def _on_clicked(self, _button: Any, index: int, decision: str) -> None:
@@ -440,9 +454,13 @@ class _Banner:
     def _start(self, prompt_id: str, decision: str) -> None:
         self.busy.add(prompt_id)
         self.notes.pop(prompt_id, None)
+        row = self._current_row(prompt_id)
+        dirs = tuple(row.untrusted_path_dirs) if row is not None else ()
         try:
             self._render()
-            thread = threading.Thread(target=self._send, args=(prompt_id, decision), daemon=True)
+            thread = threading.Thread(
+                target=self._send, args=(prompt_id, decision, dirs), daemon=True
+            )
             thread.start()
         except Exception as exc:  # no worker will ever post _done, so unlock the row here
             banner.log(f"could not start the approve call: {type(exc).__name__}: {exc}")
@@ -455,9 +473,24 @@ class _Banner:
 
     # Worker thread: the approve call can block for up to 5 s, so it never runs on GTK.
     # It touches no widget or UI state; only the result crosses back through idle_add.
-    def _send(self, prompt_id: str, decision: str) -> None:
+    def _send(self, prompt_id: str, decision: str, dirs: tuple[str, ...] = ()) -> None:
+        if decision == banner.TRUST_PATH:
+            result = trust_safely(self.trust_url, prompt_id, dirs)
+            self.glib.idle_add(self._done_trust, prompt_id, result)
+            return
         result = approve_safely(self.post_url, prompt_id, decision)
         self.glib.idle_add(self._done, prompt_id, result)
+
+    def _done_trust(self, prompt_id: str, result: banner.ApproveResult) -> bool:
+        """Trusting PATH dirs is not a decision: the row stays; the next poll shows the
+        server's refreshed prompt (Script offered, untrusted dirs gone)."""
+        self.busy.discard(prompt_id)
+        self.notes[prompt_id] = (
+            banner.trust_note(result),
+            result.outcome is not banner.Outcome.APPLIED,
+        )
+        self._render()
+        return False
 
     def _done(self, prompt_id: str, result: banner.ApproveResult) -> bool:
         self.busy.discard(prompt_id)
@@ -486,14 +519,19 @@ class _Banner:
             return
         self._cancel_dialog_timer()  # never inherit a timer from an earlier dialog
         gtk = self.gtk
-        dialog = gtk.Dialog(
-            title="Confirm reusable approval", transient_for=self.window, modal=True
+        title = (
+            "Confirm trusting PATH dir(s)"
+            if decision == banner.TRUST_PATH
+            else "Confirm reusable approval"
         )
+        dialog = gtk.Dialog(title=title, transient_for=self.window, modal=True)
         dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
         confirm = dialog.add_button("Confirm", gtk.ResponseType.OK)
         lines = [f"Command: {row.command}", f"Template: {row.template}", "→ T2"]
         agent_id = row.label_args[0]
-        if decision == banner.APPROVE_SCRIPT:
+        if decision == banner.TRUST_PATH:
+            lines = banner.trust_dialog_lines(row)
+        elif decision == banner.APPROVE_SCRIPT:
             lines.append(
                 "Runs now, and auto-runs for every agent while the template, the script's "
                 "path(s) and content stay the same (no expiry; revoke with "
@@ -702,6 +740,8 @@ class _Banner:
         slot.command.set_text(row.command)
         slot.events.set_tooltip_text(row.command)
         text, is_error = self.notes.get(row.id, ("", False))
+        if not text and row.untrusted_path_dirs:
+            text = banner.TRUST_PATH_NOTE
         slot.note.set_text(text)
         slot.note.set_tooltip_text(text if len(text) > NOTE_MAX_CHARS else None)
         context = slot.note.get_style_context()
@@ -716,6 +756,8 @@ class _Banner:
             button.set_tooltip_text(row.reuse_block_reason if blocked else None)
             if decision == banner.APPROVE_SCRIPT:  # only offered for a pinned script (#153)
                 button.set_visible(row.script_pinned)
+            elif decision == banner.TRUST_PATH:  # only for untrusted spawn PATH dirs (#157)
+                button.set_visible(bool(row.untrusted_path_dirs))
 
     def _render_more(self, view: banner.BannerView) -> None:
         # "+N more" lives on the last slot, which _render keeps visible whenever N > 0

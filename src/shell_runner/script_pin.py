@@ -83,7 +83,14 @@ import threading
 import warnings
 from dataclasses import dataclass, field, replace
 
-from .executor import TRUSTED_SYSTEM_BIN_DIRS, spawn_path, trusted_bin_dirs
+from .executor import (
+    TRUSTED_SYSTEM_BIN_DIRS,
+    db_extra_dirs,
+    path_entry_real,
+    spawn_path,
+    trusted_bin_dirs,
+    untrusted_path_dirs,
+)
 from .shellprep import SENTINEL_PREFIX
 from .write_targets import _ASSIGN_RE, _cd_directory, _extend_bases, _is_punct, _tokenize
 
@@ -1916,9 +1923,19 @@ _SYSTEM_ROOTS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64")
 
 
 def _extra_bin_dirs() -> list[str]:
-    """The configured user tool dirs (~/.local/bin, ~/.pixi/bin, ...): the trusted bin
-    dirs that are not system dirs."""
-    return [d for d in trusted_bin_dirs() if d not in TRUSTED_SYSTEM_BIN_DIRS]
+    """The user tool dirs (~/.local/bin, ~/.pixi/bin, ... and the DB-trusted PATH dirs of
+    issue #157): the trusted bin dirs that are not system dirs. A PATH entry that is a
+    symlink to a DB-trusted dir counts too."""
+    dirs = [d for d in trusted_bin_dirs() if d not in TRUSTED_SYSTEM_BIN_DIRS]
+    stored = db_extra_dirs()
+    if stored:
+        dirs.extend(stored)
+        dirs.extend(
+            os.path.normpath(e)
+            for e in spawn_path().split(":")
+            if e.startswith("/") and path_entry_real(e) in stored
+        )
+    return dirs
 
 
 def user_tool_head(head: str) -> str | None:
@@ -4567,8 +4584,13 @@ def _segment_env_reason(words: list[str], simple: _Simple | None = None) -> str 
     return None
 
 
-def env_altering_reason(command: str) -> str | None:
+UNTRUSTED_PATH_REASON_PREFIX = "spawn PATH contains untrusted dir(s)"
+
+
+def env_altering_reason(command: str, *, check_untrusted_path: bool = True) -> str | None:
     """Why `command` may not carry an approve_script rule because of its environment.
+    `check_untrusted_path=False` skips only the untrusted-PATH-dir refusal (issue #157), to
+    tell whether that is the one thing blocking the command.
 
     Any env-assignment prefix (FOO=1 ./x.sh, PATH=... foo) or an env/exec/sudo-style head,
     on any segment and after transparent wrappers (nice, timeout, ...), can change which
@@ -4578,6 +4600,11 @@ def env_altering_reason(command: str) -> str | None:
         # shutil.which / the pin resolve a relative entry from the server's cwd, the shell
         # from the command's cwd: they can name different files (fail closed)
         return "the spawn PATH has a relative or empty entry"
+    untrusted = untrusted_path_dirs() if check_untrusted_path else []
+    if untrusted:
+        # an executable found in such a dir is never pinned (user_tool_head), so a helper
+        # there could change under a valid approval (issue #157)
+        return f"{UNTRUSTED_PATH_REASON_PREFIX}: {', '.join(untrusted)}"
     tokens = _tokenize(command)
     if tokens is None:
         return "the command cannot be parsed"

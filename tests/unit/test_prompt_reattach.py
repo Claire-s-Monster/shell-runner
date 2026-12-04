@@ -208,6 +208,7 @@ _DEFAULTED_COLUMNS = (
     "approved_at",
     "consumed_at",
     "approver_agent_id",
+    "untrusted_path_dirs",
 )
 
 

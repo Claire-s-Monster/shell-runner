@@ -1376,6 +1376,7 @@ def test_the_widgets_carry_their_style_classes(monkeypatch: pytest.MonkeyPatch) 
         banner.APPROVE_TEMPLATE: {"banner-templ"},
         banner.APPROVE_GLOBAL: {"banner-glob"},
         banner.APPROVE_SCRIPT: {"banner-script"},
+        banner.TRUST_PATH: {"banner-trust"},
     }
     assert "banner-more" in ban.slots[-1].more.classes
     assert ban.slots[0].more is None
@@ -1957,3 +1958,113 @@ def test_a_script_confirm_after_the_pin_went_away_sends_nothing(
     ban.view = _full_view(_row("p1"))  # the row no longer carries a script pin
     dialogs[0].response(ban.gtk.ResponseType.OK)
     assert calls == []
+
+
+# --- trusting untrusted PATH dirs (issue #157) ---------------------------------------------
+
+
+def _untrusted(prompt_id: str, *dirs: str) -> dict[str, Any]:
+    return {**_prompt(prompt_id), "untrusted_path_dirs": list(dirs)}
+
+
+def _fake_trust(
+    monkeypatch: pytest.MonkeyPatch, result: banner.ApproveResult
+) -> list[tuple[str, str, tuple[str, ...]]]:
+    calls: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def fake(url: str, prompt_id: str, dirs: tuple[str, ...]) -> banner.ApproveResult:
+        calls.append((url, prompt_id, dirs))
+        return result
+
+    monkeypatch.setattr(banner_ui, "trust_safely", fake)
+    return calls
+
+
+def test_the_trust_action_and_note_show_only_for_rows_with_untrusted_dirs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _untrusted("p1", "/opt/a"), _prompt("p2"))
+    flagged, plain = ban.slots[0], ban.slots[1]
+    button = flagged.buttons[banner.TRUST_PATH]
+    assert button.visible
+    assert button.sensitive
+    assert button.label == "Trust PATH dir"
+    assert flagged.note.text == "approve_script unavailable: untrusted PATH dir(s)"
+    assert not plain.buttons[banner.TRUST_PATH].visible
+    assert plain.note.text == ""
+
+
+def test_the_trust_action_follows_the_row_when_a_slot_is_reused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _untrusted("p1", "/opt/a"))
+    button = ban.slots[0].buttons[banner.TRUST_PATH]
+    assert button.visible
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p2"),), status="ok"))
+    assert not button.visible
+    assert ban.slots[0].note.text == ""
+
+
+def test_confirming_the_trust_dialog_posts_the_dirs_and_keeps_the_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _untrusted("p1", "/opt/a", "/opt/b"))
+    calls = _fake_trust(monkeypatch, APPLIED)
+    _click(ban, 0, banner.TRUST_PATH)
+    texts = dialogs[0].texts()
+    assert any("/opt/a" in text for text in texts)
+    assert any("/opt/b" in text for text in texts)
+    assert any("auto-pinned" in text and "approve_script" in text for text in texts)
+    assert calls == []  # nothing is sent before the confirmation
+    dialogs[0].response(ban.gtk.ResponseType.OK)
+    assert "p1" in ban.busy
+    func, argv = ban.glib.idle.get(timeout=5)
+    func(*argv)
+    assert calls == [(ban.trust_url, "p1", ("/opt/a", "/opt/b"))]
+    assert ban.busy == set()
+    assert ban.notes["p1"] == (banner.TRUST_DONE_NOTE, False)
+    assert ban.view is not None
+    assert ban.view.ghosts == frozenset()  # trusting is not a decision: the row stays live
+
+
+def test_cancelling_the_trust_dialog_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, dialogs = _live(monkeypatch, _untrusted("p1", "/opt/a"))
+    calls = _fake_trust(monkeypatch, APPLIED)
+    _click(ban, 0, banner.TRUST_PATH)
+    dialogs[0].response(ban.gtk.ResponseType.CANCEL)
+    assert calls == []
+    assert ban.busy == set()
+
+
+def test_a_refused_trust_shows_the_reason_and_stays_actionable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _untrusted("p1", "/opt/a"))
+    _fake_trust(monkeypatch, banner.ApproveResult(banner.Outcome.REFUSED, "world-writable"))
+    _click(ban, 0, banner.TRUST_PATH)
+    dialogs[0].response(ban.gtk.ResponseType.OK)
+    func, argv = ban.glib.idle.get(timeout=5)
+    func(*argv)
+    assert ban.notes["p1"] == ("world-writable", True)
+    assert ban.slots[0].note.text == "world-writable"
+    assert ban.slots[0].buttons[banner.TRUST_PATH].sensitive
+
+
+def test_a_click_on_the_trust_action_of_a_row_without_dirs_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_trust(monkeypatch, APPLIED)
+    _click(ban, 0, banner.TRUST_PATH)  # hidden, but a stray signal must still be ignored
+    assert dialogs == []
+    assert calls == []
+    assert ban.busy == set()
+
+
+def test_trust_safely_turns_a_crash_into_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_args: Any, **_kwargs: Any) -> banner.ApproveResult:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(banner, "trust_dirs", boom)
+    result = banner_ui.trust_safely("http://h/x", "p1", ("/opt/a",))
+    assert result == banner.ApproveResult(banner.Outcome.ERROR, "internal error")
