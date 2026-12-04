@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import grp
 import logging
 import os
@@ -288,12 +289,46 @@ def private_group(uid: int, gid: int) -> bool:
         return False
 
 
+_OVERFLOW_UID_FILE = "/proc/sys/kernel/overflowuid"
+_DEFAULT_OVERFLOW_UID = 65534
+
+
+@functools.cache
+def _overflow_uid() -> int:
+    """The uid the kernel shows for files whose owner is unmapped in this user namespace."""
+    try:
+        with open(_OVERFLOW_UID_FILE) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return _DEFAULT_OVERFLOW_UID
+
+
+def _statvfs_flags(path: str) -> int:
+    return os.statvfs(path).f_flag
+
+
+def _read_only_mount(path: str) -> bool:
+    try:
+        return bool(_statvfs_flags(path) & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def _system_owner_ok(path: Path | str, st: os.stat_result) -> bool:
+    """Whether `path` is owned by root. Under PrivateUsers=yes root shows as the overflow uid;
+    that counts only on a read-only mount (ProtectSystem=strict), where the server and its
+    children cannot write: an unmapped owner on a writable mount could be a real user."""
+    if st.st_uid == 0:
+        return True
+    return st.st_uid == _overflow_uid() and _read_only_mount(str(path))
+
+
 def unsafe_dir_reason(part: Path | str, st: os.stat_result) -> str | None:
     """Why dir `part` (a trusted PATH dir or one of its parents, with stat result `st`) makes
     executables below it replaceable by others (issue #157), else None."""
     if st.st_mode & stat.S_IWOTH:
         return f"{part} is world-writable, so anyone could replace executables there"
-    if st.st_uid not in (0, os.geteuid()):
+    if st.st_uid != os.geteuid() and not _system_owner_ok(part, st):
         return f"{part} is owned by uid {st.st_uid}, neither root nor the server's user"
     if st.st_mode & stat.S_IWGRP and not private_group(st.st_uid, st.st_gid):
         return f"{part} is group-writable by a group other than its owner's private group"
@@ -325,7 +360,11 @@ def _root_owned_chain(real: str) -> bool:
             st = _stat_path(path)
         except OSError:
             return False
-        if st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or has_extended_acl(path):
+        if (
+            not _system_owner_ok(path, st)
+            or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or has_extended_acl(path)
+        ):
             return False
         parent = os.path.dirname(path)
         if parent == path:

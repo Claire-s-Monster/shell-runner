@@ -15,6 +15,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -272,6 +273,70 @@ def test_an_acl_breaks_a_root_owned_chain(monkeypatch: pytest.MonkeyPatch) -> No
     _root_owned(monkeypatch, {"/opt/games", "/opt", "/"})
     monkeypatch.setattr(executor, "has_extended_acl", lambda p: p == "/opt")
     assert executor.untrusted_path_dirs() == ["/opt/games"]
+
+
+OVERFLOW = 65534
+
+
+def _overflow_chain(monkeypatch: pytest.MonkeyPatch, *, read_only: bool, **modes: int) -> list[str]:
+    """/usr/games as under PrivateUsers=yes: the dir and its parents show the overflow uid."""
+
+    def fake(path: str) -> SimpleNamespace:
+        if path in {"/usr/games", "/usr", "/"}:
+            mode = modes.get(path.strip("/") or "root", 0o40755)
+            return SimpleNamespace(st_uid=OVERFLOW, st_gid=OVERFLOW, st_mode=mode)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(executor, "_stat_path", fake)
+    monkeypatch.setattr(executor, "_overflow_uid", lambda: OVERFLOW)
+    monkeypatch.setattr(executor, "_statvfs_flags", lambda _p: os.ST_RDONLY if read_only else 0)
+    monkeypatch.setattr(executor, "private_group", lambda _uid, _gid: False)
+    _path(monkeypatch, "/usr/games")
+    return executor.untrusted_path_dirs()
+
+
+def test_an_overflow_uid_chain_on_a_read_only_mount_is_trusted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _overflow_chain(monkeypatch, read_only=True) == []
+    assert script_pin.env_altering_reason(COMMAND) is None
+
+
+def test_an_overflow_uid_chain_on_a_writable_mount_is_untrusted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _overflow_chain(monkeypatch, read_only=False) == ["/usr/games"]
+
+
+@pytest.mark.parametrize("mode", [0o40775, 0o40757])
+def test_a_writable_overflow_uid_dir_is_untrusted_even_when_read_only(
+    monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    assert _overflow_chain(monkeypatch, read_only=True, usr=mode) == ["/usr/games"]
+
+
+@pytest.mark.parametrize(("read_only", "accepted"), [(True, True), (False, False)])
+def test_add_validation_accepts_an_overflow_owner_only_on_a_read_only_mount(
+    monkeypatch: pytest.MonkeyPatch, read_only: bool, accepted: bool
+) -> None:
+    monkeypatch.setattr(executor, "_overflow_uid", lambda: OVERFLOW)
+    monkeypatch.setattr(executor, "_statvfs_flags", lambda _p: os.ST_RDONLY if read_only else 0)
+    st: Any = SimpleNamespace(st_uid=OVERFLOW, st_gid=OVERFLOW, st_mode=0o40755)
+    reason = executor.unsafe_dir_reason("/usr/games", st)
+    assert (reason is None) is accepted
+    if reason is not None:
+        assert "neither root nor the server's user" in reason
+
+
+def test_an_unreadable_overflow_uid_file_falls_back_to_65534(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(executor, "_OVERFLOW_UID_FILE", str(tmp_path / "missing"))
+    executor._overflow_uid.cache_clear()
+    try:
+        assert executor._overflow_uid() == 65534
+    finally:
+        executor._overflow_uid.cache_clear()
 
 
 @pytest.mark.parametrize(
