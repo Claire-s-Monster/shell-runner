@@ -50,7 +50,9 @@ from .classifier import (
 )
 from .executor import (
     OUTPUT_TAIL_BYTES,
+    PIN_CHANGED_MARKER,
     RULE_REVOKED_MARKER,
+    SEALED_MARKER,
     ExecutionResult,
     discard_job_tracking,
     execute,
@@ -931,6 +933,7 @@ async def _run_with_inline_budget(
     telemetry_id: str,
     pin_guard: Callable[[], bool] | None = None,
     epoch_guard: Callable[[], bool] | None = None,
+    seal_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[ExecutionResult | None, str | None]:
     """Run req, diverting to the background job path if it would outlive the
     inline budget (issue #46).
@@ -950,6 +953,7 @@ async def _run_with_inline_budget(
             guard_kwargs["pin_guard"] = pin_guard
         if epoch_guard is not None:
             guard_kwargs["epoch_guard"] = epoch_guard
+        guard_kwargs.update(seal_kwargs or {})
         return (
             await asyncio.to_thread(
                 execute,
@@ -970,6 +974,7 @@ async def _run_with_inline_budget(
         track_completion=True,
         pin_guard=pin_guard,
         epoch_guard=epoch_guard,
+        **(seal_kwargs or {}),
     )
     try:
         finished = await wait_for_job(job_id, budget)
@@ -1263,13 +1268,86 @@ class _DispatchContext:
     script_paths: dict[str, str] | None = None  # the pinned {realpath: sha256}, re-hashed too
 
 
-def _pin_guard(ctx: _DispatchContext) -> Callable[[], bool] | None:
-    """The post-spawn change check of an approve_script run (None: not a script run)."""
+PIN_GUARD_AGENT = "shell-runner:pin-guard"  # approver recorded on an auto-revocation
+PIN_GUARD_REASON = "pin_guard_tripped"
+PIN_CHANGED = PIN_CHANGED_MARKER  # decision_path step: a pinned file changed, rule auto-revoked
+SEALED = SEALED_MARKER  # decision_path step: the run executed a sealed copy of the script
+
+
+def _revoke_on_pin_trip(ctx: _DispatchContext) -> bool:
+    """Auto-revoke the approve_script rule behind a run whose pinned files changed
+    (issues #158/#160). Blocking and idempotent: the rule is the matched one, or, on the
+    first run of an approve_script prompt, the active rule that prompt created. A database
+    error is logged and returns False (the caller may retry); the run fails closed regardless."""
+    try:
+        rule = ctx.approval_rule
+        rule_id = rule.rule_id if rule is not None and rule.kind == "script" else None
+        if rule_id is None and ctx.approval_id is not None:
+            rule_id = db.active_script_approval_for_prompt(ctx.approval_id)
+        if rule_id is None:
+            return True
+        revoked = db.revoke_script_approval(
+            rule_id, approver_agent_id=PIN_GUARD_AGENT, reason=PIN_GUARD_REASON
+        )
+        if revoked is not None:
+            logger.warning(
+                "pinned script changed: approve_script rule #%s auto-revoked (%s)",
+                rule_id,
+                ", ".join(sorted(ctx.script_paths or {})),
+            )
+    except Exception:
+        logger.exception("could not auto-revoke the approve_script rule after a pin trip")
+        return False
+    return True
+
+
+def _pin_trip(ctx: _DispatchContext) -> Callable[[], None] | None:
+    """The revocation to run when a run's pinned files stop matching (None: not a script run)."""
+    if not ctx.script_stats:
+        return None
+    return lambda: _revoke_on_pin_trip(ctx)
+
+
+def _pin_guard(
+    ctx: _DispatchContext, *, sealed_path: str | None = None
+) -> Callable[[], bool] | None:
+    """The change check of an approve_script run (None: not a script run).
+
+    Called before the spawn, right after it and at exit. The first time it finds a pinned
+    file changed it auto-revokes the rule behind the run (_revoke_on_pin_trip), so the next
+    identical command prompts again, and keeps answering False. A failed revocation is
+    retried by the next call. A sealed run (it executes the verified copy) passes the real path
+    of the sealed script: a stat-only change of that file is not a change, while its hash and
+    every other stat (the symlink chain's links) still are.
+    """
     stats = ctx.script_stats
     if not stats:
         return None
     paths = ctx.script_paths or {}
-    return lambda: script_pin.pin_content_unchanged(stats, paths)
+    tripped = [False]
+
+    def guard() -> bool:
+        if script_pin.pin_content_unchanged(stats, paths, skip_stat_path=sealed_path):
+            return True
+        if not tripped[0]:
+            tripped[0] = True
+            if not _revoke_on_pin_trip(ctx):
+                tripped[0] = False  # the revoke failed: a later check retries it
+        return False
+
+    return guard
+
+
+def _seal_plan_for(command: str, cwd: str, ctx: _DispatchContext) -> executor.SealPlan | None:
+    """The sealed-copy plan of an approve_script run, None for a detect-only run. Blocking."""
+    if not ctx.script_stats or not ctx.script_paths:
+        return None
+    pin = script_pin.ScriptPin(sha256="", paths=ctx.script_paths, stats=ctx.script_stats)
+    try:
+        return script_pin.seal_plan(command, cwd, pin)
+    except Exception:
+        logger.exception("seal_plan failed; the run stays detect-only")
+        return None
 
 
 def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[[], bool] | None:
@@ -1501,6 +1579,13 @@ async def _dispatch_approved(
             telemetry_id=telemetry_id,
             job_id=job_id,
         )
+    seal_kwargs: dict[str, Any] = {}
+    sealed_path: str | None = None
+    if ctx.script_stats:
+        seal = await asyncio.to_thread(_seal_plan_for, req.command, req.cwd, ctx)
+        if seal is not None:
+            seal_kwargs = {"seal": seal, "on_pin_trip": _pin_trip(ctx)}
+            sealed_path = seal.real_path
     if req.run_in_background or req.output_mode == "file":
         telemetry_id = str(uuid.uuid4())
         await _record(
@@ -1516,8 +1601,9 @@ async def _dispatch_approved(
             telemetry_id=telemetry_id,
             agent_id=req.agent_id,
             persistence=db,
-            pin_guard=_pin_guard(ctx),
+            pin_guard=_pin_guard(ctx, sealed_path=sealed_path),
             epoch_guard=_epoch_guard(ctx, req.command),
+            **seal_kwargs,
         )
         return ExecuteResponse(
             decision="running",
@@ -1559,8 +1645,9 @@ async def _dispatch_approved(
     exec_result, diverted_job_id = await _run_with_inline_budget(
         req=req,
         telemetry_id=telemetry_id,
-        pin_guard=_pin_guard(ctx),
+        pin_guard=_pin_guard(ctx, sealed_path=sealed_path),
         epoch_guard=_epoch_guard(ctx, req.command),
+        seal_kwargs=seal_kwargs,
     )
     duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -1588,8 +1675,12 @@ async def _dispatch_approved(
         raise RuntimeError("inline budget helper returned neither a result nor a job_id")
 
     decision_path = list(ctx.decision_path)
+    if exec_result.sealed:  # ran a sealed copy of the verified script (issues #158/#160)
+        decision_path.append(SEALED)
     if exec_result.rule_revoked:  # stopped by the epoch guard (issue #156): visible in the audit
         decision_path.append(RULE_REVOKED)
+    if exec_result.pin_changed:  # a pinned file changed; the guard auto-revoked the rule
+        decision_path.append(PIN_CHANGED)
     approval_note: str | None = None
     # issue #42 — the approval was already consumed. If the approved command
     # turns out to be a SQLite busy-handler no-op, make that legible instead of

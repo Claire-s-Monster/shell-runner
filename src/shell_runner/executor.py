@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import errno
+import fcntl
 import grp
+import hashlib
 import logging
 import os
 import pwd
@@ -71,10 +74,246 @@ GUARD_ERROR_MESSAGE = (
 
 # decision_path step the audit row of such a run carries (issue #156)
 RULE_REVOKED_MARKER = "approval_rule_revoked_before_dispatch"
+# decision_path steps of approve_script runs (issues #158, #160): the run executed a sealed
+# in-memory copy of the verified script; a pinned file changed and the rule was auto-revoked
+SEALED_MARKER = "SEALED"
+PIN_CHANGED_MARKER = "PIN_CHANGED_RULE_REVOKED"
 
 
 class _PinChangedError(Exception):
     """A guard reported a change right after spawn; args[0] is the stderr message."""
+
+
+@dataclass(frozen=True)
+class SealPlan:
+    """How to run an approve_script command from a sealed in-memory copy of its script.
+
+    Built by script_pin.seal_plan for the shapes where the copy is the whole story; see there.
+    kind 'shell': argv = argv_prefix + [/dev/fd/N] + args. kind 'python': argv = argv_prefix +
+    ['-c', shim, script_path] + args, the shim reading the script from the inherited fd.
+    """
+
+    kind: str  # 'shell' | 'python'
+    argv_prefix: tuple[str, ...]  # the interpreter (absolute path) and any reproduced option
+    script_path: str  # absolute path of the script as the command names it
+    real_path: str  # its realpath: the file opened for sealing (the pin's path-map key)
+    sha256: str  # the pinned digest the sealed bytes must have
+    args: tuple[str, ...] = ()
+
+
+class SealError(Exception):
+    """Base of the sealing failures."""
+
+
+class SealMismatchError(SealError):
+    """The script's bytes are not the pinned ones: a pin-guard trip, the run must not start."""
+
+
+class SealUnavailableError(SealError):
+    """memfd_create / sealing is unavailable here: fall back to a detect-only run."""
+
+
+# memfd seals (linux/fcntl.h); the fcntl module only exports them from Python 3.12 on
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_SEAL_FLAGS = (
+    getattr(fcntl, "F_SEAL_SEAL", 0x1)
+    | getattr(fcntl, "F_SEAL_SHRINK", 0x2)
+    | getattr(fcntl, "F_SEAL_GROW", 0x4)
+    | getattr(fcntl, "F_SEAL_WRITE", 0x8)
+)
+_SEAL_MAX_BYTES = 64 << 20  # script_pin.MAX_SCRIPT_BYTES: a larger file is never pinned
+
+# Runs the sealed script under `python -c`. __FD__ is the memfd's number in the child. The
+# script's path is argv[1]; it becomes sys.argv[0] and __file__, and the (realpath of the)
+# script's directory replaces the cwd entry of sys.path like `python script.py`. The names
+# the shim needs are locals of one function that removes itself from __main__ first, so the
+# script runs in a __main__ namespace holding nothing of the shim.
+_PYTHON_SHIM = """\
+def _shim():
+    import os, sys
+    fd = __FD__
+    path = sys.argv[1]
+    os.lseek(fd, 0, 0)
+    chunks = []
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(fd)
+    sys.argv = sys.argv[1:]
+    if sys.path and sys.path[0] == "":
+        sys.path[0] = os.path.dirname(os.path.realpath(path))
+    ns = sys.modules["__main__"].__dict__
+    ns.pop("_shim", None)
+    ns["__file__"] = path
+    exec(compile(b"".join(chunks), path, "exec", dont_inherit=True), ns)
+_shim()
+"""
+
+
+_TRANSIENT_IO_ERRNOS = frozenset({errno.EIO, errno.EINTR})
+
+
+def _seal_io_error(what: str, exc: OSError) -> SealError:
+    """A transient I/O error (EIO, EINTR) says nothing about the script's bytes: sealing is
+    unavailable (detect-only run). Any other error means the original is gone or unreadable."""
+    if exc.errno in _TRANSIENT_IO_ERRNOS:
+        return SealUnavailableError(f"{what}: {exc}")
+    return SealMismatchError(f"{what}: {exc}")
+
+
+def seal_script(plan: SealPlan) -> int:
+    """Copy the script into a sealed memfd and return its fd (the caller closes it).
+
+    The original is opened O_RDONLY|O_NOFOLLOW and read completely, the bytes are written to a
+    memfd that is then sealed (no write, grow, shrink or further sealing: not through
+    /proc/self/fd/N, not by reopening it, whatever the uid), and the sealed copy is re-hashed
+    from offset 0. SealMismatchError: the original is gone, not a regular file, too large, or the
+    copy's digest is not plan.sha256 (it changed after it was pinned). SealUnavailableError:
+    memfd_create or the sealing is not available.
+    """
+    try:
+        src = os.open(plan.real_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise _seal_io_error(f"cannot open {plan.real_path}", exc) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(src).st_mode):
+            raise SealMismatchError(f"{plan.real_path} is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(src, 1 << 20):
+            total += len(chunk)
+            if total > _SEAL_MAX_BYTES:
+                raise SealMismatchError(f"{plan.real_path} grew beyond the pinned size limit")
+            chunks.append(chunk)
+    except OSError as exc:
+        raise _seal_io_error(f"cannot read {plan.real_path}", exc) from exc
+    finally:
+        os.close(src)
+    return _sealed_copy(b"".join(chunks), plan.sha256)
+
+
+_MFD_CLOEXEC = 0x1
+_MFD_ALLOW_SEALING = 0x2
+
+
+def _memfd_create(name: str, flags: int) -> int:
+    """memfd_create(2): os.memfd_create where Python has it, else libc's (some builds, e.g.
+    conda's, lack the os function). OSError when the kernel or libc has none."""
+    create = getattr(os, "memfd_create", None)
+    if create is not None:
+        return int(create(name, flags))
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "memfd_create", None)
+    if fn is None:
+        raise OSError(errno.ENOSYS, "memfd_create is not available")
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    fd = int(fn(name.encode(), flags))
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return fd
+
+
+def _sealed_copy(data: bytes, expected_sha256: str) -> int:
+    try:
+        fd = _memfd_create("shell-runner-script", _MFD_ALLOW_SEALING | _MFD_CLOEXEC)
+    except Exception as exc:
+        raise SealUnavailableError(f"memfd_create failed: {exc}") from exc
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        fcntl.fcntl(fd, _F_ADD_SEALS, _SEAL_FLAGS)
+        digest = hashlib.sha256()
+        offset = 0
+        while chunk := os.pread(fd, 1 << 20, offset):
+            digest.update(chunk)
+            offset += len(chunk)
+        if digest.hexdigest() != expected_sha256:
+            raise SealMismatchError("the script's bytes are not the pinned ones")
+    except SealError:
+        os.close(fd)
+        raise
+    except Exception as exc:
+        os.close(fd)
+        raise SealUnavailableError(f"sealing the script copy failed: {exc}") from exc
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@dataclass
+class _Spawn:
+    """argv of one spawn, and the sealed memfd it inherits (None: the plain bash -c run)."""
+
+    argv: list[str]
+    fd: int | None = None
+    sealed: bool = False
+
+    @property
+    def pass_fds(self) -> tuple[int, ...]:
+        return () if self.fd is None else (self.fd,)
+
+    def close(self) -> None:
+        """Close the parent's copy of the fd (the child has its own after the spawn)."""
+        if self.fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = None
+
+
+def _sealed_argv(plan: SealPlan, fd: int) -> list[str]:
+    if plan.kind == "python":
+        shim = _PYTHON_SHIM.replace("__FD__", str(fd))
+        return [*plan.argv_prefix, "-c", shim, plan.script_path, *plan.args]
+    return [*plan.argv_prefix, f"/dev/fd/{fd}", *plan.args]
+
+
+def _prepare_spawn(command: str, seal: SealPlan | None) -> _Spawn:
+    """argv for `command`, running a sealed copy of the script when `seal` allows it.
+
+    SealMismatchError propagates (the run must not start). When sealing is unavailable here
+    the plain `/bin/bash -c command` run is returned (detect-only, as without a plan).
+    """
+    plain = _Spawn(["/bin/bash", "-c", command])
+    if seal is None:
+        return plain
+    try:
+        fd = seal_script(seal)
+    except SealUnavailableError as exc:
+        logger.warning("sealed script copy unavailable (%s); running detect-only", exc)
+        return plain
+    return _Spawn(_sealed_argv(seal, fd), fd, sealed=True)
+
+
+async def _prepare_spawn_async(command: str, seal: SealPlan | None) -> _Spawn:
+    """_prepare_spawn in a thread. When the caller is cancelled meanwhile, the thread still
+    finishes; the sealed fd it returns is closed then, so a cancelled run leaks nothing."""
+    task = asyncio.ensure_future(asyncio.to_thread(_prepare_spawn, command, seal))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+
+        def _close_late(done: asyncio.Future[_Spawn]) -> None:
+            if not done.cancelled() and done.exception() is None:
+                done.result().close()
+
+        task.add_done_callback(_close_late)
+        raise
+
+
+def _notify_trip(on_pin_trip: Callable[[], None] | None) -> None:
+    """Tell the owner of the approval that a pinned script no longer matches its pin."""
+    if on_pin_trip is None:
+        return
+    try:
+        on_pin_trip()
+    except Exception:
+        logger.exception("pin-trip handler failed; the run still fails closed")
 
 
 def _guard_stop_message(
@@ -542,6 +781,10 @@ class ExecutionResult:
     timed_out: bool
     # issue #156: stopped (or never spawned) because its approving rule was revoked
     rule_revoked: bool = False
+    # issues #158/#160: an approve_script run stopped (or never spawned) because a pinned file
+    # no longer matched its pin; the server revokes the rule. sealed: it ran a sealed copy.
+    pin_changed: bool = False
+    sealed: bool = False
 
 
 def _build_truncated(raw: bytes, head: int, tail: int) -> tuple[str, bool]:
@@ -836,12 +1079,19 @@ def execute(
     overflow_dir: str = str(_OVERFLOW_DIR),
     pin_guard: Callable[[], bool] | None = None,
     epoch_guard: Callable[[], bool] | None = None,
+    seal: SealPlan | None = None,
+    on_pin_trip: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Run command via /bin/bash with cwd jail, env stripping, timeout, output truncation.
 
     pin_guard (approve_script runs): called right after the spawn and again once the command
     finished; False means a pinned file changed since it was hashed. The child is then
     killed (first call) and the result is failed with PIN_CHANGED_EXIT.
+
+    seal (approve_script, issues #158/#160): after the pre-spawn guard, the script is copied
+    into a sealed memfd and verified against the pin, and the interpreter runs that copy
+    instead of `bash -c command`; a digest mismatch is a pin trip (never spawned, exit
+    PIN_CHANGED_EXIT, on_pin_trip called). Without memfd support it is a plain run.
 
     epoch_guard (persistent-rule runs, issue #156): called before and right after the spawn
     only; False means the approving rule was revoked. Same outcome, with a message saying so.
@@ -873,6 +1123,23 @@ def execute(
             duration_ms=0,
             timed_out=False,
             rule_revoked=stop_message == RULE_REVOKED_MESSAGE,
+            pin_changed=stop_message == PIN_CHANGED_MESSAGE,
+        )
+
+    try:
+        spawn = _prepare_spawn(command, seal)
+    except SealMismatchError as exc:
+        logger.warning("approve_script run refused: %s", exc)
+        _notify_trip(on_pin_trip)
+        return ExecutionResult(
+            exit_code=PIN_CHANGED_EXIT,
+            stdout="",
+            stderr=PIN_CHANGED_MESSAGE,
+            stdout_full_path=None,
+            stderr_full_path=None,
+            duration_ms=0,
+            timed_out=False,
+            pin_changed=True,
         )
 
     t0 = time.monotonic()
@@ -880,14 +1147,7 @@ def execute(
     pin_changed = False
 
     try:
-        proc = subprocess.Popen(  # noqa: S603
-            ["/bin/bash", "-c", command],
-            cwd=str(resolved),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+        proc = _popen_inline(spawn, str(resolved), env)
     except Exception as exc:  # noqa: BLE001
         exit_code = -2
         raw_stdout = b""
@@ -968,7 +1228,26 @@ def execute(
         duration_ms=duration_ms,
         timed_out=timed_out,
         rule_revoked=pin_changed and stop_message == RULE_REVOKED_MESSAGE,
+        pin_changed=pin_changed and stop_message == PIN_CHANGED_MESSAGE,
+        sealed=spawn.sealed,
     )
+
+
+def _popen_inline(spawn: _Spawn, cwd: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    """Start the inline child in its own session; the parent's copy of the sealed fd is
+    closed as soon as the child exists (or the spawn failed)."""
+    try:
+        return subprocess.Popen(  # noqa: S603
+            spawn.argv,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            pass_fds=spawn.pass_fds,
+        )
+    finally:
+        spawn.close()
 
 
 def _job_dir_base() -> Path:
@@ -1232,6 +1511,24 @@ async def _guard_stop_message_async(
     return None
 
 
+# Jobs that ran a sealed script copy, so job_result can say so (process-local like
+# _kill_requested; bounded: the oldest entries are dropped).
+_SEALED_JOBS_MAX = 512
+_sealed_jobs: dict[str, None] = {}
+
+
+def _remember_sealed(job_id: str) -> None:
+    _sealed_jobs[job_id] = None
+    while len(_sealed_jobs) > _SEALED_JOBS_MAX:
+        del _sealed_jobs[next(iter(_sealed_jobs))]
+
+
+def _end_markers(markers: list[str], *, revoked: bool) -> tuple[str, ...] | None:
+    """The decision_path steps to append to a finished job's audit row (None: nothing)."""
+    steps = (*markers, RULE_REVOKED_MARKER) if revoked else tuple(markers)
+    return steps or None
+
+
 async def execute_background(
     *,
     command: str,
@@ -1244,11 +1541,14 @@ async def execute_background(
     track_completion: bool = False,
     pin_guard: Callable[[], bool] | None = None,
     epoch_guard: Callable[[], bool] | None = None,
+    seal: SealPlan | None = None,
+    on_pin_trip: Callable[[], None] | None = None,
 ) -> str:
     """Spawn command in background, persist a jobs row, return job_id immediately.
 
     pin_guard (approve_script runs): checked right after the spawn (False kills the job) and
     again when it exits; a change fails the job with PIN_CHANGED_EXIT and a note on stderr.
+    seal / on_pin_trip: as for execute(); a sealing digest mismatch fails the job the same way.
     epoch_guard (persistent-rule runs, issue #156): checked before and right after the spawn
     only; False (the approving rule was revoked) fails the job the same way, with its own note.
 
@@ -1282,8 +1582,26 @@ async def execute_background(
     stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
     pin_changed = stop_message is not None
 
-    stdout_file = stdout_path.open("wb")
-    stderr_file = stderr_path.open("wb")
+    spawn = _Spawn(["/bin/bash", "-c", ":"])
+    if not pin_changed:
+        try:
+            spawn = await _prepare_spawn_async(command, seal)
+        except SealMismatchError as exc:
+            logger.warning("approve_script job refused: %s", exc)
+            await asyncio.to_thread(_notify_trip, on_pin_trip)
+            stop_message = PIN_CHANGED_MESSAGE
+            pin_changed = True
+
+    try:
+        stdout_file = stdout_path.open("wb")
+        try:
+            stderr_file = stderr_path.open("wb")
+        except BaseException:
+            stdout_file.close()
+            raise
+    except BaseException:
+        spawn.close()  # the sealed copy's fd must not leak when the log files cannot be opened
+        raise
 
     # Captured before spawn so _watch() can compute a real duration_ms when it
     # reconciles the shell_calls row (issue #49).
@@ -1291,22 +1609,25 @@ async def execute_background(
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            "/bin/bash",
-            "-c",
-            ":" if pin_changed else command,
+            *spawn.argv,
             cwd=str(resolved),
             stdout=stdout_file,
             stderr=stderr_file,
             env=env,
             start_new_session=True,
+            pass_fds=spawn.pass_fds,
         )
     except Exception:
         stdout_file.close()
         stderr_file.close()
         raise
+    finally:
+        spawn.close()
 
     stdout_file.close()
     stderr_file.close()
+    # the audit-row markers the watcher appends when the job ends (the row is pre-written)
+    end_markers = [SEALED_MARKER] if spawn.sealed else []
 
     try:
         if not pin_changed:
@@ -1318,6 +1639,8 @@ async def execute_background(
         # Cancelled during the awaited re-hash: the child is not tracked yet, so kill it here.
         await asyncio.shield(_terminate_group_async(proc))
         raise
+    if stop_message == PIN_CHANGED_MESSAGE:
+        end_markers.append(PIN_CHANGED_MARKER)  # known now: the watcher may be closed unrun
 
     try:
         await asyncio.to_thread(
@@ -1348,6 +1671,8 @@ async def execute_background(
 
     if track_completion:
         _job_completion[job_id] = asyncio.Event()
+    if spawn.sealed:
+        _remember_sealed(job_id)
 
     async def _watch() -> None:
         closing = False
@@ -1358,8 +1683,11 @@ async def execute_background(
                 changed = pin_changed or await _pin_guard_changed(pin_guard)
                 if changed:
                     rc = PIN_CHANGED_EXIT
+                    note = stop_message or PIN_CHANGED_MESSAGE
+                    if note == PIN_CHANGED_MESSAGE and PIN_CHANGED_MARKER not in end_markers:
+                        end_markers.append(PIN_CHANGED_MARKER)  # found at exit
                     with contextlib.suppress(OSError), stderr_path.open("ab") as fh:
-                        fh.write((stop_message or PIN_CHANGED_MESSAGE).encode())
+                        fh.write(note.encode())
                 status = "completed" if rc == 0 else "failed"
                 if job_id in _kill_requested:
                     # shell_kill signalled this job (issue #46): record "killed",
@@ -1438,10 +1766,8 @@ async def execute_background(
                             duration_ms=duration_ms,
                             decision_path=None,  # preserve the prewritten path
                             only_if_running=True,
-                            append_path=(
-                                RULE_REVOKED_MARKER
-                                if stop_message == RULE_REVOKED_MESSAGE
-                                else None
+                            append_path=_end_markers(
+                                end_markers, revoked=stop_message == RULE_REVOKED_MESSAGE
                             ),
                         )
 
@@ -1578,4 +1904,7 @@ def job_result(*, job_id: str, persistence: Persistence) -> ExecutionResult | No
         # the watcher appends the revoked note after the command's own stderr (issue #156)
         rule_revoked=exit_code == PIN_CHANGED_EXIT
         and raw_stderr.endswith(RULE_REVOKED_MESSAGE.encode()),
+        pin_changed=exit_code == PIN_CHANGED_EXIT
+        and raw_stderr.endswith(PIN_CHANGED_MESSAGE.encode()),
+        sealed=job_id in _sealed_jobs,
     )

@@ -592,6 +592,45 @@ def test_replacing_a_script_approval_bumps(db: Persistence) -> None:
     assert db.rule_epoch() == 1
 
 
+def test_a_pin_guard_revocation_is_a_revoked_row_with_the_guard_as_approver(
+    db: Persistence,
+) -> None:
+    pid = _script_prompt(db)
+    outcome = db.decide_prompt(
+        prompt_id=pid,
+        decision="approve_script",
+        script_rule=ScriptApprovalRule("b" * 64, "{}", "primary"),
+    )
+    approval_id = outcome.script_approval_id
+    assert approval_id is not None
+    assert db.active_script_approval_for_prompt(pid) == approval_id
+    assert db.active_script_approval_for_prompt("some-other-prompt") is None
+
+    revoked = db.revoke_script_approval(
+        approval_id, approver_agent_id="shell-runner:pin-guard", reason="pin_guard_tripped"
+    )
+
+    assert revoked is not None
+    assert db.active_script_approval_for_prompt(pid) is None
+    assert db.rule_epoch() == 1
+    [row] = _revocations(db)
+    assert (row["rule_kind"], row["rule_id"], row["cause"]) == ("script", approval_id, "revoked")
+    assert (row["approver_agent_id"], row["reason"]) == (
+        "shell-runner:pin-guard",
+        "pin_guard_tripped",
+    )
+    assert row["rule_prompt_id"] == pid
+    # idempotent: a second trip (another run of the same rule) records and bumps nothing
+    assert (
+        db.revoke_script_approval(
+            approval_id, approver_agent_id="shell-runner:pin-guard", reason="pin_guard_tripped"
+        )
+        is None
+    )
+    assert len(_revocations(db)) == 1
+    assert db.rule_epoch() == 1
+
+
 def test_replacing_a_template_or_verb_rule_bumps(db: Persistence, tmp_path: Path) -> None:
     for kind in ("template", "verb"):
         before = db.rule_epoch()

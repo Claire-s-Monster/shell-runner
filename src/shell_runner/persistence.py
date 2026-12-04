@@ -973,12 +973,13 @@ class Persistence:
         duration_ms: int,
         decision_path: list[str] | None = None,
         only_if_running: bool = False,
-        append_path: str | None = None,
+        append_path: str | tuple[str, ...] | None = None,
     ) -> None:
         """Reconcile a shell_calls row once a real outcome is known.
 
-        append_path (issue #156): one step appended to the row's stored decision_path,
-        for callers that must not replace the path (decision_path=None) but have to mark it.
+        append_path (issue #156): one step (or several, in order) appended to the row's stored
+        decision_path, for callers that must not replace the path (decision_path=None) but
+        have to mark it.
 
         Exists to fix up the row pre-written as decision="running" by the
         issue #46 inline-budget-divert path (_prewrite_inline_budget_telemetry
@@ -1017,10 +1018,12 @@ class Persistence:
             set_clauses.append("decision_path_json = ?")
             params.append(json.dumps(decision_path))
         elif append_path is not None:
-            set_clauses.append(
-                "decision_path_json = json_insert(COALESCE(decision_path_json, '[]'), '$[#]', ?)"
-            )
-            params.append(append_path)
+            steps = (append_path,) if isinstance(append_path, str) else append_path
+            expr = "COALESCE(decision_path_json, '[]')"
+            for _ in steps:
+                expr = f"json_insert({expr}, '$[#]', ?)"
+            set_clauses.append(f"decision_path_json = {expr}")
+            params.extend(steps)
         params.append(call_id)
         where = "WHERE id = ?"
         if only_if_running:
@@ -1649,6 +1652,17 @@ class Persistence:
                 f"FROM script_approvals {where} ORDER BY id DESC"
             ).fetchall()
         return [{**dict(r), "active": bool(r["active"])} for r in rows]
+
+    def active_script_approval_for_prompt(self, prompt_id: str) -> int | None:
+        """Id of the non-revoked script approval created by prompt `prompt_id` (newest), else
+        None. The pin guard's way to the rule of an approve_script prompt's first run."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id FROM script_approvals WHERE source_prompt_id = ? "
+                "AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",
+                (prompt_id,),
+            ).fetchone()
+        return int(row["id"]) if row is not None else None
 
     def revoke_script_approval(
         self, approval_id: int, *, approver_agent_id: str | None, reason: str | None = None

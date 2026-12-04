@@ -671,8 +671,7 @@ its key match:
   counts as writable by others); one that became unsafe is untrusted again (logged). A PATH
   entry is walked component by component, symlink targets included: any symlink in a dir the
   server uid can write, or a `..` in the entry, makes it untrusted. A symlink repointed after
-  the check but before the spawn remains a TOCTOU window the pre-spawn re-check only narrows
-  (#158, #160).
+  the check but before the spawn is a TOCTOU window that sealing (below) does not cover (#158).
   *Trust boundary:* the approver identity is self-asserted across the whole server, exactly as
   for `/approve_pending` (issue #29): a local caller that can reach the HTTP API and claim a
   primary identity can trust a dir. This is a known, accepted boundary shared with the other
@@ -702,6 +701,30 @@ its key match:
   re-deciding the source prompt** (any later decision on it) **revokes its rule**; a
   re-approval of the same key replaces the older row (`cause = replaced`). Revoked rows
   are kept, with `revoked_at` set.
+- **Sealed script copy (#158, #160).** Between the hash and the run an agent with the server's
+  uid could swap the file, and no file mode or `/dev/fd` trick prevents that. For the simple
+  shapes the server therefore does not let the interpreter reopen the file. It copies the
+  verified bytes into a `memfd` sealed against writes, growth, shrinking and further sealing
+  (`F_SEAL_WRITE|GROW|SHRINK|SEAL`), re-hashes the copy against the pin and runs that copy
+  (`decision_path` gets `SEALED`). *Eligible:* one simple command of literal words (no
+  expansion, operator, redirect, compound form, assignment or wrapper) that is
+  `./x.sh` / `/abs/x.sh` with a `#!` line naming bash, sh, python or python3 (directly or via
+  `/usr/bin/env NAME`; at most one shell option such as `-e`), `bash|sh x.sh args...`, or
+  `python|python3 x.py args...` without interpreter options; the interpreter resolves to a
+  trusted dir (#157); the script is the only file in its pin (no sibling, sourced or module
+  file); and a shell script has no self-location (`$0`, `BASH_SOURCE`, `dirname`, `readlink`,
+  `realpath`, `/proc/self`, `/dev/fd`, a `source`/`.` of a non-absolute path). Shell scripts
+  run as `interpreter /dev/fd/N args...`; python scripts as `python -c SHIM`, whose shim reads
+  the sealed fd and runs it as `__main__` with `__file__`, `sys.argv[0]` and `sys.path[0]` as
+  for `python x.py`. *Everything else* stays detect-only as before (pre-spawn, post-spawn and
+  exit re-checks); nothing loses approvability. Without `memfd_create` or sealing support the
+  run falls back to detect-only with a warning. *Auto-revoke:* when the pin guard finds a
+  pinned file changed (any run, sealed or not, inline, background or diverted), or the sealed
+  copy's digest does not match the pin, the run fails with exit -4 and the matched rule is
+  revoked (`cause = revoked`, approver `shell-runner:pin-guard`, reason `pin_guard_tripped`;
+  `decision_path` gets `PIN_CHANGED_RULE_REVOKED`), so the next identical run prompts. *Residuals:*
+  files the script reads from disk (siblings, anything it opens or sources) are detect-only at
+  best, and a same-uid `ptrace` of the interpreter can still alter what runs.
 - **Banner:** the "Script" action (after a confirmation dialog that states what is and
   is not bound) appears only on prompts with a usable script pin (`script_pinned` in
   `shell_get_pending`).

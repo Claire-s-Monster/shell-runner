@@ -29,14 +29,17 @@ rewrite within one kernel timestamp tick leaves them identical, so when they mat
 pinned files are re-hashed and compared with the pin (pin_content_unchanged); content is
 authoritative. A swap or rewrite in any of those windows is therefore never reported as a
 good run. Pinned files that are, or sit in a directory that is, world-writable are refused.
-NOT guaranteed: the shell still reads the file by path, so a swap that lands after the
-pre-spawn check can execute its bytes for the instant before the post-spawn check kills the
-run (detected and failed afterwards, not prevented). Commands run as the server's own uid,
-so the owner's files stay editable by the agent between approvals (only world-writability is
-refused); the remaining hash-to-read window (a rewrite that is reverted before the re-hash)
-is tracked in issue #160. Only
-approve_script runs are guarded: the approve_once pin (pin_matches) keeps the old
-hash-then-open window.
+Sealing (issues #158, #160): for the simple shapes seal_plan accepts, the executor does not let
+the interpreter open the file by path. It copies the verified bytes into a memfd sealed against
+writes, growth and shrinking, re-hashes the copy against the pin and runs that copy
+(`bash /dev/fd/N`, or `python -c SHIM`), so a swap after the check cannot change what runs.
+Every other shape stays detect-only: the interpreter reads the files by path, so a swap that
+lands after the pre-spawn check can execute its bytes for the instant before the post-spawn
+check kills the run (detected and failed afterwards, not prevented). In both cases a guard
+that finds a pinned file changed revokes the rule behind the run. Commands run as the server's
+own uid, so the owner's files stay editable by the agent between approvals (only
+world-writability is refused). Only approve_script runs are guarded: the approve_once pin
+(pin_matches) keeps the old hash-then-open window.
 
 Script folder (approve_script, issue #153 finding 2). An interpreter that runs a script file
 loads more than that file: python puts the script directory on sys.path (a new ./json.py
@@ -85,9 +88,11 @@ from dataclasses import dataclass, field, replace
 
 from .executor import (
     TRUSTED_SYSTEM_BIN_DIRS,
+    SealPlan,
     db_extra_dirs,
     path_entry_real,
     spawn_path,
+    static_trusted_path_dirs,
     trusted_bin_dirs,
     untrusted_path_dirs,
 )
@@ -4257,8 +4262,11 @@ def _world_writable_pinned(stats: StatMap) -> bool:
     return False
 
 
-def pin_stats_unchanged(stats: StatMap) -> bool:
+def pin_stats_unchanged(stats: StatMap, *, skip_path: str | None = None) -> bool:
     """Whether every file pinned in `stats` still has the stat key it was hashed with.
+
+    skip_path: one pinned path whose stat key is not compared (the sealed script itself;
+    its content is judged by hash). Link entries and every other path are still checked.
 
     Compares (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) of each pinned path, that an
     absent candidate is still absent, and that a pinned head link still resolves to the same
@@ -4274,6 +4282,8 @@ def pin_stats_unchanged(stats: StatMap) -> bool:
             if os.path.realpath(path.removeprefix(LINK_PREFIX)) != expected:
                 return False
             continue
+        if path == skip_path:
+            continue
         try:
             current: StatKey | None = _stat_key(os.stat(path))
         except (FileNotFoundError, NotADirectoryError):
@@ -4285,14 +4295,19 @@ def pin_stats_unchanged(stats: StatMap) -> bool:
     return True
 
 
-def pin_content_unchanged(stats: StatMap, paths: dict[str, str]) -> bool:
+def pin_content_unchanged(
+    stats: StatMap, paths: dict[str, str], *, skip_stat_path: str | None = None
+) -> bool:
     """Whether the pinned files still hash to `paths`, after a passing stat check.
 
     Authoritative post-spawn check: stats first (fast), then a re-hash of every pinned file
     against its recorded sha256 / MISSING. Fail closed: an unreadable or over-budget file,
     or an empty pin, counts as changed. The hash-to-read window that remains is issue #160.
+    skip_stat_path (a sealed run: the copy already ran) is the final script file, judged by
+    its hash alone, so a mere mtime / ctime / inode change of it is not a change. Every
+    other stat, including the symlink chain's, is still checked.
     """
-    if not paths or not pin_stats_unchanged(stats):
+    if not paths or not pin_stats_unchanged(stats, skip_path=skip_stat_path):
         return False
     budget = [MAX_TOTAL_BYTES + MAX_FOLDER_BYTES + MAX_ELF_BYTES]
     elf_budget = [MAX_ELF_BYTES]
@@ -4366,6 +4381,214 @@ def approval_pin_matches(
     if paths_out is not None:
         paths_out.update(pin.paths)
     return True
+
+
+# --- sealed script copy (approve_script, issues #158 / #160) ----------------------------
+
+_SEAL_SHELLS = frozenset({"bash", "sh"})
+_SEAL_PYTHONS = frozenset({"python", "python3"})
+_SEAL_SHEBANG_OPTION_RE = re.compile(r"-[eux]+")  # the one shell option a shebang may carry
+# Text of a shell script that locates the script itself or its neighbours: `$0`, `${0...}`,
+# BASH_SOURCE / BASH_ARGV0, dirname, readlink, realpath, /proc/self, /dev/fd. Run from a sealed
+# copy these would name /dev/fd/N instead of the script. Matched anywhere in the text,
+# comments and strings included: over-matching only costs the sealing, never safety.
+_SEAL_SELF_REF_RE = re.compile(
+    r"\$\{?0|BASH_SOURCE|BASH_ARGV0|\bdirname\b|\breadlink\b|\brealpath\b|/proc/self|/dev/fd"
+)
+# Python text that re-runs __main__ from its path (multiprocessing spawn / forkserver, runpy) or
+# reads __file__: such a script runs detect-only. Matched anywhere, comments and strings included.
+_SEAL_PY_SELF_REF_RE = re.compile(r"multiprocessing|forkserver|runpy|__file__")
+# `source FILE` / `. FILE` in command position (line start, after ; & | ( ) { or then/do/else)
+_SEAL_SOURCE_RE = re.compile(
+    r"""(?:^|[;&|(){]|\b(?:then|do|else)\b)\s*(?:source|\.)\s+["']?([^\s"';|&)]*)""", re.M
+)
+
+
+def _seal_words(command: str) -> list[str] | None:
+    """The words of `command` when it is ONE simple command of literal words, else None.
+
+    No operator, redirect, pipeline, compound form, assignment or heredoc, and no word the
+    shell would expand (`$`, backticks, globs, braces, `~`, newlines) or comment out. A word
+    quoted so that a `$` stays literal is refused as well: only plain words qualify.
+    """
+    tokens = _tokenize(command)
+    if not tokens or any(_is_punct(t) for t in tokens):
+        return None
+    commands = _split_commands(tokens)
+    if len(commands) != 1:
+        return None
+    (simple,) = commands
+    if simple.redirs or simple.piped_from is not None or simple.pipe_unknown:
+        return None
+    raw = _cooked_words(command)
+    if [w.replace(_LITERAL_DOLLAR, "$") for w in raw] != simple.words or not raw:
+        return None
+    for word in raw:
+        if not _literal(word) or word.startswith(("~", "#", SENTINEL_PREFIX)):
+            return None
+    if _ASSIGN_OR_APPEND_RE.match(raw[0]) or raw[0] in _PREFIX or raw[0] in _SKIP:
+        return None
+    return raw
+
+
+def _seal_interpreter(name: str, head: str, cwd: str) -> str | None:
+    """The trusted interpreter file `name` runs as (resolved like the spawned shell does).
+
+    `head` is the word naming it: a bare name searched on the spawn PATH, or an absolute path
+    in a trusted bin dir. Refused (None): not found, not an executable regular file, writable
+    by others, or not in a trusted dir (issue #157: a system, configured, server-environment
+    or DB-trusted dir whose symlinks the server uid cannot repoint).
+    """
+    found = _interpreter_path(head, cwd, False)
+    if found is None or not os.path.isabs(found) or posixpath.basename(found) != name:
+        return None
+    directory = posixpath.dirname(found)
+    if directory in _head_bin_dirs():
+        return found
+    real_dir = path_entry_real(directory)
+    trusted = static_trusted_path_dirs() | set(db_extra_dirs())
+    return found if real_dir is not None and real_dir in trusted else None
+
+
+def _shebang_command(data: bytes) -> tuple[str, str | None] | None:
+    """(interpreter command, option) a script's `#!` line makes the kernel run, else None.
+
+    The kernel passes everything after the interpreter path as ONE argument. `env NAME` is
+    understood (NAME resolved on the PATH); any other argument to env is refused.
+    """
+    first = data.split(b"\n", 1)[0]
+    if not first.startswith(b"#!"):
+        return None
+    parts = first[2:].decode("utf-8", "replace").strip().split(None, 1)
+    if not parts:
+        return None
+    interp, option = parts[0], (parts[1].strip() if len(parts) > 1 else None)
+    if not interp.startswith("/"):
+        return None  # the kernel would look it up relative to the cwd
+    if posixpath.basename(interp) != "env":
+        return interp, option
+    if posixpath.dirname(interp) not in ("/usr/bin", "/bin") or not option:
+        return None
+    if option.startswith("-") or any(c in option for c in " \t=/"):
+        return None
+    return option, None
+
+
+def _pinned_bytes(real: str, digest: str | None) -> bytes | None:
+    """The bytes of `real` when they hash to the pinned `digest`, else None: what is parsed for
+    the sealing decision is then exactly what gets sealed, never a re-read of a swapped path."""
+    data = _read_capped(real)
+    if not data or digest is None or hashlib.sha256(data).hexdigest() != digest:
+        return None
+    return data
+
+
+def _seal_direct(
+    real: str, cwd: str, digests: dict[str, str]
+) -> tuple[str, str | None, str] | None:
+    """(interpreter file, shebang option, name) of the script `real` run as `./x.sh`, else None."""
+    if not os.access(real, os.X_OK):
+        return None  # the plain run would fail with "permission denied": keep that behaviour
+    data = _pinned_bytes(real, digests.get(real))
+    shebang = _shebang_command(data) if data else None
+    if shebang is None:
+        return None
+    command, option = shebang
+    name = posixpath.basename(command)
+    if name not in _SEAL_SHELLS | _SEAL_PYTHONS:
+        return None
+    if "/" in command and posixpath.dirname(command) not in _head_bin_dirs():
+        return None
+    interp = _seal_interpreter(name, command, cwd)
+    return None if interp is None else (interp, option, name)
+
+
+def _seal_shape(
+    words: list[str], cwd: str, digests: dict[str, str]
+) -> tuple[str, str | None, str, str, list[str]] | None:
+    """(interpreter file, its one option, kind, script operand, args) of an eligible shape."""
+    head, rest = words[0], words[1:]
+    name = _trusted_name(head)
+    if name is not None and name in _SEAL_SHELLS | _SEAL_PYTHONS:
+        if not rest or rest[0].startswith("-"):
+            return None  # an interpreter option, or nothing to run
+        interp: str | None = _seal_interpreter(name, head, cwd)
+        option: str | None = None
+        operand, args = rest[0], rest[1:]
+    elif name is None and head.startswith(("./", "/")):
+        direct = _seal_direct(os.path.realpath(os.path.join(cwd, head)), cwd, digests)
+        if direct is None:
+            return None
+        interp, option, name = direct
+        operand, args = head, rest
+    else:
+        return None
+    kind = "python" if name in _SEAL_PYTHONS else "shell"
+    if option is not None and (kind == "python" or not _SEAL_SHEBANG_OPTION_RE.fullmatch(option)):
+        return None
+    return None if interp is None else (interp, option, kind, operand, args)
+
+
+def _seal_script_text(real: str, kind: str, digest: str) -> bool:
+    """Whether the script's text (the bytes hashing to `digest`) is free of self-location."""
+    data = _pinned_bytes(real, digest)
+    if not data:
+        return False
+    text = data.decode("utf-8", "replace")
+    if kind != "shell":
+        # the shim sets __file__, sys.argv[0] and sys.path[0], but spawn / forkserver children
+        # re-run __main__ from the original path, where the seal protects nothing
+        return _SEAL_PY_SELF_REF_RE.search(text) is None
+    if _SEAL_SELF_REF_RE.search(text):
+        return False
+    return all(m.group(1).startswith("/") for m in _SEAL_SOURCE_RE.finditer(text))
+
+
+def seal_plan(command: str, cwd: str, pin: ScriptPin) -> SealPlan | None:
+    """How to run `command` from a sealed copy of its script, or None (detect-only).
+
+    Eligible only when ALL hold:
+    - `command` is one simple command of literal words (_seal_words): no expansion, operator,
+      redirect, compound form, assignment, wrapper or heredoc;
+    - its shape is `./x.sh` / `/abs/x.sh` with a `#!` line naming bash, sh, python or python3
+      (directly or as `/usr/bin/env NAME`) with at most one reproducible option (`-e`, `-eu`,
+      `-x`... for a shell, none for python); or `bash|sh SCRIPT args...`; or
+      `python|python3 SCRIPT args...` with no interpreter option. The interpreter is resolved
+      like the spawned shell resolves it and must be in a trusted dir (issue #157);
+    - SCRIPT is a plain file whose realpath is in the pin's path map with a digest, and the map
+      holds nothing else but the interpreter itself (and link records): no sibling, sourced
+      or module file (the folder pin lists only the script), no dir or tree pin;
+    - a shell script's text has no self-location: `$0`, `${0`, BASH_SOURCE, BASH_ARGV0,
+      dirname, readlink, realpath, /proc/self, /dev/fd, or a `source` / `.` of a path that is
+      not absolute. A python script's text must not mention multiprocessing, forkserver,
+      runpy or __file__ (spawned children re-run __main__ from the original path);
+    - the shebang and those self-references are parsed from bytes that hash to the pinned
+      digest, never from a re-read of the path.
+    `pin` is the verified pin of the run (only its path map is read). Blocking.
+    """
+    words = _seal_words(command)
+    shape = _seal_shape(words, cwd, pin.paths) if words else None
+    if shape is None:
+        return None
+    interp, option, kind, operand, args = shape
+    real = os.path.realpath(os.path.join(cwd, operand))
+    digest = pin.paths.get(real)
+    if digest is None or digest in _UNHASHED or digest == _OVER_BUDGET:
+        return None
+    allowed = {real, os.path.realpath(interp)}
+    if any(p not in allowed and not p.startswith(LINK_PREFIX) for p in pin.paths):
+        return None
+    if not _seal_script_text(real, kind, digest):
+        return None
+    prefix = (interp, option) if option else (interp,)
+    return SealPlan(
+        kind=kind,
+        argv_prefix=prefix,
+        script_path=os.path.normpath(os.path.join(cwd, operand)),
+        real_path=real,
+        sha256=digest,
+        args=tuple(args),
+    )
 
 
 # Heads that change the environment or how the next word resolves to a file (issue #153):
