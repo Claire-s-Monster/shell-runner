@@ -246,8 +246,16 @@ T1_AUTO_LOG: list[Rule] = [
         Tier.AUTO_LOG,
         "fs-read",
     ),
+    # df long options are an explicit read-only allowlist: --files0-from=FILE reads an
+    # arbitrary file and --sync writes, so neither may match.
     Rule(
-        r"^df(\s+(?:-[a-zA-Z]+|--[a-zA-Z][a-zA-Z-]*(?:=(?:[A-Za-z0-9_,.-]|<n>)+)?|<n>"
+        r"^df(\s+(?:-[a-zA-Z]+"
+        r"|--(?:all|human-readable|si|inodes|local|no-sync|portability|print-type"
+        r"|total|help|version)"
+        r"|--output(?:=(?:[a-z,]|<n>)+)?"
+        r"|--(?:type|exclude-type)=(?:[A-Za-z0-9_.-]|<n>)+"
+        r"|--block-size=(?:[A-Za-z0-9]+|<n>[A-Za-z]*)"
+        r"|<n>"
         rf"|{_RO_PATH}))*{_FD_DUP}$",
         Tier.AUTO_LOG,
         "fs-read",

@@ -42,6 +42,8 @@ def test_df_is_t1(raw):
         "df $(echo /tmp)",
         "df `echo /tmp`",
         "df -h < /tmp/in",
+        "df --files0-from=/home/memento/list",
+        "df --sync -h",
     ],
 )
 def test_df_with_redirection_or_chaining_is_not_t1(raw):
