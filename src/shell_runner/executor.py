@@ -657,12 +657,67 @@ def private_group(uid: int, gid: int) -> bool:
         return False
 
 
+_OVERFLOW_UID_FILE = "/proc/sys/kernel/overflowuid"
+_DEFAULT_OVERFLOW_UID = 65534
+
+
+# An overflow-uid owner is trusted only below these prefixes (and on a read-only mount): the
+# mount is read-only per namespace, so a real host user the namespace cannot map might still
+# write the dir from outside it. On a sane system host non-root users own nothing under these
+# prefixes, so there the unmapped owner is root.
+_SYSTEM_PREFIXES = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/opt")
+
+
+def _under_system_prefix(path: Path | str) -> bool:
+    """Whether the realpath of `path` is a system prefix or below one. `/` counts too: every
+    chain ends there, and it holds nothing but the prefixes themselves."""
+    real = os.path.realpath(str(path))
+    return real == "/" or any(real == p or real.startswith(p + "/") for p in _SYSTEM_PREFIXES)
+
+
+def _overflow_uid() -> int:
+    """The uid the kernel shows for files whose owner is unmapped in this user namespace.
+    Read on every call (cheap), so a changed setting is never stale."""
+    try:
+        with open(_OVERFLOW_UID_FILE) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return _DEFAULT_OVERFLOW_UID
+
+
+def _statvfs_flags(path: str) -> int:
+    return os.statvfs(path).f_flag
+
+
+def _read_only_mount(path: str) -> bool:
+    try:
+        return bool(_statvfs_flags(path) & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def _system_owner_ok(path: Path | str, st: os.stat_result) -> bool:
+    """Whether `path` is owned by root. Under PrivateUsers=yes root shows as the overflow uid;
+    that counts only on a read-only mount (ProtectSystem=strict) AND below a system prefix:
+    the mount is read-only per namespace, and an unmapped owner may be a real host user who
+    can write the dir from outside it. If the server itself runs as the overflow uid, an
+    overflow owner is indistinguishable from the server and is never trusted."""
+    if st.st_uid == 0:
+        return True
+    overflow = _overflow_uid()
+    if st.st_uid != overflow or os.geteuid() == overflow:
+        return False
+    return _read_only_mount(str(path)) and _under_system_prefix(path)
+
+
 def unsafe_dir_reason(part: Path | str, st: os.stat_result) -> str | None:
     """Why dir `part` (a trusted PATH dir or one of its parents, with stat result `st`) makes
     executables below it replaceable by others (issue #157), else None."""
     if st.st_mode & stat.S_IWOTH:
         return f"{part} is world-writable, so anyone could replace executables there"
-    if st.st_uid not in (0, os.geteuid()):
+    euid = os.geteuid()
+    unmapped_server = st.st_uid == euid and euid == _overflow_uid()  # not provably the server
+    if (st.st_uid != euid or unmapped_server) and not _system_owner_ok(part, st):
         return f"{part} is owned by uid {st.st_uid}, neither root nor the server's user"
     if st.st_mode & stat.S_IWGRP and not private_group(st.st_uid, st.st_gid):
         return f"{part} is group-writable by a group other than its owner's private group"
@@ -694,7 +749,11 @@ def _root_owned_chain(real: str) -> bool:
             st = _stat_path(path)
         except OSError:
             return False
-        if st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or has_extended_acl(path):
+        if (
+            not _system_owner_ok(path, st)
+            or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or has_extended_acl(path)
+        ):
             return False
         parent = os.path.dirname(path)
         if parent == path:
