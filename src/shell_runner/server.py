@@ -657,6 +657,12 @@ def _gc_script_store() -> None:
         logger.info("script store: removed %d unreferenced file(s)", removed)
 
 
+# An entry kept past its revocation because a run was still using it is collected when the last
+# such run ends. Detached (systemd) units never run from a store entry: execute_detached takes
+# no seal, so they execute the original script path and need no hold.
+script_store.set_idle_hook(_gc_script_store)
+
+
 async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> ScriptApprovalRule:
     """Validate an approve_script decision and build its rule (issue #153).
 

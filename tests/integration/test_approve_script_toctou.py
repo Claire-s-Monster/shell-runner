@@ -16,8 +16,11 @@ import hashlib
 import json
 import logging
 import os
+import select
+import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -95,7 +98,8 @@ def _swap_at_spawn(monkeypatch: pytest.MonkeyPatch, action: Any) -> list[int]:
     real = executor._build_env
 
     def hooked(passthrough: Any) -> Any:
-        if sys._getframe(1).f_code.co_name in ("execute", "execute_background") and not fired:
+        caller = sys._getframe(1).f_code.co_name
+        if caller in ("_execute", "_execute_background") and not fired:
             fired.append(1)
             action()
         return real(passthrough)
@@ -1081,6 +1085,7 @@ def test_a_store_entry_rewritten_after_the_check_does_not_change_the_shell_run(
     plan, pin = _plan_for("bash ./job.sh", tmp_path)
     executor.store_script(plan)
     fired = _after_copy(monkeypatch, lambda: _tamper(plan, f"touch {marker}\necho rewritten\n"))
+    keep = script_store.hold(plan.store_path)  # no rule here: the run's end would collect it
 
     result = executor.execute(
         command="bash ./job.sh", cwd=str(tmp_path), seal=plan, pin_guard=_guard_of(pin)
@@ -1088,6 +1093,7 @@ def test_a_store_entry_rewritten_after_the_check_does_not_change_the_shell_run(
 
     assert fired
     assert Path(plan.store_path).read_text() == f"touch {marker}\necho rewritten\n"
+    keep.release()
     assert result.sealed
     assert (result.exit_code, result.stdout.strip()) == (0, "original"), result
     assert not marker.exists(), "the rewritten store entry ran"
@@ -1102,6 +1108,7 @@ def test_a_store_entry_rewritten_after_the_check_does_not_change_the_python_main
     executor.store_script(plan)
     rewritten = f"open({str(marker)!r}, 'w').close()\nprint('rewritten')\n"
     fired = _after_copy(monkeypatch, lambda: _tamper(plan, rewritten))
+    keep = script_store.hold(plan.store_path)  # no rule here: the run's end would collect it
 
     result = executor.execute(
         command="python3 -I p.py", cwd=str(tmp_path), seal=plan, pin_guard=_always
@@ -1109,6 +1116,7 @@ def test_a_store_entry_rewritten_after_the_check_does_not_change_the_python_main
 
     assert fired
     assert Path(plan.store_path).read_text() == rewritten
+    keep.release()
     assert result.sealed
     assert (result.exit_code, result.stdout.strip()) == (0, "approved"), result
     assert not marker.exists(), "the rewritten store entry ran"
@@ -1606,3 +1614,190 @@ def test_approval_fails_when_the_store_cannot_be_written(
     assert resp.status_code == 400, resp.text
     assert "script store" in resp.json()["detail"]
     assert client.post("/script_approvals", json={}).json()["approvals"] == []
+
+
+# --- a store entry a running job executes from survives the GC (PR #173 review) ----------
+
+_GATED_SCRIPT = """\
+import multiprocessing as mp
+import sys
+
+
+def work(q):
+    q.put("approved")
+
+
+if __name__ == "__main__":
+    with open(sys.argv[1], "w") as f:  # blocks until the test reads: the run is in progress
+        f.write("x")
+    open(sys.argv[2]).read()  # blocks until the test lets it go on
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    p = ctx.Process(target=work, args=(q,))
+    p.start()
+    print(q.get(timeout=60))
+    p.join()
+"""
+
+
+class _GatedRun:
+    """An inline sealed run of a spawn-multiprocessing script that waits at a gate."""
+
+    def __init__(self, tmp_path: Path, name: str = "run") -> None:
+        ready = str(tmp_path / f"{name}.ready")
+        self.go = str(tmp_path / f"{name}.go")
+        os.mkfifo(ready)
+        os.mkfifo(self.go)
+        self._ready_fd = os.open(ready, os.O_RDONLY | os.O_NONBLOCK)
+        command = f"python3 -I ./gate.py {ready} {self.go}"
+        self.plan, _ = _plan_for(command, tmp_path)
+        self.result: list[executor.ExecutionResult] = []
+        self._thread = threading.Thread(
+            target=lambda: self.result.append(
+                executor.execute(
+                    command=command,
+                    cwd=str(tmp_path),
+                    seal=self.plan,
+                    pin_guard=_always,
+                    timeout_s=120,
+                )
+            )
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+        readable, _, _ = select.select([self._ready_fd], [], [], POLL_DEADLINE_S)
+        assert readable, "the run never reached its gate"
+        os.close(self._ready_fd)
+
+    def finish(self) -> executor.ExecutionResult:
+        with open(self.go, "w"):
+            pass
+        self._thread.join(POLL_DEADLINE_S)
+        assert not self._thread.is_alive()
+        return self.result[0]
+
+
+def test_a_revoked_entry_survives_until_the_running_job_and_its_spawn_child_end(
+    tmp_path: Path,
+) -> None:
+    _script(tmp_path, _GATED_SCRIPT, name="gate.py")
+    run = _GatedRun(tmp_path)
+    store_path = Path(run.plan.store_path)
+    run.start()
+    assert script_store.in_use_count(run.plan.store_path) == 1
+
+    server_module._gc_script_store()  # no active rule references the entry: it is revoked
+
+    assert store_path.exists()
+    result = run.finish()  # the spawn child starts only now, after the revocation
+    assert (result.exit_code, result.stdout.strip()) == (0, "approved"), result
+    assert script_store.in_use_count(run.plan.store_path) == 0
+    assert not store_path.exists()  # collected when the run ended
+
+
+def test_an_entry_in_use_by_two_runs_is_kept_until_both_end(tmp_path: Path) -> None:
+    _script(tmp_path, _GATED_SCRIPT, name="gate.py")
+    first, second = _GatedRun(tmp_path, "a"), _GatedRun(tmp_path, "b")
+    store_path = Path(first.plan.store_path)
+    assert second.plan.store_path == first.plan.store_path  # one script, one shared entry
+    first.start()
+    second.start()
+    assert script_store.in_use_count(first.plan.store_path) == 2
+
+    server_module._gc_script_store()
+    assert first.finish().exit_code == 0
+    assert store_path.exists()  # the second run still reads it
+    assert script_store.in_use_count(first.plan.store_path) == 1
+    assert second.finish().exit_code == 0
+    assert not store_path.exists()
+
+
+def test_a_spawn_failure_releases_the_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _script(tmp_path)
+    plan, _ = _plan_for("bash ./job.sh", tmp_path)
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise OSError(errno.ENOMEM, "no memory")
+
+    monkeypatch.setattr(executor, "_popen_inline", boom)
+    result = executor.execute(
+        command="bash ./job.sh", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
+
+    assert result.exit_code == -2
+    assert script_store.in_use_count(plan.store_path) == 0
+    assert not Path(plan.store_path).exists()
+
+
+def test_a_background_spawn_failure_releases_the_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _script(tmp_path)
+    plan, _ = _plan_for("bash ./job.sh", tmp_path)
+    monkeypatch.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    db, telemetry_id = _job_db(tmp_path, "bash ./job.sh")
+
+    async def boom(*_a: Any, **_k: Any) -> Any:
+        raise OSError(errno.ENOMEM, "no memory")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", boom)
+
+    async def run() -> None:
+        await executor.execute_background(
+            command="bash ./job.sh",
+            cwd=str(tmp_path),
+            telemetry_id=telemetry_id,
+            agent_id=AGENT,
+            persistence=db,
+            seal=plan,
+            pin_guard=_always,
+        )
+
+    with pytest.raises(OSError, match="no memory"):
+        asyncio.run(run())
+    assert script_store.in_use_count(plan.store_path) == 0
+    assert not Path(plan.store_path).exists()
+
+
+def test_a_killed_background_job_releases_the_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "bg.ready"
+    os.mkfifo(ready)
+    _script(tmp_path, f"echo up > {ready}\nexec sleep 600\n")
+    plan, _ = _plan_for("bash ./job.sh", tmp_path)
+    monkeypatch.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    db, telemetry_id = _job_db(tmp_path, "bash ./job.sh")
+
+    async def run() -> None:
+        job_id = await executor.execute_background(
+            command="bash ./job.sh",
+            cwd=str(tmp_path),
+            telemetry_id=telemetry_id,
+            agent_id=AGENT,
+            persistence=db,
+            track_completion=True,
+            seal=plan,
+            pin_guard=_always,
+        )
+        try:
+            fd = os.open(ready, os.O_RDONLY | os.O_NONBLOCK)
+            readable, _, _ = await asyncio.to_thread(select.select, [fd], [], [], POLL_DEADLINE_S)
+            os.close(fd)
+            assert readable
+            assert script_store.in_use_count(plan.store_path) == 1
+            server_module._gc_script_store()  # revoked while it runs: the entry stays
+            assert Path(plan.store_path).exists()
+            job = db.get_job(job_id)
+            assert job is not None
+            os.killpg(job["pid"], signal.SIGKILL)
+            assert await executor.wait_for_job(job_id, POLL_DEADLINE_S)
+        finally:
+            executor.discard_job_tracking(job_id)
+
+    asyncio.run(run())
+    assert script_store.in_use_count(plan.store_path) == 0
+    assert not Path(plan.store_path).exists()

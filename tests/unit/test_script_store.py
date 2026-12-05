@@ -138,6 +138,64 @@ def test_gc_removes_unreferenced_entries_and_keeps_shared_ones(tmp_path: Path) -
     assert not stray.exists()
 
 
+@pytest.fixture
+def idle_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Isolated refcounts; the idle hook records each call."""
+    calls: list[int] = []
+    monkeypatch.setattr(script_store, "_in_use", {})
+    monkeypatch.setattr(script_store, "_idle_hook", lambda: calls.append(1))
+    return calls
+
+
+def test_gc_keeps_an_unreferenced_entry_while_it_is_held(
+    tmp_path: Path, idle_calls: list[int]
+) -> None:
+    store = _store(tmp_path)
+    used = _entry(store, b"used\n")
+    other = _entry(store, b"other\n")
+    held = script_store.hold(str(used))
+
+    assert script_store.collect_garbage(store, set()) == 1
+    assert used.exists()
+    assert not other.exists()
+
+    held.release()
+    assert idle_calls == [1]  # the last holder ended: the hook sweeps
+    assert script_store.collect_garbage(store, set()) == 1
+    assert not used.exists()
+
+
+def test_an_entry_is_idle_only_when_every_holder_released(idle_calls: list[int]) -> None:
+    first = script_store.hold("/s/e.sh")
+    second = script_store.hold("/s/e.sh")
+    assert script_store.in_use_count("/s/e.sh") == 2
+
+    first.release()
+    assert (script_store.in_use_count("/s/e.sh"), idle_calls) == (1, [])
+    second.release()
+    assert (script_store.in_use_count("/s/e.sh"), idle_calls) == (0, [1])
+
+
+def test_releasing_twice_releases_once(idle_calls: list[int]) -> None:
+    first = script_store.hold("/s/e.sh")
+    second = script_store.hold("/s/e.sh")
+    first.release()
+    first.release()
+    assert script_store.in_use_count("/s/e.sh") == 1
+    second.release()
+    assert idle_calls == [1]
+
+
+def test_a_failing_idle_hook_does_not_break_the_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom() -> None:
+        raise RuntimeError("sweep failed")
+
+    monkeypatch.setattr(script_store, "_in_use", {})
+    monkeypatch.setattr(script_store, "_idle_hook", boom)
+    script_store.hold("/s/e.sh").release()
+    assert script_store.in_use_count("/s/e.sh") == 0
+
+
 def test_gc_spares_a_fresh_temporary_file_and_removes_a_stale_one(tmp_path: Path) -> None:
     store = Path(_store(tmp_path))
     store.mkdir(parents=True)

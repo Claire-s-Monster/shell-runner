@@ -1212,6 +1212,40 @@ def execute(
     seal: SealPlan | None = None,
     on_pin_trip: Callable[[], None] | None = None,
 ) -> ExecutionResult:
+    """Run command (see _execute); a stored-copy run holds its store entry until it ends, so
+    the store GC cannot delete what the running interpreter and its children still read."""
+    entry_hold = script_store.hold(seal.store_path) if seal is not None else None
+    try:
+        return _execute(
+            command=command,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            env_passthrough=env_passthrough,
+            truncate_threshold=truncate_threshold,
+            overflow_dir=overflow_dir,
+            pin_guard=pin_guard,
+            epoch_guard=epoch_guard,
+            seal=seal,
+            on_pin_trip=on_pin_trip,
+        )
+    finally:
+        if entry_hold is not None:
+            entry_hold.release()
+
+
+def _execute(
+    *,
+    command: str,
+    cwd: str,
+    timeout_s: int,
+    env_passthrough: list[str] | None,
+    truncate_threshold: int,
+    overflow_dir: str,
+    pin_guard: Callable[[], bool] | None,
+    epoch_guard: Callable[[], bool] | None,
+    seal: SealPlan | None,
+    on_pin_trip: Callable[[], None] | None,
+) -> ExecutionResult:
     """Run command via /bin/bash with cwd jail, env stripping, timeout, output truncation.
 
     pin_guard (approve_script runs): called right after the spawn and again once the command
@@ -1698,6 +1732,48 @@ async def execute_background(
     seal: SealPlan | None = None,
     on_pin_trip: Callable[[], None] | None = None,
 ) -> str:
+    """Spawn command in background (see _execute_background). A stored-copy job holds its
+    store entry until its process ends (the watcher releases it); a failure before that
+    releases it here, so the store GC never deletes an entry a running job still reads."""
+    entry_hold = script_store.hold(seal.store_path) if seal is not None else None
+    try:
+        return await _execute_background(
+            command=command,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            telemetry_id=telemetry_id,
+            agent_id=agent_id,
+            persistence=persistence,
+            env_passthrough=env_passthrough,
+            track_completion=track_completion,
+            pin_guard=pin_guard,
+            epoch_guard=epoch_guard,
+            seal=seal,
+            on_pin_trip=on_pin_trip,
+            entry_hold=entry_hold,
+        )
+    except BaseException:
+        if entry_hold is not None:
+            entry_hold.release()
+        raise
+
+
+async def _execute_background(
+    *,
+    command: str,
+    cwd: str,
+    timeout_s: int,
+    telemetry_id: str,
+    agent_id: str,
+    persistence: Persistence,
+    env_passthrough: list[str] | None,
+    track_completion: bool,
+    pin_guard: Callable[[], bool] | None,
+    epoch_guard: Callable[[], bool] | None,
+    seal: SealPlan | None,
+    on_pin_trip: Callable[[], None] | None,
+    entry_hold: script_store.EntryHold | None,
+) -> str:
     """Spawn command in background, persist a jobs row, return job_id immediately.
 
     pin_guard (approve_script runs): checked right after the spawn (False kills the job) and
@@ -1960,6 +2036,13 @@ async def execute_background(
                     job_id,
                     telemetry_id,
                 )
+            if entry_hold is not None:
+                # the process has ended: its store entry may now be collected (before event.set
+                # so a waiter that sees the job finished also sees the sweep done)
+                if closing:
+                    entry_hold.release()
+                else:
+                    await asyncio.shield(asyncio.to_thread(entry_hold.release))
             event = _job_completion.get(job_id)
             if event is not None:
                 event.set()
@@ -1971,6 +2054,9 @@ async def execute_background(
     task = asyncio.create_task(_watch(), name=f"bg-watch-{job_id}")
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
+    if entry_hold is not None:
+        # a watcher cancelled before it ever ran never reaches its finally; release is idempotent
+        task.add_done_callback(lambda _t: entry_hold.release())
 
     return job_id
 
