@@ -246,7 +246,12 @@ T1_AUTO_LOG: list[Rule] = [
         Tier.AUTO_LOG,
         "fs-read",
     ),
-    Rule(rf"^df(\s+-[a-zA-Z]+)*(\s+{_RO_PATH})*{_FD_DUP}$", Tier.AUTO_LOG, "fs-read"),
+    Rule(
+        r"^df(\s+(?:-[a-zA-Z]+|--[a-zA-Z][a-zA-Z-]*(?:=(?:[A-Za-z0-9_,.-]|<n>)+)?|<n>"
+        rf"|{_RO_PATH}))*{_FD_DUP}$",
+        Tier.AUTO_LOG,
+        "fs-read",
+    ),
     # diff/cmp: recursion (-r / --recursive) would walk a whole tree, so it is excluded.
     Rule(
         r"^(?:diff|cmp)(?!.*\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$))"
