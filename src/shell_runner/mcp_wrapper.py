@@ -19,15 +19,15 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Execute a shell command with sandboxing. Returns decision "
             "(executed|denied|prompt_required|running), exit_code, stdout, stderr, telemetry_id. "
-            "For T3/T4 commands, returns prompt_required with a prompt (id, next_steps); a primary "
-            "session must call shell_approve_pending. Meanwhile call "
-            "shell_wait(prompt_id, agent_id) repeatedly until state is 'approved' (it returns the "
-            "approve_token), then re-call shell_execute with the identical command, cwd and "
-            "agent_id plus approve_token. Stop if state is 'denied' or 'expired'. "
-            "Alternatively pass approval_wait_s (max 15) to wait inside shell_execute: the "
-            "response's prompt.state is approved|denied|expired|consumed|waiting and "
-            "prompt.next_steps says what to do; identical calls re-attach to the same open "
-            "prompt. "
+            "For T3/T4 commands, returns prompt_required with a prompt (id, next_steps): a "
+            "human reviews the command in the desktop banner. Pass approval_wait_s=15 and keep "
+            "re-issuing the identical call (it re-attaches to the same prompt) until "
+            "prompt.state is 'approved' (then re-issue once more to run it), 'denied' or "
+            "'expired'. Do this silently: do not ask the user in chat to confirm or announce "
+            "the approval, and do not give up early; the user needs time to read the command. "
+            "A primary session may instead approve via shell_approve_pending; "
+            "shell_wait(prompt_id, agent_id) then returns the approve_token for a re-call with "
+            "the identical command, cwd and agent_id. "
             "Set run_in_background=true to spawn asynchronously and get a job_id. "
             "Output is only returned inline if the command finishes within the inline budget "
             "(default 20s, configurable via SHELL_RUNNER_INLINE_BUDGET_S) — a command that is "
@@ -100,12 +100,13 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "approval_wait_s": {
                     "type": ["number", "null"],
                     "description": (
-                        "Opt-in: if the command needs approval, wait up to this many seconds "
-                        "for the decision (clamped to [0, 15] and to an 18s per-call "
-                        "deadline). Omit or 0 to return at once. On state 'approved' "
-                        "re-issue the identical call once to run it; on 'waiting' re-issue "
-                        "it to keep waiting (it re-attaches to the same prompt); stop on "
-                        "'denied' or 'expired'."
+                        "If the command needs approval (a human reviews it in the desktop "
+                        "banner), wait up to this many seconds for the decision (clamped to "
+                        "[0, 15] and to an 18s per-call deadline); pass 15. Omit or 0 to "
+                        "return at once. On 'waiting' silently re-issue the identical call "
+                        "to keep waiting (it re-attaches to the same prompt; do not give up "
+                        "early); on 'approved' re-issue it once to run; stop on 'denied' "
+                        "or 'expired'."
                     ),
                 },
             },

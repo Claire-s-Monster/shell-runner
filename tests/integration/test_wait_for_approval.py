@@ -143,6 +143,31 @@ def test_prompt_required_carries_next_steps(client: TestClient, tmp_path: Path) 
     assert "shell_approve_pending" in prompt["next_steps"]
 
 
+def test_prompt_required_next_steps_say_wait_for_the_banner(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """Issue #176: agents re-issue the identical call with approval_wait_s, silently."""
+    resp = client.post(
+        "/execute", json={"command": COMMAND, "cwd": str(tmp_path), "agent_id": AGENT}
+    )
+    steps = resp.json()["prompt"]["next_steps"]
+    assert "approval_wait_s=15" in steps
+    assert "Re-issue the identical shell_execute call" in steps
+    assert "desktop banner" in steps
+    assert "silently" in steps
+    assert "do not give up early" in steps
+
+
+def test_waiting_next_steps_say_keep_waiting_silently(client: TestClient, tmp_path: Path) -> None:
+    prompt = _execute(client, tmp_path, approval_wait_s=0.05)["prompt"]
+    assert prompt["state"] == "waiting"
+    steps = prompt["next_steps"]
+    assert "Re-issue the identical call" in steps
+    assert "desktop banner" in steps
+    assert "silently" in steps
+    assert "shell_approve_pending" in steps
+
+
 def test_full_flow_wait_returns_token_and_execute_succeeds(
     client: TestClient, tmp_path: Path
 ) -> None:

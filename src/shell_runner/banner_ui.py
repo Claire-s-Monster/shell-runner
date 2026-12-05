@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import ctypes.util
 import functools
+import os
 import signal
 import threading
 import time
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from shell_runner import banner
+from shell_runner import banner, banner_glow, glow
 from shell_runner.notifier import (
     DEFAULT_INTERVAL_S,
     DEFAULT_PENDING_URL,
@@ -116,6 +117,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--interval", type=_positive_interval, default=DEFAULT_INTERVAL_S, help="poll seconds"
+    )
+    parser.add_argument(
+        "--no-glow",
+        action="store_true",
+        help=f"no screen-edge glow while prompts are pending (or {glow.ENV_ENABLED}=0)",
     )
     return parser.parse_args(argv)
 
@@ -293,6 +299,9 @@ class _Banner:
         self.dialog_id = ""
         self.dialog_confirm: Any = None
         self.dialog_note: Any = None
+        self.glow: banner_glow.EdgeGlow | None = None
+        if glow.glow_enabled(os.environ, args.no_glow):
+            self.glow = banner_glow.EdgeGlow(glib, gtk, gdk, glow.glow_color(os.environ))
         self.loop = glib.MainLoop()
         self._build_window()
 
@@ -639,6 +648,7 @@ class _Banner:
             self.loop.run()
         finally:
             self.stop.set()
+            self._sync_glow(None)
             if self.shown and self.xid:  # release the reserved space before the slow join
                 try:
                     clear_strut(self.xid)
@@ -681,6 +691,7 @@ class _Banner:
         view = self.view
         if view is None:
             return
+        self._sync_glow(view)
         ids = {row.id for row in view.slots if row is not None}
         self.notes = {key: note for key, note in self.notes.items() if key in ids}
         self._sync_dialog(ids, view)
@@ -710,6 +721,15 @@ class _Banner:
             # Shrink as well as grow: drop the size left from the taller content.
             self.window.resize(self.geo[1], 1)
         self.shown_slots = shown
+
+    def _sync_glow(self, view: banner.BannerView | None) -> None:
+        """Glow along the screen edges while a prompt is pending (issue #176)."""
+        if self.glow is None:
+            return
+        try:
+            self.glow.set_active(glow.glow_visible(view))
+        except Exception as exc:  # cosmetic: never let the glow break a render
+            banner.log(f"edge glow failed: {type(exc).__name__}: {exc}")
 
     def _render_slot(
         self, slot: _Slot, row: banner.BannerRow | None, view: banner.BannerView
@@ -782,6 +802,8 @@ class _Banner:
 
     def _on_monitors_changed(self, *_args: Any) -> None:
         """Re-place the banner and rewrite its strut when the monitor layout changes."""
+        if self.glow is not None:
+            self.glow.rebuild()  # the glow catches and logs its own failures
         if not self.shown:
             return
         try:

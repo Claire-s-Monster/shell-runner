@@ -1154,12 +1154,7 @@ async def _reprompt_script_changed(
                     "executed. Review the script and approve again via shell_approve_pending"
                 )
             ),
-            next_steps=(
-                f"A primary session must approve prompt {prompt_id} via shell_approve_pending. "
-                f"Meanwhile call shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') "
-                "until state is 'approved', then re-run shell_execute with the identical "
-                "command, cwd and agent_id plus approve_token."
-            ),
+            next_steps=_prompt_next_steps(prompt_id),
             detach=req.detach,
         ),
     )
@@ -2203,13 +2198,7 @@ async def _execute_classified(
         category=cls.matched_rule.category if cls.matched_rule else None,
         tier=int(cls.tier),
         why=why,
-        next_steps=(
-            f"A primary session must approve prompt {prompt_id} via shell_approve_pending. "
-            f"Meanwhile call shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') "
-            "repeatedly until state is 'approved', then re-run shell_execute with the "
-            "identical command, cwd and agent_id plus approve_token. "
-            "Stop if state is 'denied' or 'expired'." + detach_rerun
-        ),
+        next_steps=_prompt_next_steps(prompt_id, detach_rerun),
         detach=req.detach,
         reattached=reattached,
     )
@@ -3092,6 +3081,11 @@ _EXECUTE_PROMPT_STATES: dict[str, ExecutePromptState] = {
 }
 
 
+_SILENT_WAIT = (
+    "Do this silently: do not ask the user in chat to confirm or announce the approval, "
+    "and do not give up early; the user needs time to read the command."
+)
+
 # next_steps after an approval wait. A wait never yields an approve_token and does not
 # need shell_wait: the caller re-issues the identical call.
 _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
@@ -3106,11 +3100,28 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
         "a new approval."
     ),
     "waiting": (
-        "No decision yet on prompt {id}. Re-issue the identical call (same command, cwd, "
-        "agent_id, detach, approval_wait_s) to keep waiting; it re-attaches to prompt {id}. "
-        "Stop if state is 'denied' or 'expired'."
+        "No decision yet on prompt {id}; a human is reviewing it in the desktop banner. "
+        "Re-issue the identical call (same command, cwd, agent_id, detach, approval_wait_s) "
+        "to keep waiting; it re-attaches to prompt {id}. Keep re-issuing it until state is "
+        "'approved' (then re-issue once more to run it), 'denied' or 'expired'. "
+        + _SILENT_WAIT
+        + " A primary session may instead approve it via shell_approve_pending."
     ),
 }
+
+
+def _prompt_next_steps(prompt_id: str, detach_rerun: str = "") -> str:
+    """next_steps of a fresh prompt_required response (issue #176): wait for the banner."""
+    return (
+        f"Prompt {prompt_id} needs approval; a human reviews it in the desktop banner. "
+        "Re-issue the identical shell_execute call (same command, cwd, agent_id, detach) "
+        f"with approval_wait_s=15; it re-attaches to prompt {prompt_id}. Keep re-issuing it "
+        "until state is 'approved' (then re-issue once more to run it), 'denied' or "
+        f"'expired'. {_SILENT_WAIT} A primary session may instead approve prompt "
+        f"{prompt_id} via shell_approve_pending; then shell_wait(prompt_id='{prompt_id}', "
+        "agent_id='<your agent_id>') returns the approve_token for a re-run with the "
+        "identical command, cwd and agent_id." + detach_rerun
+    )
 
 
 def _approval_wait_budget(requested_s: float, elapsed_s: float) -> float:
