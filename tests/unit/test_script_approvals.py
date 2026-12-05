@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from shell_runner import executor, rules, script_pin
+from shell_runner import executor, rules, script_pin, script_store
 from shell_runner import server as srv
 from shell_runner.classifier import ApprovalRuleMatch, classify
 from shell_runner.models import ExecuteRequest, ExecuteResponse
@@ -1334,12 +1334,126 @@ def test_the_dispatch_plans_a_seal_only_for_a_script_run(
     assert plan.real_path == str(script.resolve())
     assert ctx.script_paths is not None
     assert plan.sha256 == ctx.script_paths[str(script.resolve())]
+    store = script_store.store_dir_for(srv.db.db_path)
+    assert plan.store_path == f"{store}/{plan.sha256}.sh"
     no_pin = dataclasses.replace(ctx, script_stats=None)
     assert srv._seal_plan_for(SCRIPT_CMD, str(tmp_path), no_pin) is None
     assert srv._seal_plan_for("bash ./x.sh $HOME", str(tmp_path), ctx) is None
 
-    def boom(*_args: Any) -> Any:
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("parser bug")
 
     monkeypatch.setattr(script_pin, "seal_plan", boom)
     assert srv._seal_plan_for(SCRIPT_CMD, str(tmp_path), ctx) is None  # detect-only, not a failure
+
+
+# --- the script store: written at approval, garbage-collected on revocation (#158 / #160) ---
+
+
+def _entries(db: Persistence) -> list[str]:
+    store = Path(script_store.store_dir_for(db.db_path))
+    return sorted(p.name for p in store.iterdir()) if store.exists() else []
+
+
+def _script_in(directory: Path, text: str) -> Path:
+    directory.mkdir()
+    path = directory / "x.sh"
+    path.write_text(text)
+    return path
+
+
+def _revoke(client: TestClient, rule_id: int) -> None:
+    resp = client.post(
+        "/script_approvals/revoke", json={"id": rule_id, "approver_agent_id": "primary"}
+    )
+    assert resp.status_code == 200, resp.text
+
+
+def test_approval_writes_the_copy_and_a_store_failure_refuses_it(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    real_write = script_store.write_entry
+
+    def unwritable(*_args: Any) -> None:
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(script_store, "write_entry", unwritable)
+    resp = _decide(client, prompt["id"])
+    assert resp.status_code == 400, resp.text
+    assert "could not be written to the script store" in resp.json()["detail"]
+    assert _active(db) == []
+    assert _entries(db) == []
+
+    monkeypatch.setattr(script_store, "write_entry", real_write)
+    assert _decide(client, prompt["id"]).status_code == 200  # the prompt is still pending
+    digest = json.loads(_active(db)[0]["script_paths"])[str(script.resolve())]
+    assert _entries(db) == [f"{digest}.sh"]
+
+
+def test_revoking_rules_removes_copies_no_other_rule_shares(
+    client: TestClient, db: Persistence, tmp_path: Path
+) -> None:
+    _script_in(tmp_path / "one", "echo same\n")
+    _script_in(tmp_path / "two", "echo same\n")  # same bytes: one shared entry
+    _script_in(tmp_path / "three", "echo other\n")
+    ids = {
+        name: _approve_script(client, SCRIPT_CMD, tmp_path / name)["script_approval_id"]
+        for name in ("one", "two", "three")
+    }
+    assert len(_entries(db)) == 2
+
+    _revoke(client, ids["one"])
+    assert len(_entries(db)) == 2  # still pinned by rule "two"
+    _revoke(client, ids["three"])
+    assert len(_entries(db)) == 1
+    _revoke(client, ids["two"])
+    assert _entries(db) == []
+
+
+def test_a_pin_trip_or_a_deny_garbage_collects_the_copy(
+    client: TestClient, db: Persistence, tmp_path: Path
+) -> None:
+    script = _script_in(tmp_path / "tripped", "echo a\n")
+    approved = _approve_and_use_once(client, SCRIPT_CMD, script.parent)
+    _script_in(tmp_path / "denied", "echo b\n")
+    prompt = _execute(client, SCRIPT_CMD, tmp_path / "denied")["prompt"]
+    assert _decide(client, prompt["id"]).status_code == 200
+    assert len(_entries(db)) == 2
+
+    srv._revoke_on_pin_trip(_pin_ctx(script.parent, rule_id=approved["script_approval_id"]))
+    assert len(_entries(db)) == 1
+    assert _decide(client, prompt["id"], "deny").status_code == 200
+    assert _entries(db) == []
+
+
+def test_startup_gc_removes_unreferenced_copies_and_stale_files(
+    client: TestClient, db: Persistence, script: Path, tmp_path: Path
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+    [kept] = _entries(db)
+    store = Path(script_store.store_dir_for(db.db_path))
+    (store / f"{'0' * 64}.sh").write_text("orphan\n")
+    srv._gc_script_store()  # what the lifespan runs at startup
+    assert _entries(db) == [kept]
+
+
+def test_gc_deletes_nothing_when_the_rules_cannot_be_read(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _approve_script(client, SCRIPT_CMD, tmp_path)
+
+    def locked(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "list_script_approvals", locked)
+    srv._gc_script_store()
+    assert len(_entries(db)) == 1

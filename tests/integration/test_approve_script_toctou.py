@@ -12,10 +12,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import errno
-import fcntl
+import hashlib
 import json
 import logging
-import mmap
 import os
 import subprocess
 import sys
@@ -28,7 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import shell_runner.server as server_module
-from shell_runner import executor, script_pin
+from shell_runner import executor, script_pin, script_store
 from shell_runner.classifier import ApprovalRuleMatch, Tier
 from shell_runner.persistence import Persistence
 from shell_runner.server import _DispatchContext, _epoch_guard, _pin_guard, app
@@ -729,18 +728,22 @@ def test_a_world_writable_script_or_directory_is_not_approvable(tmp_path: Path) 
     assert script_pin.approval_pin_usable(script_pin.approval_pin("bash ./job.sh", str(shared)))
 
 
-# --- a sealed copy of the verified script (issues #158, #160) -----------------------------
+# --- the stored copy of the verified script (issues #158, #160) ---------------------------
 #
-# The eligible shapes run from a sealed memfd instead of letting the interpreter reopen the
-# file by path. The swaps below are injected deterministically through hooks (never a race).
+# The eligible shapes run from the script store instead of letting the interpreter open the
+# original by path. The swaps below are injected deterministically through hooks (never a race).
+
+
+def _store_of(cwd: Path) -> str:
+    return str(cwd / script_store.STORE_DIRNAME)
 
 
 def _plan_for(command: str, cwd: Path) -> tuple[executor.SealPlan, script_pin.ScriptPin]:
     pin = script_pin.approval_pin(command, str(cwd))
     assert pin is not None
     assert script_pin.approval_pin_usable(pin)
-    plan = script_pin.seal_plan(command, str(cwd), pin)
-    assert plan is not None, f"{command!r} should be sealable"
+    plan = script_pin.seal_plan(command, str(cwd), pin, store_dir=_store_of(cwd))
+    assert plan is not None, f"{command!r} should run from the store"
     return plan, pin
 
 
@@ -749,17 +752,16 @@ def _guard_of(pin: script_pin.ScriptPin) -> Callable[[], bool]:
 
 
 def _after_seal(monkeypatch: pytest.MonkeyPatch, action: Callable[[], None]) -> list[int]:
-    """Run `action` once, right after the verified copy was sealed and before the spawn."""
+    """Run `action` once, right after the stored copy was verified and before the spawn."""
     fired: list[int] = []
-    real = executor.seal_script
+    real = executor.prepare_store_entry
 
-    def hooked(plan: executor.SealPlan) -> int:
-        fd = real(plan)
+    def hooked(plan: executor.SealPlan) -> None:
+        real(plan)
         fired.append(1)
         action()
-        return fd
 
-    monkeypatch.setattr(executor, "seal_script", hooked)
+    monkeypatch.setattr(executor, "prepare_store_entry", hooked)
     return fired
 
 
@@ -861,51 +863,7 @@ def test_a_failing_trip_handler_still_fails_the_run_closed(tmp_path: Path) -> No
     assert result.stdout == ""
 
 
-def _write_attempts(fd: int) -> list[Callable[[], object]]:
-    path = f"/proc/self/fd/{fd}"
-
-    def through_a_reopen() -> None:
-        reopened = os.open(path, os.O_WRONLY)  # may open; the write must still fail
-        try:
-            os.write(reopened, b"x")
-        finally:
-            os.close(reopened)
-
-    def truncate_through_a_reopen() -> None:
-        reopened = os.open(path, os.O_RDWR)
-        try:
-            os.ftruncate(reopened, 0)
-        finally:
-            os.close(reopened)
-
-    return [
-        lambda: os.write(fd, b"x"),
-        lambda: os.pwrite(fd, b"x", 0),
-        lambda: os.ftruncate(fd, 0),
-        lambda: os.ftruncate(fd, 1 << 20),
-        through_a_reopen,
-        truncate_through_a_reopen,
-        lambda: mmap.mmap(fd, 1, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE),
-        lambda: fcntl.fcntl(fd, executor._F_ADD_SEALS, 0x10),  # F_SEAL_FUTURE_WRITE: sealed shut
-    ]
-
-
-def test_the_sealed_copy_cannot_be_modified_by_the_server_uid(tmp_path: Path) -> None:
-    _script(tmp_path)
-    plan, _ = _plan_for("bash ./job.sh", tmp_path)
-    fd = executor.seal_script(plan)
-    try:
-        for attempt in _write_attempts(fd):
-            with pytest.raises(OSError) as err:  # noqa: PT011
-                attempt()
-            assert err.value.errno in (errno.EPERM, errno.EACCES)
-        # reading it, even through a fresh open, still works and shows the verified bytes
-        assert Path(f"/proc/self/fd/{fd}").read_bytes() == b"echo original\n"
-    finally:
-        os.close(fd)
-
-
-def test_the_seal_is_opened_without_following_a_link(tmp_path: Path) -> None:
+def test_the_original_is_read_without_following_a_link(tmp_path: Path) -> None:
     script = _script(tmp_path)
     plan, _ = _plan_for("bash ./job.sh", tmp_path)
     moved = tmp_path / "moved.sh"
@@ -913,7 +871,7 @@ def test_the_seal_is_opened_without_following_a_link(tmp_path: Path) -> None:
     script.symlink_to(moved)  # the realpath of the plan is now a link to the content
     link_plan = dataclasses.replace(plan, real_path=str(script))
     with pytest.raises(executor.SealMismatchError):
-        executor.seal_script(link_plan)
+        executor.prepare_store_entry(link_plan)  # no entry yet: re-created from the original
 
 
 def test_a_plan_for_another_file_or_a_directory_or_a_missing_file_is_a_mismatch(
@@ -923,41 +881,101 @@ def test_a_plan_for_another_file_or_a_directory_or_a_missing_file_is_a_mismatch(
     plan, _ = _plan_for("bash ./job.sh", tmp_path)
     for real_path in (str(tmp_path), str(tmp_path / "missing.sh")):
         with pytest.raises(executor.SealMismatchError):
-            executor.seal_script(dataclasses.replace(plan, real_path=real_path))
+            executor.prepare_store_entry(dataclasses.replace(plan, real_path=real_path))
     script.write_text("echo other\n")
     with pytest.raises(executor.SealMismatchError):
-        executor.seal_script(plan)
+        executor.prepare_store_entry(plan)
 
 
-def test_the_python_shim_runs_the_script_like_python_script_py(tmp_path: Path) -> None:
+def test_the_python_bootstrap_runs_the_stored_copy_as_main(tmp_path: Path) -> None:
     script = _script(
         tmp_path,
         "import json, sys\n"
-        # __file__ spelled so the text does not mention it (that would make the run detect-only)
-        "print(json.dumps({'file': globals()['__fi' 'le__'], 'argv': sys.argv, 'path0': sys.path[0],\n"
-        "                  'name': __name__, 'shim': '_shim' in globals()}))\n"
+        "print(json.dumps({'file': __file__, 'argv': sys.argv, 'path0': sys.path[0],\n"
+        "                  'name': __name__, 'boot': '_boot' in globals()}))\n"
         "if __name__ == '__main__':\n"
         "    print('ran-as-main')\n",
         name="p.py",
     )
-    plan, _ = _plan_for("python ./p.py a 'b c'", tmp_path)
+    plan, _ = _plan_for("python3 -E -s ./p.py a 'b c'", tmp_path)
     assert plan.kind == "python"
 
-    result = executor.execute(command="python ./p.py a 'b c'", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(command="python3 -E -s ./p.py a 'b c'", cwd=str(tmp_path), seal=plan)
 
     assert result.sealed
     assert result.exit_code == 0, result
     first, second = result.stdout.splitlines()
     seen = json.loads(first)
-    assert seen["file"] == str(script)
-    assert seen["argv"] == [str(script), "a", "b c"]
-    assert seen["path0"] == str(tmp_path.resolve())
+    assert seen["file"] == plan.store_path  # spawn / forkserver children re-run this file
+    assert seen["argv"] == [str(script), "a", "b c"]  # argv[0] stays the original path
+    assert seen["path0"] == str(tmp_path.resolve())  # the original's directory, not the store
     assert seen["name"] == "__main__"
-    assert seen["shim"] is False
+    assert seen["boot"] is False
     assert second == "ran-as-main"
 
 
-def test_the_python_shim_reports_a_traceback_and_the_exit_status(tmp_path: Path) -> None:
+def test_a_python_run_imports_a_sibling_from_the_original_directory(tmp_path: Path) -> None:
+    _script(tmp_path, "import helper\nprint(helper.VALUE)\n", name="p.py")
+    _script(tmp_path, "VALUE = 'from-the-sibling'\n", name="helper.py")
+    plan, pin = _plan_for("python3 -E -s p.py", tmp_path)
+    assert str((tmp_path / "helper.py").resolve()) in pin.paths  # guarded, not stored
+    result = executor.execute(command="python3 -E -s p.py", cwd=str(tmp_path), seal=plan)
+    assert (result.exit_code, result.stdout.strip()) == (0, "from-the-sibling"), result
+    assert result.sealed
+
+
+def test_isolated_python_does_not_put_the_original_directory_on_sys_path(tmp_path: Path) -> None:
+    _script(tmp_path, "import sys\nprint(repr(sys.path[0]))\n", name="p.py")
+    plan, _ = _plan_for("python3 -I p.py", tmp_path)
+    result = executor.execute(command="python3 -I p.py", cwd=str(tmp_path), seal=plan)
+    assert result.exit_code == 0, result
+    assert str(tmp_path.resolve()) not in result.stdout
+
+
+_MP_SCRIPT = """\
+import multiprocessing as mp
+import sys
+
+
+def work(q):
+    q.put("{word}")
+
+
+{extra}
+if __name__ == "__main__":
+    ctx = mp.get_context(sys.argv[1])
+    q = ctx.Queue()
+    p = ctx.Process(target=work, args=(q,))
+    p.start()
+    print(q.get(timeout=60))
+    p.join()
+"""
+
+
+@pytest.mark.parametrize("method", ["spawn", "forkserver"])
+def test_multiprocessing_children_run_the_approved_code_after_the_original_is_swapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    import multiprocessing
+
+    if method not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"no {method} start method here")
+    marker = tmp_path / "swapped-code-ran"
+    script = _script(tmp_path, _MP_SCRIPT.format(word="approved", extra=""), name="mp.py")
+    command = f"python3 -I ./mp.py {method}"
+    plan, _ = _plan_for(command, tmp_path)
+    swapped = _MP_SCRIPT.format(word="swapped", extra=f"open({str(marker)!r}, 'w').close()\n")
+    fired = _after_seal(monkeypatch, lambda: _replace(script, swapped))
+
+    result = executor.execute(command=command, cwd=str(tmp_path), seal=plan, timeout_s=120)
+
+    assert fired
+    assert script.read_text() == swapped  # the original really was swapped before the spawn
+    assert (result.exit_code, result.stdout.strip()) == (0, "approved"), result
+    assert not marker.exists(), "a child re-ran the swapped original"
+
+
+def test_the_python_bootstrap_reports_a_traceback_and_the_exit_status(tmp_path: Path) -> None:
     _script(tmp_path, "import sys\nprint('out')\nsys.exit(7)\n", name="p.py")
     plan, _ = _plan_for("python p.py", tmp_path)
     result = executor.execute(command="python p.py", cwd=str(tmp_path), seal=plan)
@@ -979,15 +997,15 @@ def test_a_sealed_shell_script_sees_its_args_stdin_and_streams(tmp_path: Path) -
     plan, _ = _plan_for("bash ./job.sh a 'b c'", tmp_path)
     spawn = executor._prepare_spawn("bash ./job.sh a 'b c'", plan)
     assert spawn.sealed
-    assert spawn.argv[-3].startswith("/dev/fd/")
+    assert spawn.argv[-3] == f"/dev/fd/{spawn.fd}"  # $0 is the sealed memfd
     try:
         proc = subprocess.run(  # noqa: S603
             spawn.argv,
             input=b"from-stdin\n",
             capture_output=True,
             cwd=tmp_path,
-            pass_fds=spawn.pass_fds,
             check=False,
+            pass_fds=spawn.pass_fds,
         )
     finally:
         spawn.close()
@@ -1006,59 +1024,145 @@ def test_a_sealed_python_script_keeps_stdin_for_itself(tmp_path: Path) -> None:
             input=b"quiet\n",
             capture_output=True,
             cwd=tmp_path,
-            pass_fds=spawn.pass_fds,
             check=False,
+            pass_fds=spawn.pass_fds,
         )
     finally:
         spawn.close()
     assert (proc.returncode, proc.stdout) == (0, b"QUIET\n")
 
 
-def test_the_parent_closes_its_copy_of_the_memfd_after_the_spawn(tmp_path: Path) -> None:
-    _script(tmp_path)
-    plan, _ = _plan_for("bash ./job.sh", tmp_path)
-    before = len(os.listdir("/proc/self/fd"))
-    for _ in range(3):
-        assert executor.execute(command="bash ./job.sh", cwd=str(tmp_path), seal=plan).sealed
-    assert len(os.listdir("/proc/self/fd")) == before
+def _after_copy(monkeypatch: pytest.MonkeyPatch, action: Callable[[], None]) -> list[int]:
+    """Run `action` once, right after the store entry was read into the sealed memfd and
+    re-hashed there, and before the spawn."""
+    fired: list[int] = []
+    real = executor._entry_copy
+
+    def hooked(plan: executor.SealPlan) -> int:
+        fd = real(plan)
+        fired.append(1)
+        action()
+        return fd
+
+    monkeypatch.setattr(executor, "_entry_copy", hooked)
+    return fired
 
 
-@pytest.mark.parametrize("unavailable", ["no-memfd-create", "memfd-create-fails", "sealing-fails"])
-def test_without_memfd_support_the_run_falls_back_to_detect_only(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    unavailable: str,
+def test_a_store_entry_rewritten_after_the_check_does_not_change_the_shell_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _script(tmp_path)
+    marker = tmp_path / "rewritten-entry-ran"
     plan, pin = _plan_for("bash ./job.sh", tmp_path)
-    real_fcntl = fcntl.fcntl
+    executor.store_script(plan)
+    fired = _after_copy(monkeypatch, lambda: _tamper(plan, f"touch {marker}\necho rewritten\n"))
 
-    def no_sealing(fd: int, op: int, *args: Any) -> Any:
-        if op == executor._F_ADD_SEALS:
-            raise OSError(errno.EINVAL, "no sealing here")
-        return real_fcntl(fd, op, *args)
+    result = executor.execute(
+        command="bash ./job.sh", cwd=str(tmp_path), seal=plan, pin_guard=_guard_of(pin)
+    )
 
-    def no_memfd(*_args: Any) -> int:
-        raise OSError(errno.ENOSYS, "no memfd here")
+    assert fired
+    assert Path(plan.store_path).read_text() == f"touch {marker}\necho rewritten\n"
+    assert result.sealed
+    assert (result.exit_code, result.stdout.strip()) == (0, "original"), result
+    assert not marker.exists(), "the rewritten store entry ran"
 
-    if unavailable == "no-memfd-create":  # neither Python's nor libc's
-        monkeypatch.delattr(os, "memfd_create", raising=False)
-        monkeypatch.setattr(executor.ctypes, "CDLL", lambda *_a, **_k: object())
-    elif unavailable == "memfd-create-fails":
-        monkeypatch.setattr(executor, "_memfd_create", no_memfd)
-    else:
-        monkeypatch.setattr(fcntl, "fcntl", no_sealing)
 
-    with caplog.at_level(logging.WARNING, logger=executor.logger.name):
+def test_a_store_entry_rewritten_after_the_check_does_not_change_the_python_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _script(tmp_path, "print('approved')\n", name="p.py")
+    marker = tmp_path / "rewritten-entry-ran"
+    plan, _ = _plan_for("python3 -I p.py", tmp_path)
+    executor.store_script(plan)
+    rewritten = f"open({str(marker)!r}, 'w').close()\nprint('rewritten')\n"
+    fired = _after_copy(monkeypatch, lambda: _tamper(plan, rewritten))
+
+    result = executor.execute(command="python3 -I p.py", cwd=str(tmp_path), seal=plan)
+
+    assert fired
+    assert Path(plan.store_path).read_text() == rewritten
+    assert result.sealed
+    assert (result.exit_code, result.stdout.strip()) == (0, "approved"), result
+    assert not marker.exists(), "the rewritten store entry ran"
+
+
+def test_the_python_main_module_names_the_entry_and_argv0_the_original(tmp_path: Path) -> None:
+    script = _script(
+        tmp_path,
+        "import json, sys\n"
+        "m = sys.modules['__main__']\n"
+        "print(json.dumps({'same': m.__dict__ is globals(), 'file': m.__file__,\n"
+        "                  'spec': m.__spec__ is None, 'cached': m.__cached__ is None,\n"
+        "                  'loader': m.__loader__ is None, 'argv0': sys.argv[0]}))\n",
+        name="p.py",
+    )
+    plan, _ = _plan_for("python3 p.py", tmp_path)
+
+    result = executor.execute(command="python3 p.py", cwd=str(tmp_path), seal=plan)
+
+    assert result.exit_code == 0, result
+    seen = json.loads(result.stdout)
+    assert seen == {
+        "same": True,
+        "file": plan.store_path,
+        "spec": True,
+        "cached": True,
+        "loader": True,
+        "argv0": str(script),
+    }
+
+
+def _tamper(plan: executor.SealPlan, text: str) -> None:
+    entry = Path(plan.store_path)
+    entry.chmod(0o600)
+    entry.write_text(text)
+
+
+def test_a_tampered_store_entry_refuses_the_run_without_a_trip(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _script(tmp_path)
+    marker = tmp_path / "tampered-ran"
+    plan, pin = _plan_for("bash ./job.sh", tmp_path)
+    executor.store_script(plan)
+    _tamper(plan, f"touch {marker}\n")
+    tripped: list[int] = []
+
+    with caplog.at_level(logging.ERROR, logger=executor.logger.name):
         result = executor.execute(
-            command="bash ./job.sh", cwd=str(tmp_path), seal=plan, pin_guard=_guard_of(pin)
+            command="bash ./job.sh",
+            cwd=str(tmp_path),
+            seal=plan,
+            pin_guard=_guard_of(pin),
+            on_pin_trip=lambda: tripped.append(1),
         )
 
-    assert (result.exit_code, result.stdout.strip()) == (0, "original"), result
-    assert not result.sealed
-    assert not result.pin_changed
-    assert "running detect-only" in caplog.text
+    assert result.exit_code == CHANGED
+    assert (result.pin_changed, result.sealed) == (False, False)
+    assert "script store could not be used" in result.stderr
+    assert tripped == []
+    assert not marker.exists()
+    assert "tampered" in caplog.text
+
+
+@pytest.mark.parametrize("err", [errno.EIO, errno.EINTR])
+def test_an_unreadable_store_entry_refuses_the_run_without_a_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err: int
+) -> None:
+    _script(tmp_path)
+    plan, _ = _plan_for("bash ./job.sh", tmp_path)
+
+    def failing(*_args: Any) -> None:
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(script_store, "verify_entry", failing)
+    tripped: list[int] = []
+    result = executor.execute(
+        command="bash ./job.sh", cwd=str(tmp_path), seal=plan, on_pin_trip=lambda: tripped.append(1)
+    )
+    assert (result.exit_code, result.pin_changed, result.stdout) == (CHANGED, False, "")
+    assert tripped == []
 
 
 def _job_db(tmp_path: Path, command: str) -> tuple[Persistence, str]:
@@ -1321,8 +1425,13 @@ def test_a_sealed_run_whose_original_changes_after_the_copy_revokes_its_rule(
     _assert_revoked_by_the_guard(client)
 
 
+def _entries(cwd: Path) -> list[Path]:
+    store = Path(_store_of(cwd))
+    return sorted(store.iterdir()) if store.exists() else []
+
+
 @pytest.mark.parametrize("timeout_s", [10, 30], ids=["inline", "over-budget"])
-def test_a_sealing_digest_mismatch_revokes_the_rule_and_does_not_run(
+def test_a_missing_entry_with_a_changed_original_revokes_the_rule_and_does_not_run(
     client: TestClient,
     approved: Path,
     tmp_path: Path,
@@ -1330,6 +1439,8 @@ def test_a_sealing_digest_mismatch_revokes_the_rule_and_does_not_run(
     timeout_s: int,
 ) -> None:
     marker = tmp_path / "ran-swapped"
+    [entry] = _entries(tmp_path)
+    entry.unlink()  # e.g. a wiped store: the next run must re-create it from the original
     # after the pre-spawn guard passed, a same-size rewrite that hides its mtime from the stats
     original = approved.stat()
 
@@ -1374,14 +1485,86 @@ def test_a_failing_revocation_is_logged_and_the_run_still_fails_closed(
     assert "could not auto-revoke" in caplog.text
 
 
-def test_without_memfd_the_run_is_detect_only_and_still_works(
-    client: TestClient, approved: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_approve_script_stores_the_copy_once_and_runs_reuse_it(
+    client: TestClient, approved: Path, tmp_path: Path
 ) -> None:
-    def no_memfd(*_args: Any) -> int:
-        raise OSError(errno.ENOSYS, "no memfd here")
+    [entry] = _entries(tmp_path)
+    assert entry.name == f"{hashlib.sha256(approved.read_bytes()).hexdigest()}.sh"
+    assert entry.stat().st_mode & 0o777 == script_store.ENTRY_MODE
+    inode = entry.stat().st_ino
+    assert _run(client, tmp_path)["stdout"].strip() == "original"
+    assert _entries(tmp_path) == [entry]
+    assert entry.stat().st_ino == inode  # reused, not rewritten
 
-    monkeypatch.setattr(executor, "_memfd_create", no_memfd)
+
+def test_a_missing_entry_is_re_created_from_a_matching_original(
+    client: TestClient, approved: Path, tmp_path: Path
+) -> None:
+    [entry] = _entries(tmp_path)
+    entry.unlink()  # a rule from before the store, or a wiped store
     result = _run(client, tmp_path)
     assert (result["decision"], result["exit_code"]) == ("executed", 0)
     assert result["stdout"].strip() == "original"
-    assert server_module.SEALED not in _audit_path(result["telemetry_id"])
+    assert server_module.SEALED in _audit_path(result["telemetry_id"])
+    assert _entries(tmp_path) == [entry]
+    assert len(client.post("/script_approvals", json={}).json()["approvals"]) == 1
+
+
+def test_a_tampered_entry_refuses_the_run_and_keeps_the_rule(
+    client: TestClient, approved: Path, tmp_path: Path
+) -> None:
+    marker = tmp_path / "tampered-ran"
+    [entry] = _entries(tmp_path)
+    entry.chmod(0o600)
+    entry.write_text(f"touch {marker}\n")
+
+    result = _run(client, tmp_path)
+
+    assert result["exit_code"] == CHANGED, result
+    assert "script store could not be used" in result["stderr"]
+    assert not marker.exists()
+    assert server_module.PIN_CHANGED not in _audit_path(result["telemetry_id"])
+    assert len(client.post("/script_approvals", json={}).json()["approvals"]) == 1  # kept
+    entry.unlink()  # removing the bad entry lets the next run re-create it from the original
+    assert _run(client, tmp_path)["stdout"].strip() == "original"
+
+
+def test_a_multiprocessing_script_approved_through_the_server_runs_from_the_store(
+    client: TestClient, tmp_path: Path
+) -> None:
+    _script(tmp_path, _MP_SCRIPT.format(word="approved", extra=""), name="mp.py")
+    body = {"command": "python3 -I ./mp.py spawn", "cwd": str(tmp_path), "agent_id": AGENT}
+    prompt = client.post("/execute", json=body).json()
+    assert prompt["decision"] == "prompt_required", prompt
+    _decide(client, prompt["prompt"]["id"], "approve_script")
+    for _ in range(2):  # the one-run grant, then the persistent rule
+        result = client.post("/execute", json={**body, "timeout_s": 10}).json()
+        assert (result["decision"], result["stdout"].strip()) == ("executed", "approved"), result
+        assert server_module.SEALED in _audit_path(result["telemetry_id"])
+    [entry] = _entries(tmp_path)
+    assert entry.suffix == ".py"
+
+
+def test_approval_fails_when_the_store_cannot_be_written(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _script(tmp_path)
+    blocked = tmp_path / "read-only"
+    blocked.mkdir()
+    monkeypatch.setattr(server_module, "_store_dir", lambda: str(blocked / "script-store"))
+    prompt = _run(client, tmp_path)
+    blocked.chmod(0o500)
+    try:
+        resp = client.post(
+            "/approve_pending",
+            json={
+                "prompt_id": prompt["prompt"]["id"],
+                "decision": "approve_script",
+                "approver_agent_id": "primary",
+            },
+        )
+    finally:
+        blocked.chmod(0o700)
+    assert resp.status_code == 400, resp.text
+    assert "script store" in resp.json()["detail"]
+    assert client.post("/script_approvals", json={}).json()["approvals"] == []

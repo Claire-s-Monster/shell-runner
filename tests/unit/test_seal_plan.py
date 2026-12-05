@@ -1,8 +1,10 @@
-"""script_pin.seal_plan: which approve_script commands run from a sealed script copy (#158/#160).
+"""script_pin.seal_plan: which approve_script commands run from the stored script copy
+(#158/#160).
 
 Eligible: one simple command of literal words, shaped `./x.sh`, `bash|sh x.sh` or
-`python|python3 x.py`, whose script is the only file in its pin (the interpreter apart) and
-does not locate itself. Everything else must come back None (detect-only).
+`python|python3 [FLAGS] x.py`. A shell script must be the only file in its pin (the
+interpreter apart) and must not locate itself; a python script may have pinned neighbours.
+Everything else must come back None (detect-only).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from shell_runner import executor, script_pin
 from shell_runner.executor import SealPlan
 
 PYTHON_OK = shutil.which("python") is not None and shutil.which("python3") is not None
+STORE = "/nonexistent/script-store"  # seal_plan only names the entry; nothing is written
 
 
 @pytest.fixture(autouse=True)
@@ -42,8 +45,12 @@ def _pin_of(*files: Path) -> script_pin.ScriptPin:
     return script_pin.ScriptPin(sha256="", paths=paths)
 
 
+def _seal(command: str, cwd: Path, pin: script_pin.ScriptPin) -> SealPlan | None:
+    return script_pin.seal_plan(command, str(cwd), pin, store_dir=STORE)
+
+
 def _plan(command: str, cwd: Path, *files: Path) -> SealPlan | None:
-    return script_pin.seal_plan(command, str(cwd), _pin_of(*files))
+    return _seal(command, cwd, _pin_of(*files))
 
 
 def _real_plan(command: str, cwd: Path) -> SealPlan | None:
@@ -51,7 +58,7 @@ def _real_plan(command: str, cwd: Path) -> SealPlan | None:
     pin = script_pin.approval_pin(command, str(cwd))
     assert pin is not None
     assert script_pin.approval_pin_usable(pin), pin
-    return script_pin.seal_plan(command, str(cwd), pin)
+    return _seal(command, cwd, pin)
 
 
 # --- accepted shapes ---------------------------------------------------------------------
@@ -76,6 +83,7 @@ def test_interpreter_shapes_are_sealed(tmp_path: Path, command: str, args: tuple
     assert plan.real_path == str(script.resolve())
     assert plan.script_path == str(tmp_path / "a.sh")
     assert plan.sha256 == _sha(script)
+    assert plan.store_path == f"{STORE}/{plan.sha256}.sh"
     interp = plan.argv_prefix[0]
     assert os.path.isabs(interp)
     assert Path(interp).name in {"bash", "sh"}
@@ -131,7 +139,7 @@ def test_a_linked_script_is_opened_by_its_realpath(tmp_path: Path) -> None:
     link = tmp_path / "work" / "a.sh"
     link.parent.mkdir()
     link.symlink_to(real)
-    plan = script_pin.seal_plan("bash ./a.sh", str(link.parent), _pin_of(real))
+    plan = _seal("bash ./a.sh", link.parent, _pin_of(real))
     assert plan is not None
     assert plan.real_path == str(real.resolve())
     assert plan.script_path == str(link)
@@ -218,20 +226,47 @@ def test_interpreter_options_and_other_heads_are_not_sealed(tmp_path: Path, comm
 @pytest.mark.parametrize(
     "command",
     [
-        "python -u p.py",
-        "python -I p.py",
         "python -m pkg",
         "python -c 'print(1)'",
+        "python -I -c 'print(1)'",
         "python -",
-        "python3 -B p.py",
+        "python -i p.py",
+        "python -x p.py",
+        "python -W ignore p.py",
+        "python -X dev p.py",
+        "python3 -Ic p.py",
         "python3.12 p.py",
         "pypy p.py",
         "python",
+        "python -I",
     ],
 )
-def test_python_with_options_or_another_name_is_not_sealed(tmp_path: Path, command: str) -> None:
+def test_python_with_other_options_or_another_name_is_not_sealed(
+    tmp_path: Path, command: str
+) -> None:
     p = _write(tmp_path / "p.py", "print(1)\n")
     assert _plan(command, tmp_path, p) is None
+
+
+@pytest.mark.skipif(not PYTHON_OK, reason="python and python3 are not both on the PATH")
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [
+        ("python -I p.py", ("-I",)),
+        ("python3 -E -s ./p.py", ("-E", "-s")),
+        ("python3 -Es -u p.py x", ("-Es", "-u")),
+        ("python -B p.py", ("-B",)),
+    ],
+)
+def test_python_flag_words_are_reproduced(
+    tmp_path: Path, command: str, options: tuple[str, ...]
+) -> None:
+    p = _write(tmp_path / "p.py", "print(1)\n")
+    plan = _plan(command, tmp_path, p)
+    assert plan is not None
+    assert plan.kind == "python"
+    assert plan.argv_prefix[1:] == options
+    assert plan.store_path == f"{STORE}/{plan.sha256}.py"
 
 
 # --- rejected: the script / its pin -------------------------------------------------------
@@ -240,14 +275,14 @@ def test_python_with_options_or_another_name_is_not_sealed(tmp_path: Path, comma
 def test_a_script_missing_from_the_pin_is_not_sealed(tmp_path: Path) -> None:
     a = _write(tmp_path / "a.sh", "echo hi\n")
     assert _plan("bash ./other.sh", tmp_path, a) is None
-    assert script_pin.seal_plan("bash ./a.sh", str(tmp_path), script_pin.ScriptPin("", {})) is None
+    assert _seal("bash ./a.sh", tmp_path, script_pin.ScriptPin("", {})) is None
 
 
 @pytest.mark.parametrize("state", [script_pin.MISSING, script_pin.UNREADABLE, "over_budget"])
 def test_an_unhashed_script_is_not_sealed(tmp_path: Path, state: str) -> None:
     a = _write(tmp_path / "a.sh", "echo hi\n")
     pin = script_pin.ScriptPin("", {str(a.resolve()): state})
-    assert script_pin.seal_plan("bash ./a.sh", str(tmp_path), pin) is None
+    assert _seal("bash ./a.sh", tmp_path, pin) is None
 
 
 def test_a_sibling_in_the_script_folder_pin_means_detect_only(tmp_path: Path) -> None:
@@ -257,17 +292,22 @@ def test_a_sibling_in_the_script_folder_pin_means_detect_only(tmp_path: Path) ->
     pin = script_pin.approval_pin("bash ./a.sh", str(tmp_path))
     assert pin is not None
     assert len(pin.paths) == 2
-    assert script_pin.seal_plan("bash ./a.sh", str(tmp_path), pin) is None
+    assert _seal("bash ./a.sh", tmp_path, pin) is None
 
 
 @pytest.mark.skipif(not PYTHON_OK, reason="python is not on the PATH")
-def test_a_python_neighbour_module_means_detect_only(tmp_path: Path) -> None:
-    _write(tmp_path / "p.py", "import helper\n")
-    assert _real_plan("python p.py", tmp_path) is not None
+def test_a_python_neighbour_module_stays_on_disk_and_the_script_is_still_stored(
+    tmp_path: Path,
+) -> None:
+    script = _write(tmp_path / "p.py", "import helper\n")
     _write(tmp_path / "helper.py", "X = 1\n")
-    pin = script_pin.approval_pin("python p.py", str(tmp_path))
+    pin = script_pin.approval_pin("python -I p.py", str(tmp_path))
     assert pin is not None
-    assert script_pin.seal_plan("python p.py", str(tmp_path), pin) is None
+    assert str((tmp_path / "helper.py").resolve()) in pin.paths  # guarded, not stored
+    plan = _seal("python -I p.py", tmp_path, pin)
+    assert plan is not None
+    assert plan.real_path == str(script.resolve())
+    assert plan.sha256 == _sha(script)
 
 
 def test_any_extra_pinned_file_means_detect_only(tmp_path: Path) -> None:
@@ -284,7 +324,7 @@ def test_dir_and_tree_pins_mean_detect_only(tmp_path: Path) -> None:
     assert pin is not None
     assert str(pkg.resolve()) in pin.paths  # the package tree pin
     with_script = script_pin.ScriptPin("", {**pin.paths, str(a.resolve()): _sha(a)})
-    assert script_pin.seal_plan("bash ./a.sh", str(tmp_path), with_script) is None
+    assert _seal("bash ./a.sh", tmp_path, with_script) is None
     assert _plan("python -m pkg", tmp_path, pkg) is None  # and `-m` is an interpreter option
 
 
@@ -339,17 +379,9 @@ def test_ordinary_shell_text_is_sealed(tmp_path: Path, line: str) -> None:
         "mp.set_start_method('forkserver')",
     ],
 )
-def test_a_python_script_that_can_re_run_main_from_its_path_is_detect_only(
-    tmp_path: Path, line: str
-) -> None:
-    # spawn / forkserver children re-run __main__ from the original path: the seal protects nothing
+def test_a_python_script_is_stored_whatever_its_text(tmp_path: Path, line: str) -> None:
+    # spawn / forkserver children re-run __main__ from __file__, which is the stored copy
     p = _write(tmp_path / "p.py", f"{line}\n")
-    assert _plan("python p.py", tmp_path, p) is None
-
-
-@pytest.mark.skipif(not PYTHON_OK, reason="python is not on the PATH")
-def test_a_python_script_without_those_references_is_sealed(tmp_path: Path) -> None:
-    p = _write(tmp_path / "p.py", "import os\nprint(os.getcwd())\n")
     assert _plan("python p.py", tmp_path, p) is not None
 
 
@@ -361,8 +393,11 @@ def test_the_shebang_and_self_references_come_from_the_pinned_bytes_not_the_path
     p = _write(tmp_path / "p.py", "#!/usr/bin/env python3\nprint(1)\n", mode=0o755)
     pin = _pin_of(p)
     p.write_text("#!/usr/bin/env python3\nprint(1)  # swapped\n")
-    assert script_pin.seal_plan("./p.py", str(tmp_path), pin) is None
-    assert script_pin.seal_plan("python p.py", str(tmp_path), pin) is None
+    assert _seal("./p.py", tmp_path, pin) is None
+    a = _write(tmp_path / "a.sh", "echo hi\n")
+    shell_pin = _pin_of(a)
+    a.write_text("echo hi$0\n")
+    assert _seal("bash ./a.sh", tmp_path, shell_pin) is None
 
 
 # --- rejected: shebangs --------------------------------------------------------------------
@@ -394,12 +429,14 @@ def test_unreproducible_shebangs_are_not_sealed(tmp_path: Path, body: str, mode:
     assert _plan("./a.sh", tmp_path, a) is None
 
 
-@pytest.mark.skipif(not PYTHON_OK, reason="python is not on the PATH")
-def test_a_python_shebang_with_an_option_is_not_sealed(tmp_path: Path) -> None:
-    python3 = shutil.which("python3")
-    assert python3 is not None
-    p = _write(tmp_path / "p.py", f"#!{python3} -u\nprint(1)\n", mode=0o755)
-    assert _plan("./p.py", tmp_path, p) is None
+@pytest.mark.skipif(not Path("/usr/bin/python3").exists(), reason="no /usr/bin/python3")
+@pytest.mark.parametrize(("option", "sealed"), [("-u", True), ("-Es", True), ("-I -s", False)])
+def test_a_python_shebang_keeps_one_flag_word(tmp_path: Path, option: str, sealed: bool) -> None:
+    p = _write(tmp_path / "p.py", f"#!/usr/bin/python3 {option}\nprint(1)\n", mode=0o755)
+    plan = _plan("./p.py", tmp_path, p)
+    assert (plan is not None) == sealed
+    if plan is not None:
+        assert plan.argv_prefix[1:] == (option,)
 
 
 # --- rejected: untrusted interpreters (issue #157) -----------------------------------------
@@ -456,7 +493,7 @@ def test_an_interpreter_in_a_db_trusted_dir_is_sealed_and_may_be_pinned(
         pin = script_pin.approval_pin("bash ./a.sh", str(work))
         assert pin is not None
         assert str(tool.resolve()) in pin.paths  # the interpreter itself is pinned (#153)
-        plan = script_pin.seal_plan("bash ./a.sh", str(work), pin)
+        plan = _seal("bash ./a.sh", work, pin)
         assert plan is not None
         assert plan.argv_prefix == (str(tool),)
     finally:

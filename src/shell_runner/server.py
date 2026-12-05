@@ -38,7 +38,7 @@ from typing import Any, Literal, cast
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import executor, monitor, offload, path_guard, restart, script_pin
+from . import executor, monitor, offload, path_guard, restart, script_pin, script_store
 from .catalog import Tier, all_rules
 from .classifier import (
     PERMISSIVENESS,
@@ -612,6 +612,49 @@ def _approved_pin_unchanged(
     )
 
 
+def _store_dir() -> str:
+    """The script store of the current database (a sibling of the DB file, issues #158/#160)."""
+    return script_store.store_dir_for(db.db_path)
+
+
+def _store_approved_script(command: str, cwd: str, pin: script_pin.ScriptPin) -> str | None:
+    """approve_script: copy the script a stored-copy run executes into the store. Blocking.
+
+    None: stored, or the command has no stored-copy shape (it runs detect-only). Otherwise why
+    the copy could not be made; the approval is then refused (no silent detect-only fallback).
+    """
+    try:
+        plan = script_pin.seal_plan(command, cwd, pin, store_dir=_store_dir())
+    except Exception:
+        logger.exception("seal_plan failed at approval; the rule will run detect-only")
+        return None
+    if plan is None:
+        return None
+    try:
+        executor.store_script(plan)
+    except executor.SealMismatchError as exc:
+        return f"script changed while it was being approved ({exc})"
+    except Exception as exc:
+        logger.exception("could not write the approved script copy to %s", plan.store_path)
+        return f"the approved script copy could not be written to the script store ({exc})"
+    return None
+
+
+def _gc_script_store() -> None:
+    """Delete the store entries no unrevoked script rule pins (two rules with the same digest
+    share an entry). Blocking; never raises: a failure is logged and nothing is deleted."""
+    try:
+        referenced: set[str] = set()
+        for row in db.list_script_approvals():
+            referenced.update(str(v) for v in (_stored_paths(row["script_paths"]) or {}).values())
+        removed = script_store.collect_garbage(_store_dir(), referenced)
+    except Exception:
+        logger.exception("script store garbage collection failed")
+        return
+    if removed:
+        logger.info("script store: removed %d unreferenced file(s)", removed)
+
+
 async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> ScriptApprovalRule:
     """Validate an approve_script decision and build its rule (issue #153).
 
@@ -662,6 +705,11 @@ async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> Scr
             "script changed since the prompt was created (its sha256 differs from the one "
             "recorded on the prompt); re-run the command for a fresh prompt"
         )
+    store_failure = await asyncio.to_thread(
+        _store_approved_script, prompt["raw_cmd"], prompt["cwd"], pin
+    )
+    if store_failure is not None:
+        raise refuse(store_failure)
     return ScriptApprovalRule(
         pin.sha256,
         pin.paths_json,
@@ -771,6 +819,7 @@ async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         if orphaned:
             logger.info("Marked %d orphaned monitor job(s) killed (server_restarted)", orphaned)
         await _reconcile_units()  # detached units survive restarts; settle any that finished
+        await asyncio.to_thread(_gc_script_store)  # copies of rules revoked while it was down
 
         _sandbox_state = sandbox_canary()
         if _sandbox_state == "absent":
@@ -1271,7 +1320,7 @@ class _DispatchContext:
 PIN_GUARD_AGENT = "shell-runner:pin-guard"  # approver recorded on an auto-revocation
 PIN_GUARD_REASON = "pin_guard_tripped"
 PIN_CHANGED = PIN_CHANGED_MARKER  # decision_path step: a pinned file changed, rule auto-revoked
-SEALED = SEALED_MARKER  # decision_path step: the run executed a sealed copy of the script
+SEALED = SEALED_MARKER  # decision_path step: the run executed the stored copy of the script
 
 
 def _revoke_on_pin_trip(ctx: _DispatchContext) -> bool:
@@ -1295,6 +1344,7 @@ def _revoke_on_pin_trip(ctx: _DispatchContext) -> bool:
                 rule_id,
                 ", ".join(sorted(ctx.script_paths or {})),
             )
+            _gc_script_store()
     except Exception:
         logger.exception("could not auto-revoke the approve_script rule after a pin trip")
         return False
@@ -1305,7 +1355,11 @@ def _pin_trip(ctx: _DispatchContext) -> Callable[[], None] | None:
     """The revocation to run when a run's pinned files stop matching (None: not a script run)."""
     if not ctx.script_stats:
         return None
-    return lambda: _revoke_on_pin_trip(ctx)
+
+    def revoke() -> None:
+        _revoke_on_pin_trip(ctx)  # a failure is logged there; the run fails closed regardless
+
+    return revoke
 
 
 def _pin_guard(
@@ -1316,9 +1370,10 @@ def _pin_guard(
     Called before the spawn, right after it and at exit. The first time it finds a pinned
     file changed it auto-revokes the rule behind the run (_revoke_on_pin_trip), so the next
     identical command prompts again, and keeps answering False. A failed revocation is
-    retried by the next call. A sealed run (it executes the verified copy) passes the real path
-    of the sealed script: a stat-only change of that file is not a change, while its hash and
-    every other stat (the symlink chain's links) still are.
+    retried by the next call. A run from the stored copy (it never reads the original) passes
+    the original's real path: a stat-only change of that file is not a change, while its hash
+    (an edited script needs a new approval) and every other stat (the symlink chain's links)
+    still are.
     """
     stats = ctx.script_stats
     if not stats:
@@ -1339,12 +1394,12 @@ def _pin_guard(
 
 
 def _seal_plan_for(command: str, cwd: str, ctx: _DispatchContext) -> executor.SealPlan | None:
-    """The sealed-copy plan of an approve_script run, None for a detect-only run. Blocking."""
+    """The stored-copy plan of an approve_script run, None for a detect-only run. Blocking."""
     if not ctx.script_stats or not ctx.script_paths:
         return None
     pin = script_pin.ScriptPin(sha256="", paths=ctx.script_paths, stats=ctx.script_stats)
     try:
-        return script_pin.seal_plan(command, cwd, pin)
+        return script_pin.seal_plan(command, cwd, pin, store_dir=_store_dir())
     except Exception:
         logger.exception("seal_plan failed; the run stays detect-only")
         return None
@@ -1675,7 +1730,7 @@ async def _dispatch_approved(
         raise RuntimeError("inline budget helper returned neither a result nor a job_id")
 
     decision_path = list(ctx.decision_path)
-    if exec_result.sealed:  # ran a sealed copy of the verified script (issues #158/#160)
+    if exec_result.sealed:  # ran the stored copy of the verified script (issues #158/#160)
         decision_path.append(SEALED)
     if exec_result.rule_revoked:  # stopped by the epoch guard (issue #156): visible in the audit
         decision_path.append(RULE_REVOKED)
@@ -2522,6 +2577,8 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
                 "approve_script refused so it cannot overwrite that decision; nothing was approved"
             ),
         ) from exc
+    if outcome.revoked_rules > 0:  # a deny / re-decision may have revoked a script rule
+        await asyncio.to_thread(_gc_script_store)
     token = outcome.token
     if token is None and req.decision != "deny":
         raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
@@ -2661,6 +2718,7 @@ async def revoke_script_approval_route(
     )
     if row is None:
         raise HTTPException(status_code=404, detail=f"no active script approval with id {req.id}")
+    await asyncio.to_thread(_gc_script_store)
     return RevokeScriptApprovalResponse(revoked=True, approval=_script_approval_info(row))
 
 
