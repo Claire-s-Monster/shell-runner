@@ -17,7 +17,8 @@ see below) and the `bash -n` syntax check run no local script file and are not p
 
 Anything that runs a script whose content cannot be bound statically (variables,
 globs, `~user`, unknown producers on stdin, `eval`, `xargs`, unparseable wrapper
-chains, bare `. name`) is *unpinnable*: it is refused every approval (fail closed).
+chains, bare `. name`) is *unpinnable*: it is refused every reusable and script approval
+(fail closed); approve_once still runs it once, without a content binding (issue #177).
 
 Hash-to-run window (approve_script, issue #153). Guaranteed: each pinned file is hashed
 from one open descriptor and its (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) is taken
@@ -100,7 +101,7 @@ from .executor import (
 from .shellprep import SENTINEL_PREFIX
 from .write_targets import _ASSIGN_RE, _cd_directory, _extend_bases, _is_punct, _tokenize
 
-UNPINNABLE = "UNPINNABLE"  # script_sha256 sentinel: never matches, never executes
+UNPINNABLE = "UNPINNABLE"  # script_sha256 sentinel: never matches (approve_once runs unbound)
 MISSING = "missing"
 UNREADABLE = "unreadable"
 _UNHASHED = frozenset({MISSING, UNREADABLE})

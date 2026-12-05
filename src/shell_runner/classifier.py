@@ -496,7 +496,7 @@ def classify(
         # (A runner's manifest/makefile is pinned for one-shot approvals only.)
         note = "script content not pinned by reusable approvals: non-promotable"
         if plan.unpinnable:
-            note = f"script_unpinnable: {plan.reasons[0]}; approvals refused"
+            note = f"script_unpinnable: {plan.reasons[0]}; approve_once only (unbound)"
         result = replace(
             result,
             non_promotable=True,
