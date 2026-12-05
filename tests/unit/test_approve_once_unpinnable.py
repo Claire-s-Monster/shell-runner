@@ -141,9 +141,15 @@ def test_approve_script_still_refused_with_pin_message(
     assert _approve(client, prompt["id"], "approve_once").status_code == 200
 
 
-def test_unpinnable_approve_once_runs_for_real(client: TestClient, tmp_path: Path) -> None:
+def test_unpinnable_approve_once_runs_for_real(
+    client: TestClient, db: Persistence, tmp_path: Path
+) -> None:
     command = 'M=pkg; python3 -m "$M"'
     prompt = _prompt(client, command, tmp_path)
+    assert "UNPINNABLE" in prompt["why"]
+    row = db.get_pending_prompt(prompt["id"])
+    assert row is not None
+    assert row["script_sha256"] == script_pin.UNPINNABLE
     assert _approve(client, prompt["id"], "approve_once").status_code == 200
     ran = _execute(client, command, tmp_path)
     assert ran["decision"] == "executed", ran

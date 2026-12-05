@@ -1063,6 +1063,12 @@ _UNPINNABLE_MESSAGE = (
 )
 
 
+_UNPINNABLE_ONCE_WHY = (
+    "; UNPINNABLE: the script content cannot be bound, so only approve_once (one "
+    "unbound run) or deny is available; template, verb and script approvals are refused"
+)
+
+
 async def _reprompt_script_changed(
     req: ExecuteRequest, cls: ClassificationResult, t0: float
 ) -> ExecuteResponse:
@@ -2174,6 +2180,8 @@ async def _execute_classified(
         f" → {cls.tier.name}; requires approval via shell_approve_pending from a primary"
         " session (approver identity is self-reported, not a human check — see issue #29)"
     )
+    if prompt_row.get("script_sha256") == script_pin.UNPINNABLE:
+        why += _UNPINNABLE_ONCE_WHY
     if RUNNER_MANIFEST_NOT_APPROVED in cls.decision_path:
         why += _MANIFEST_NOT_APPROVED_WHY
     if SCRIPT_APPROVAL_CHANGED in cls.decision_path:

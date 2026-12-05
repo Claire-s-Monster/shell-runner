@@ -440,8 +440,9 @@ For a reusable approval bound to the script's content, see `approve_script` belo
   sandbox. Anything it cannot resolve to a literal file (variables, globs, `~user`,
   command substitution, `eval`, `xargs`, an unknown stdin producer, unparseable wrapper
   chains, unknown launchers that name an interpreter such as `ssh host bash`) is
-  *unpinnable*: `shell_approve_pending` refuses every `approve_*` decision for it
-  ("script or executable path can't be pinned; rerun with a literal script path or
+  *unpinnable*: `shell_approve_pending` refuses `approve_template`, `approve_template_global`,
+  `approve_verb` and `approve_script` for it, but `approve_once` still runs it once,
+  unbound (no content binding; issue #177). The refusal reads ("script or executable path can't be pinned; rerun with a literal script path or
   executable path"). Deny still works. Directly executed ELF files are pinned by their
   full content hash, including symlink targets, within a separate bounded size budget.
 - **Unlisted heads.** Only known launcher heads (`tmux`, `screen`, `script`, `watch`,
@@ -609,7 +610,8 @@ For a reusable approval bound to the script's content, see `approve_script` belo
 
 ## Persistent script approvals: `approve_script` (#153)
 
-`approve_once` binds one run to the script's sha256. `approve_script` makes that binding
+`approve_once` binds one run to the script's sha256 (except for an unpinnable prompt, whose
+single run is unbound). `approve_script` makes that binding
 reusable: `shell_approve_pending(decision="approve_script")` runs the prompt once (exactly
 like `approve_once`, so the waiting agent proceeds) **and** stores a rule in
 `script_approvals`. A later run auto-executes (as `AUTO_CAPPED`, tier 2) when both parts of
