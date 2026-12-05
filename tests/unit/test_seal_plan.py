@@ -310,6 +310,33 @@ def test_a_python_neighbour_module_stays_on_disk_and_the_script_is_still_stored(
     assert plan.sha256 == _sha(script)
 
 
+@pytest.mark.skipif(not PYTHON_OK, reason="python is not on the PATH")
+def test_the_operand_spelling_is_kept_for_argv0(tmp_path: Path) -> None:
+    script = _write(tmp_path / "p.py", "print(1)\n")
+    plan = _plan("python -I ./p.py", tmp_path, script)
+    assert plan is not None
+    assert plan.argv0 == "./p.py"
+    assert plan.script_path == str(script)
+    argv = executor._sealed_argv(plan, 9)
+    assert argv[argv.index("-c") + 4] == "./p.py"  # BOOT, fd, store, then the script operand
+
+
+@pytest.mark.skipif(not PYTHON_OK, reason="python is not on the PATH")
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"PK\x03\x04zipped",
+        b"#!/usr/bin/env python3\nPK\x03\x04zipped",
+        b"\xcb\x0d\x0d\x0a\x00\x00\x00\x00bytecode",
+    ],
+    ids=["zipapp", "zipapp-with-shebang", "pyc"],
+)
+def test_a_zipapp_or_bytecode_operand_is_not_sealed(tmp_path: Path, data: bytes) -> None:
+    script = tmp_path / "app.pyz"
+    script.write_bytes(data)
+    assert _plan("python -I app.pyz", tmp_path, script) is None
+
+
 def test_any_extra_pinned_file_means_detect_only(tmp_path: Path) -> None:
     a = _write(tmp_path / "a.sh", "echo hi\n")
     lib = _write(tmp_path / "elsewhere" / "lib.txt", "data\n")

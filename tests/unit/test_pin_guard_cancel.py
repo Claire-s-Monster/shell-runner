@@ -128,7 +128,7 @@ async def test_cancel_during_post_spawn_guard_kills_a_child_run_from_the_store(
     def guard() -> bool:
         nonlocal calls
         calls += 1
-        if calls == 1:
+        if calls <= 2:  # pre-spawn check, and the re-check after the copy is prepared
             return True
         in_second.set()
         release.wait(10)

@@ -4543,6 +4543,16 @@ def _seal_shape(words: list[str], cwd: str, digests: dict[str, str]) -> _SealSha
     return None if interp is None else (interp, options, kind, operand, args)
 
 
+def _is_python_source(data: bytes) -> bool:
+    """Whether `data` is Python source text (what the sealed bootstrap compiles), not a zip
+    archive (a zipapp, possibly behind a `#!` line) or compiled bytecode."""
+    if data[:4] == b"PK\x03\x04" or data[2:4] == b"\r\n" or b"\0" in data[:4096]:
+        return False  # zip local header, .pyc magic (any version), or binary content
+    first = data.split(b"\n", 1)[0]
+    # a zipapp may carry a shebang line before its archive
+    return not (first.startswith(b"#!") and b"PK\x03\x04" in data[: 1 << 20])
+
+
 def _shell_text_ok(real: str, digest: str) -> bool:
     """Whether the shell script's text (the bytes hashing to `digest`) is free of
     self-location: run from a sealed in-memory copy, `$0` and friends would name /dev/fd/N."""
@@ -4593,10 +4603,15 @@ def seal_plan(command: str, cwd: str, pin: ScriptPin, *, store_dir: str) -> Seal
             return None
         if not _shell_text_ok(real, digest):
             return None
+    else:
+        data = _pinned_bytes(real, digest)
+        if data is None or not _is_python_source(data):
+            return None  # a zipapp or .pyc: python runs it natively, so it stays detect-only
     return SealPlan(
         kind=kind,
         argv_prefix=(interp, *options),
         script_path=os.path.normpath(os.path.join(cwd, operand)),
+        argv0=operand,
         real_path=real,
         sha256=digest,
         store_path=script_store.entry_path(store_dir, digest, real),

@@ -112,6 +112,7 @@ class SealPlan:
     sha256: str  # the pinned digest of the original, and the stored copy's name
     store_path: str  # the script_store entry the run executes
     args: tuple[str, ...] = ()
+    argv0: str = ""  # the script operand as the command spells it (sys.argv[0]); "" = script_path
 
 
 class SealError(Exception):
@@ -390,7 +391,7 @@ class _Spawn:
 def _sealed_argv(plan: SealPlan, fd: int) -> list[str]:
     if plan.kind == "python":
         here = os.path.dirname(plan.real_path)
-        boot = [_PYTHON_BOOT, str(fd), plan.store_path, plan.script_path, here]
+        boot = [_PYTHON_BOOT, str(fd), plan.store_path, plan.argv0 or plan.script_path, here]
         return [*plan.argv_prefix, "-c", *boot, *plan.args]
     return [*plan.argv_prefix, f"/dev/fd/{fd}", *plan.args]
 
@@ -1242,20 +1243,26 @@ def execute(
     # Build restricted environment
     env = _build_env(env_passthrough)
 
-    stop_message = _guard_stop_message(pin_guard, epoch_guard)
-    if stop_message is not None:
-        # swapped, rewritten or revoked between the approval check and here: never spawn it
+    if seal is not None and pin_guard is None:
+        raise ValueError("a seal plan requires a pin_guard (the original must still be checked)")
+
+    def _stopped(message: str) -> ExecutionResult:
         return ExecutionResult(
             exit_code=PIN_CHANGED_EXIT,
             stdout="",
-            stderr=stop_message,
+            stderr=message,
             stdout_full_path=None,
             stderr_full_path=None,
             duration_ms=0,
             timed_out=False,
-            rule_revoked=stop_message == RULE_REVOKED_MESSAGE,
-            pin_changed=stop_message == PIN_CHANGED_MESSAGE,
+            rule_revoked=message == RULE_REVOKED_MESSAGE,
+            pin_changed=message == PIN_CHANGED_MESSAGE,
         )
+
+    stop_message = _guard_stop_message(pin_guard, epoch_guard)
+    if stop_message is not None:
+        # swapped, rewritten or revoked between the approval check and here: never spawn it
+        return _stopped(stop_message)
 
     try:
         spawn = _prepare_spawn(command, seal)
@@ -1275,9 +1282,22 @@ def execute(
             pin_changed=mismatch,
         )
 
+    if seal is not None:
+        # preparing the copy can take a while: a revocation or edit that landed meanwhile must
+        # stop the run before the interpreter starts, not after its first side effects
+        try:
+            stop_message = _guard_stop_message(pin_guard, epoch_guard)
+        except BaseException:
+            spawn.close()
+            raise
+        if stop_message is not None:
+            spawn.close()
+            return _stopped(stop_message)
+
     t0 = time.monotonic()
     timed_out = False
     pin_changed = False
+    sealed = False
 
     try:
         proc = _popen_inline(spawn, str(resolved), env)
@@ -1286,6 +1306,7 @@ def execute(
         raw_stdout = b""
         raw_stderr = str(exc).encode()
     else:
+        sealed = spawn.sealed  # a sealed child exists now
         try:
             stop_message = _guard_stop_message(pin_guard, epoch_guard)
             if stop_message is not None:
@@ -1362,7 +1383,7 @@ def execute(
         timed_out=timed_out,
         rule_revoked=pin_changed and stop_message == RULE_REVOKED_MESSAGE,
         pin_changed=pin_changed and stop_message == PIN_CHANGED_MESSAGE,
-        sealed=spawn.sealed,
+        sealed=sealed,
     )
 
 
@@ -1694,6 +1715,9 @@ async def execute_background(
     Callers that pass track_completion=True MUST call discard_job_tracking()
     in a finally block to keep the tracking dict bounded.
     """
+    if seal is not None and pin_guard is None:
+        raise ValueError("a seal plan requires a pin_guard (the original must still be checked)")
+
     # Validate cwd — same logic as foreground execute()
     resolved, cwd_error = resolve_cwd(cwd)
     if cwd_error is not None:
@@ -1727,6 +1751,18 @@ async def execute_background(
         except SealError as exc:  # tampered / unavailable store copy: refused, rule kept
             stop_message = _seal_refusal(exc)
             pin_changed = True
+        else:
+            if seal is not None:
+                # the copy took a while to prepare: re-check before the interpreter starts
+                try:
+                    stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
+                except BaseException:
+                    spawn.close()
+                    raise
+                if stop_message is not None:
+                    spawn.close()
+                    spawn = _Spawn(["/bin/bash", "-c", ":"])
+                    pin_changed = True
 
     try:
         stdout_file = stdout_path.open("wb")

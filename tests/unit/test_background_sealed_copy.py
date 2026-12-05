@@ -47,6 +47,7 @@ def _run(tmp_path: Path, plan: executor.SealPlan) -> Any:
         agent_id="a",
         persistence=MagicMock(),
         seal=plan,
+        pin_guard=lambda: True,
     )
 
 
@@ -157,14 +158,81 @@ async def test_a_tampered_copy_spawns_a_no_op_and_keeps_the_rule(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
     tripped: list[int] = []
-    await executor.execute_background(
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    job_id = await executor.execute_background(
         command="bash ./x.sh",
         cwd=str(tmp_path),
         telemetry_id="t",
         agent_id="a",
-        persistence=MagicMock(),
+        persistence=persistence,
         seal=plan,
+        pin_guard=lambda: True,
+        track_completion=True,
         on_pin_trip=lambda: tripped.append(1),
     )
+    try:
+        assert await executor.wait_for_job(job_id, 10)
+    finally:
+        executor.discard_job_tracking(job_id)
     assert spawned == [("/bin/bash", "-c", ":")]
     assert tripped == []
+    # the caller sees a refusal, not a success
+    persistence.update_job_status.assert_called_once()
+    assert persistence.update_job_status.call_args.kwargs["status"] == "failed"
+    assert persistence.update_job_status.call_args.kwargs["exit_code"] == executor.PIN_CHANGED_EXIT
+    stderr = (tmp_path / "jobs" / job_id / "stderr.log").read_text()
+    assert "could not be used" in stderr
+    assert "did not start" in stderr
+
+
+@pytest.mark.asyncio
+async def test_a_revocation_during_the_copy_preparation_spawns_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    plan = _plan(tmp_path)
+    executor.store_script(plan)
+    revoked = [False]
+    real_prepare = executor._prepare_spawn
+
+    def prepare_then_revoke(command: str, seal: Any) -> Any:
+        spawn = real_prepare(command, seal)
+        revoked[0] = True  # the rule is revoked while the copy is being prepared
+        return spawn
+
+    spawned: list[tuple[Any, ...]] = []
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        spawned.append(args)
+        return await real_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "_prepare_spawn", prepare_then_revoke)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    fds_before = _open_fds()
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    job_id = await executor.execute_background(
+        command="bash ./x.sh",
+        cwd=str(tmp_path),
+        telemetry_id="t",
+        agent_id="a",
+        persistence=persistence,
+        seal=plan,
+        pin_guard=lambda: True,
+        epoch_guard=lambda: not revoked[0],
+        track_completion=True,
+    )
+    try:
+        assert await executor.wait_for_job(job_id, 10)
+    finally:
+        executor.discard_job_tracking(job_id)
+    assert spawned == [("/bin/bash", "-c", ":")]
+    assert _open_fds() == fds_before
+
+
+def test_a_seal_plan_without_a_pin_guard_is_refused(tmp_path: Path) -> None:
+    plan = _plan(tmp_path)
+    with pytest.raises(ValueError, match="pin_guard"):
+        executor.execute(command="bash ./x.sh", cwd=str(tmp_path), seal=plan)

@@ -625,9 +625,9 @@ def _store_approved_script(command: str, cwd: str, pin: script_pin.ScriptPin) ->
     """
     try:
         plan = script_pin.seal_plan(command, cwd, pin, store_dir=_store_dir())
-    except Exception:
-        logger.exception("seal_plan failed at approval; the rule will run detect-only")
-        return None
+    except Exception as exc:
+        logger.exception("seal_plan failed at approval; nothing was approved")
+        return f"the stored-copy plan for this command could not be built ({exc})"
     if plan is None:
         return None
     try:
@@ -646,6 +646,8 @@ def _gc_script_store() -> None:
     try:
         referenced: set[str] = set()
         for row in db.list_script_approvals():
+            if not row["active"]:
+                continue  # superseded by a later decision: it cannot run, so it needs no copy
             referenced.update(str(v) for v in (_stored_paths(row["script_paths"]) or {}).values())
         removed = script_store.collect_garbage(_store_dir(), referenced)
     except Exception:
@@ -1400,9 +1402,16 @@ def _seal_plan_for(command: str, cwd: str, ctx: _DispatchContext) -> executor.Se
     pin = script_pin.ScriptPin(sha256="", paths=ctx.script_paths, stats=ctx.script_stats)
     try:
         return script_pin.seal_plan(command, cwd, pin, store_dir=_store_dir())
-    except Exception:
-        logger.exception("seal_plan failed; the run stays detect-only")
-        return None
+    except Exception as exc:
+        # fail closed: running the original by path would reopen the hash-to-exec window
+        logger.exception("seal_plan failed; the approve_script run is refused")
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "approve_script run refused: the stored-copy plan could not be built "
+                f"({exc}); the approval stands, retry or check the server log"
+            ),
+        ) from exc
 
 
 def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[[], bool] | None:
@@ -2551,16 +2560,21 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
     # A downgrade stores the decision that was actually granted (issue #96).
     effective_decision = "approve_once" if guarded_note is not None else req.decision
     try:
-        outcome = await asyncio.to_thread(
-            db.decide_prompt,
-            prompt_id=req.prompt_id,
-            decision=effective_decision,
-            approver_agent_id=req.approver_agent_id,
-            rule=rule,
-            reason=req.reason,
-            requested_decision=req.decision,
-            script_rule=script_rule,
-        )
+        try:
+            outcome = await asyncio.to_thread(
+                db.decide_prompt,
+                prompt_id=req.prompt_id,
+                decision=effective_decision,
+                approver_agent_id=req.approver_agent_id,
+                rule=rule,
+                reason=req.reason,
+                requested_decision=req.decision,
+                script_rule=script_rule,
+            )
+        except Exception:
+            if script_rule is not None:  # the copy written for the refused rule is now orphaned
+                await asyncio.shield(asyncio.to_thread(_gc_script_store))
+            raise
     except PromptClosedError as exc:
         raise HTTPException(
             status_code=409,
@@ -2581,6 +2595,8 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
         await asyncio.to_thread(_gc_script_store)
     token = outcome.token
     if token is None and req.decision != "deny":
+        if script_rule is not None:
+            await asyncio.to_thread(_gc_script_store)
         raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
     if rule is not None and outcome.rule_id is not None:
         catalog_entry_id = str(outcome.rule_id)

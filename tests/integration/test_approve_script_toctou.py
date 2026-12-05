@@ -511,6 +511,11 @@ def test_the_executor_epoch_guard_stops_before_and_after_the_spawn(tmp_path: Pat
     assert not marker.exists()
 
 
+def _always() -> bool:
+    """A pin guard that has not noticed anything (a sealed run requires one)."""
+    return True
+
+
 def _broken_guard() -> bool:
     raise RuntimeError("database is locked")
 
@@ -804,7 +809,9 @@ def test_a_sealed_run_executes_the_verified_bytes_whatever_happens_to_the_origin
     plan, _ = _plan_for("bash ./job.sh", tmp_path)
     fired = _after_seal(monkeypatch, _swaps(script, marker)[how])
 
-    result = executor.execute(command="bash ./job.sh", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="bash ./job.sh", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
 
     assert fired
     assert result.sealed
@@ -839,7 +846,11 @@ def test_a_change_before_the_copy_is_a_pin_trip_that_never_spawns(tmp_path: Path
     tripped: list[int] = []
 
     result = executor.execute(
-        command="bash ./job.sh", cwd=str(tmp_path), seal=plan, on_pin_trip=lambda: tripped.append(1)
+        command="bash ./job.sh",
+        cwd=str(tmp_path),
+        seal=plan,
+        pin_guard=_always,
+        on_pin_trip=lambda: tripped.append(1),
     )
 
     assert (result.exit_code, result.pin_changed, result.sealed) == (CHANGED, True, False)
@@ -857,7 +868,11 @@ def test_a_failing_trip_handler_still_fails_the_run_closed(tmp_path: Path) -> No
         raise RuntimeError("database is locked")
 
     result = executor.execute(
-        command="bash ./job.sh", cwd=str(tmp_path), seal=plan, on_pin_trip=broken
+        command="bash ./job.sh",
+        cwd=str(tmp_path),
+        seal=plan,
+        pin_guard=_always,
+        on_pin_trip=broken,
     )
     assert (result.exit_code, result.pin_changed) == (CHANGED, True)
     assert result.stdout == ""
@@ -900,14 +915,16 @@ def test_the_python_bootstrap_runs_the_stored_copy_as_main(tmp_path: Path) -> No
     plan, _ = _plan_for("python3 -E -s ./p.py a 'b c'", tmp_path)
     assert plan.kind == "python"
 
-    result = executor.execute(command="python3 -E -s ./p.py a 'b c'", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="python3 -E -s ./p.py a 'b c'", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
 
     assert result.sealed
     assert result.exit_code == 0, result
     first, second = result.stdout.splitlines()
     seen = json.loads(first)
     assert seen["file"] == plan.store_path  # spawn / forkserver children re-run this file
-    assert seen["argv"] == [str(script), "a", "b c"]  # argv[0] stays the original path
+    assert seen["argv"] == ["./p.py", "a", "b c"]  # argv[0] keeps the command's spelling
     assert seen["path0"] == str(tmp_path.resolve())  # the original's directory, not the store
     assert seen["name"] == "__main__"
     assert seen["boot"] is False
@@ -919,7 +936,9 @@ def test_a_python_run_imports_a_sibling_from_the_original_directory(tmp_path: Pa
     _script(tmp_path, "VALUE = 'from-the-sibling'\n", name="helper.py")
     plan, pin = _plan_for("python3 -E -s p.py", tmp_path)
     assert str((tmp_path / "helper.py").resolve()) in pin.paths  # guarded, not stored
-    result = executor.execute(command="python3 -E -s p.py", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="python3 -E -s p.py", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
     assert (result.exit_code, result.stdout.strip()) == (0, "from-the-sibling"), result
     assert result.sealed
 
@@ -927,7 +946,9 @@ def test_a_python_run_imports_a_sibling_from_the_original_directory(tmp_path: Pa
 def test_isolated_python_does_not_put_the_original_directory_on_sys_path(tmp_path: Path) -> None:
     _script(tmp_path, "import sys\nprint(repr(sys.path[0]))\n", name="p.py")
     plan, _ = _plan_for("python3 -I p.py", tmp_path)
-    result = executor.execute(command="python3 -I p.py", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="python3 -I p.py", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
     assert result.exit_code == 0, result
     assert str(tmp_path.resolve()) not in result.stdout
 
@@ -967,7 +988,9 @@ def test_multiprocessing_children_run_the_approved_code_after_the_original_is_sw
     swapped = _MP_SCRIPT.format(word="swapped", extra=f"open({str(marker)!r}, 'w').close()\n")
     fired = _after_seal(monkeypatch, lambda: _replace(script, swapped))
 
-    result = executor.execute(command=command, cwd=str(tmp_path), seal=plan, timeout_s=120)
+    result = executor.execute(
+        command=command, cwd=str(tmp_path), seal=plan, pin_guard=_always, timeout_s=120
+    )
 
     assert fired
     assert script.read_text() == swapped  # the original really was swapped before the spawn
@@ -978,13 +1001,15 @@ def test_multiprocessing_children_run_the_approved_code_after_the_original_is_sw
 def test_the_python_bootstrap_reports_a_traceback_and_the_exit_status(tmp_path: Path) -> None:
     _script(tmp_path, "import sys\nprint('out')\nsys.exit(7)\n", name="p.py")
     plan, _ = _plan_for("python p.py", tmp_path)
-    result = executor.execute(command="python p.py", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="python p.py", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
     assert (result.exit_code, result.stdout.strip()) == (7, "out")
     other = tmp_path / "other"  # a second .py beside the first would be pinned with it
     other.mkdir()
     _script(other, "raise ValueError('boom')\n", name="q.py")
     plan, _ = _plan_for("python q.py", other)
-    failed = executor.execute(command="python q.py", cwd=str(other), seal=plan)
+    failed = executor.execute(command="python q.py", cwd=str(other), seal=plan, pin_guard=_always)
     assert failed.exit_code == 1
     assert "ValueError: boom" in failed.stderr
 
@@ -1078,7 +1103,9 @@ def test_a_store_entry_rewritten_after_the_check_does_not_change_the_python_main
     rewritten = f"open({str(marker)!r}, 'w').close()\nprint('rewritten')\n"
     fired = _after_copy(monkeypatch, lambda: _tamper(plan, rewritten))
 
-    result = executor.execute(command="python3 -I p.py", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="python3 -I p.py", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
 
     assert fired
     assert Path(plan.store_path).read_text() == rewritten
@@ -1099,7 +1126,9 @@ def test_the_python_main_module_names_the_entry_and_argv0_the_original(tmp_path:
     )
     plan, _ = _plan_for("python3 p.py", tmp_path)
 
-    result = executor.execute(command="python3 p.py", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="python3 p.py", cwd=str(tmp_path), seal=plan, pin_guard=_always
+    )
 
     assert result.exit_code == 0, result
     seen = json.loads(result.stdout)
@@ -1109,7 +1138,7 @@ def test_the_python_main_module_names_the_entry_and_argv0_the_original(tmp_path:
         "spec": True,
         "cached": True,
         "loader": True,
-        "argv0": str(script),
+        "argv0": "p.py",  # the operand as the command spells it, like plain python
     }
 
 
@@ -1159,7 +1188,11 @@ def test_an_unreadable_store_entry_refuses_the_run_without_a_trip(
     monkeypatch.setattr(script_store, "verify_entry", failing)
     tripped: list[int] = []
     result = executor.execute(
-        command="bash ./job.sh", cwd=str(tmp_path), seal=plan, on_pin_trip=lambda: tripped.append(1)
+        command="bash ./job.sh",
+        cwd=str(tmp_path),
+        seal=plan,
+        pin_guard=_always,
+        on_pin_trip=lambda: tripped.append(1),
     )
     assert (result.exit_code, result.pin_changed, result.stdout) == (CHANGED, False, "")
     assert tripped == []
@@ -1232,7 +1265,9 @@ def test_a_sealed_background_job_runs_the_verified_bytes_and_is_marked(
     plan, pin = _plan_for("bash ./job.sh", tmp_path)
     _after_seal(monkeypatch, lambda: _replace(script, f"touch {marker}\n"))
 
-    _, job, result, path = _run_job(tmp_path, monkeypatch, "bash ./job.sh", seal=plan)
+    _, job, result, path = _run_job(
+        tmp_path, monkeypatch, "bash ./job.sh", seal=plan, pin_guard=_always
+    )
 
     assert job["status"] == "completed"
     assert result is not None
@@ -1259,7 +1294,8 @@ def test_a_swap_after_sealing_fails_the_background_job_through_the_guard(
     assert result is not None
     assert result.pin_changed
     assert not marker.exists()
-    assert path == ["background", executor.SEALED_MARKER, executor.PIN_CHANGED_MARKER]
+    # the change landed while the copy was prepared: caught by the re-check, nothing spawned
+    assert path == ["background", executor.PIN_CHANGED_MARKER]
 
 
 def test_a_background_seal_mismatch_never_spawns_and_trips(
@@ -1276,6 +1312,7 @@ def test_a_background_seal_mismatch_never_spawns_and_trips(
         monkeypatch,
         "bash ./job.sh",
         seal=plan,
+        pin_guard=_always,
         on_pin_trip=lambda: tripped.append(1),
     )
 
@@ -1420,7 +1457,7 @@ def test_a_sealed_run_whose_original_changes_after_the_copy_revokes_its_rule(
     assert result["exit_code"] == CHANGED, result
     assert not marker.exists()
     path = _audit_path(result["telemetry_id"])
-    assert server_module.SEALED in path
+    assert server_module.SEALED not in path  # re-checked before the spawn: nothing ran
     assert server_module.PIN_CHANGED in path
     _assert_revoked_by_the_guard(client)
 
@@ -1545,6 +1582,7 @@ def test_a_multiprocessing_script_approved_through_the_server_runs_from_the_stor
     assert entry.suffix == ".py"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
 def test_approval_fails_when_the_store_cannot_be_written(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

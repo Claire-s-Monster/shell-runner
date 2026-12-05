@@ -120,6 +120,7 @@ def test_any_unexpected_failure_is_unavailable(
         executor.prepare_store_entry(plan)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
 def test_an_unwritable_store_is_unavailable(tmp_path: Path) -> None:
     plan = _plan(tmp_path)
     state = Path(plan.store_path).parent.parent
@@ -213,6 +214,7 @@ def test_no_memfd_refuses_the_run_without_a_trip(
         command="bash ./x.sh",
         cwd=str(tmp_path),
         seal=plan,
+        pin_guard=lambda: True,
         on_pin_trip=lambda: tripped.append(1),
     )
     assert result.exit_code == executor.PIN_CHANGED_EXIT
@@ -259,8 +261,11 @@ def test_the_inline_run_closes_the_memfd_when_the_spawn_fails(
 
     monkeypatch.setattr(executor.subprocess, "Popen", failing_popen)
     fds_before = _open_fds()
-    result = executor.execute(command="bash ./x.sh", cwd=str(tmp_path), seal=plan)
+    result = executor.execute(
+        command="bash ./x.sh", cwd=str(tmp_path), seal=plan, pin_guard=lambda: True
+    )
     assert result.exit_code == -2
+    assert not result.sealed  # no child started, so nothing ran from the stored copy
     assert _open_fds() == fds_before
 
 

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from shell_runner import executor, rules, script_pin, script_store
@@ -1344,7 +1345,9 @@ def test_the_dispatch_plans_a_seal_only_for_a_script_run(
         raise RuntimeError("parser bug")
 
     monkeypatch.setattr(script_pin, "seal_plan", boom)
-    assert srv._seal_plan_for(SCRIPT_CMD, str(tmp_path), ctx) is None  # detect-only, not a failure
+    with pytest.raises(HTTPException) as refused:  # fail closed: never run the original by path
+        srv._seal_plan_for(SCRIPT_CMD, str(tmp_path), ctx)
+    assert refused.value.status_code == 500
 
 
 # --- the script store: written at approval, garbage-collected on revocation (#158 / #160) ---
