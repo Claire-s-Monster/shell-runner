@@ -36,6 +36,7 @@ class EdgeGlow:
         self.active = False
         self.windows: list[Any] = []
         self.timer: int | None = None
+        self.warned_no_shapes = False
         self.composited = False
         self.started = 0.0
         self.opacity = glow.PULSE_MAX
@@ -71,17 +72,23 @@ class EdgeGlow:
     def _create_windows(self) -> None:
         import cairo  # pycairo; an empty Region is the click-through input shape
 
+        display = self.gdk.Display.get_default()
+        if not display.supports_input_shapes():
+            # Without input shapes the strips would swallow edge clicks: no glow.
+            if not self.warned_no_shapes:
+                self.warned_no_shapes = True
+                banner.log("edge glow disabled: display does not support input shapes")
+            return
         screen = self.gdk.Screen.get_default()
         visual = screen.get_rgba_visual() if screen.is_composited() else None
         self.composited = visual is not None
         thickness = glow.THICKNESS_PX if self.composited else glow.FALLBACK_THICKNESS_PX
-        display = self.gdk.Display.get_default()
         monitors = [display.get_monitor(i) for i in range(display.get_n_monitors())]
         for monitor in monitors:
             geo = monitor.get_geometry()
             rects = glow.edge_rects(geo.x, geo.y, geo.width, geo.height, thickness)
             for edge, rect in rects.items():
-                self.windows.append(self._strip(cairo, edge, rect, visual))
+                self._strip(cairo, edge, rect, visual)  # registers itself in self.windows
         for window in self.windows:
             window.show()
 
@@ -89,6 +96,7 @@ class EdgeGlow:
         gtk, gdk = self.gtk, self.gdk
         x, y, width, height = rect
         window = gtk.Window(type=gtk.WindowType.TOPLEVEL)
+        self.windows.append(window)  # teardown owns it even if configuration raises below
         window.set_title("shell-runner glow")
         window.set_type_hint(gdk.WindowTypeHint.NOTIFICATION)  # not DOCK: reserves nothing
         window.set_decorated(False)

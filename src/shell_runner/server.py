@@ -1154,7 +1154,7 @@ async def _reprompt_script_changed(
                     "executed. Review the script and approve again via shell_approve_pending"
                 )
             ),
-            next_steps=_prompt_next_steps(prompt_id),
+            next_steps=_prompt_next_steps(prompt_id, drop_old_token=True),
             detach=req.detach,
         ),
     )
@@ -3101,23 +3101,37 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
     ),
     "waiting": (
         "No decision yet on prompt {id}; a human is reviewing it in the desktop banner. "
-        "Re-issue the identical call (same command, cwd, agent_id, detach, approval_wait_s) "
-        "to keep waiting; it re-attaches to prompt {id}. Keep re-issuing it until state is "
-        "'approved' (then re-issue once more to run it), 'denied' or 'expired'. "
+        "Re-issue the identical call (same command, cwd, agent_id, detach) with "
+        "approval_wait_s=15 to keep waiting; it re-attaches to prompt {id}. Keep re-issuing "
+        "it until state is 'approved' (then re-issue once more to run it), 'denied' or "
+        "'expired'; on 'denied' or 'expired' stop (a re-issue would open a fresh prompt). "
         + _SILENT_WAIT
         + " A primary session may instead approve it via shell_approve_pending."
     ),
 }
 
 
-def _prompt_next_steps(prompt_id: str, detach_rerun: str = "") -> str:
-    """next_steps of a fresh prompt_required response (issue #176): wait for the banner."""
+def _prompt_next_steps(
+    prompt_id: str, detach_rerun: str = "", *, drop_old_token: bool = False
+) -> str:
+    """next_steps of a fresh prompt_required response (issue #176): wait for the banner.
+
+    *drop_old_token*: a replacement prompt after a spent approval; the caller's earlier
+    approve_token is consumed and must not be sent again.
+    """
+    token_note = (
+        "Re-issue WITHOUT the old approve_token (it was spent by the earlier approval). "
+        if drop_old_token
+        else ""
+    )
     return (
         f"Prompt {prompt_id} needs approval; a human reviews it in the desktop banner. "
+        f"{token_note}"
         "Re-issue the identical shell_execute call (same command, cwd, agent_id, detach) "
         f"with approval_wait_s=15; it re-attaches to prompt {prompt_id}. Keep re-issuing it "
         "until state is 'approved' (then re-issue once more to run it), 'denied' or "
-        f"'expired'. {_SILENT_WAIT} A primary session may instead approve prompt "
+        "'expired'; on 'denied' or 'expired' stop and do not re-issue (a re-issue would "
+        f"open a fresh prompt). {_SILENT_WAIT} A primary session may instead approve prompt "
         f"{prompt_id} via shell_approve_pending; then shell_wait(prompt_id='{prompt_id}', "
         "agent_id='<your agent_id>') returns the approve_token for a re-run with the "
         "identical command, cwd and agent_id." + detach_rerun
