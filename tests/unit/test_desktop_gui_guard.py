@@ -15,7 +15,7 @@ import pytest
 from shell_runner import banner
 
 SRC = Path(banner.__file__).resolve().parent
-GUI_MODULES = ("notifier.py", "tray.py", "banner_ui.py")
+GUI_MODULES = ("notifier.py", "tray.py", "banner_ui.py", "banner_glow.py", "glow.py")
 
 
 @pytest.mark.parametrize("name", GUI_MODULES)
@@ -69,3 +69,11 @@ def test_banner_ui_imports_gi_only_inside_functions() -> None:
     gi_imports = [node for node in ast.walk(tree) if _imports_gi(node)]
     assert gi_imports, "main() must import gi"
     assert all(id(node) in in_functions for node in gi_imports)
+
+
+def test_banner_glow_imports_gi_and_cairo_only_inside_functions() -> None:
+    tree = ast.parse((SRC / "banner_glow.py").read_text())
+    for node in tree.body:  # module level: no gi, no cairo
+        assert not _imports_gi(node)
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] != "cairo" for alias in node.names)

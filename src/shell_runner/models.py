@@ -56,9 +56,11 @@ class ExecuteRequest(BaseModel):
         default=None,
         allow_inf_nan=False,
         description=(
-            "Opt-in (issue #119): on prompt_required, wait up to this many seconds for "
-            "the approver's decision. Clamped to [0, 15] and to an 18s per-call deadline. "
-            "None or 0 returns at once."
+            "On prompt_required (a human reviews the command in the desktop banner), wait "
+            "up to this many seconds for the decision; pass 15 (issues #119, #176). Clamped "
+            "to [0, 15] and to an 18s per-call deadline; None or 0 returns at once. Keep "
+            "re-issuing the identical call silently (it re-attaches to the same prompt) "
+            "until the state is approved (then re-issue once to run), denied or expired."
         ),
     )
 

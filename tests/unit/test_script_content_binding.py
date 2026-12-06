@@ -284,6 +284,18 @@ def test_retry_after_script_change_reattaches_to_replacement_prompt(
     assert calls == []
 
 
+def test_replacement_prompt_next_steps_drop_the_spent_token(
+    client: TestClient, script: Path, tmp_path: Path
+) -> None:
+    prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    _approve(client, prompt["id"])
+    script.write_text("echo rewritten\n")
+
+    steps = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]["next_steps"]
+    assert "WITHOUT the old approve_token" in steps
+    assert "approval_wait_s=15" in steps
+
+
 def test_replacement_prompt_honours_approval_wait(
     client: TestClient, script: Path, tmp_path: Path
 ) -> None:
@@ -296,6 +308,7 @@ def test_replacement_prompt_honours_approval_wait(
     assert data["prompt"]["id"] != prompt["id"]
     assert data["prompt"]["state"] == "waiting"
     assert data["prompt"]["waited_s"] is not None
+    assert "WITHOUT the old approve_token" in data["prompt"]["next_steps"]
 
 
 def test_rewritten_script_with_token_reprompts_and_burns(

@@ -1154,19 +1154,14 @@ async def _reprompt_script_changed(
                     "executed. Review the script and approve again via shell_approve_pending"
                 )
             ),
-            next_steps=(
-                f"A primary session must approve prompt {prompt_id} via shell_approve_pending. "
-                f"Meanwhile call shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') "
-                "until state is 'approved', then re-run shell_execute with the identical "
-                "command, cwd and agent_id plus approve_token."
-            ),
+            next_steps=_prompt_next_steps(prompt_id, drop_old_token=True),
             detach=req.detach,
         ),
     )
     # issue #119: a caller that opted into the wait gets it on the replacement prompt too.
     if not req.approval_wait_s or resp.prompt is None:
         return resp
-    return await _wait_on_prompt(resp, resp.prompt, req.approval_wait_s, t0)
+    return await _wait_on_prompt(resp, resp.prompt, req.approval_wait_s, t0, drop_old_token=True)
 
 
 async def _execute_approved_command(
@@ -2203,13 +2198,7 @@ async def _execute_classified(
         category=cls.matched_rule.category if cls.matched_rule else None,
         tier=int(cls.tier),
         why=why,
-        next_steps=(
-            f"A primary session must approve prompt {prompt_id} via shell_approve_pending. "
-            f"Meanwhile call shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') "
-            "repeatedly until state is 'approved', then re-run shell_execute with the "
-            "identical command, cwd and agent_id plus approve_token. "
-            "Stop if state is 'denied' or 'expired'." + detach_rerun
-        ),
+        next_steps=_prompt_next_steps(prompt_id, detach_rerun),
         detach=req.detach,
         reattached=reattached,
     )
@@ -3092,6 +3081,15 @@ _EXECUTE_PROMPT_STATES: dict[str, ExecutePromptState] = {
 }
 
 
+_DROP_OLD_TOKEN_NOTE = (
+    "Re-issue WITHOUT the old approve_token (it was spent by the earlier approval). "
+)
+
+_SILENT_WAIT = (
+    "Do this silently: do not ask the user in chat to confirm or announce the approval, "
+    "and do not give up early; the user needs time to read the command."
+)
+
 # next_steps after an approval wait. A wait never yields an approve_token and does not
 # need shell_wait: the caller re-issues the identical call.
 _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
@@ -3106,11 +3104,38 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
         "a new approval."
     ),
     "waiting": (
-        "No decision yet on prompt {id}. Re-issue the identical call (same command, cwd, "
-        "agent_id, detach, approval_wait_s) to keep waiting; it re-attaches to prompt {id}. "
-        "Stop if state is 'denied' or 'expired'."
+        "No decision yet on prompt {id}; a human is reviewing it in the desktop banner. "
+        "Re-issue the identical call (same command, cwd, agent_id, detach) with "
+        "approval_wait_s=15 to keep waiting; it re-attaches to prompt {id}. Keep re-issuing "
+        "it until state is 'approved' (then re-issue once more to run it), 'denied' or "
+        "'expired'; on 'denied' or 'expired' stop (a re-issue would open a fresh prompt). "
+        + _SILENT_WAIT
+        + " A primary session may instead approve it via shell_approve_pending."
     ),
 }
+
+
+def _prompt_next_steps(
+    prompt_id: str, detach_rerun: str = "", *, drop_old_token: bool = False
+) -> str:
+    """next_steps of a fresh prompt_required response (issue #176): wait for the banner.
+
+    *drop_old_token*: a replacement prompt after a spent approval; the caller's earlier
+    approve_token is consumed and must not be sent again.
+    """
+    token_note = _DROP_OLD_TOKEN_NOTE if drop_old_token else ""
+    return (
+        f"Prompt {prompt_id} needs approval; a human reviews it in the desktop banner. "
+        f"{token_note}"
+        "Re-issue the identical shell_execute call (same command, cwd, agent_id, detach) "
+        f"with approval_wait_s=15; it re-attaches to prompt {prompt_id}. Keep re-issuing it "
+        "until state is 'approved' (then re-issue once more to run it), 'denied' or "
+        "'expired'; on 'denied' or 'expired' stop and do not re-issue (a re-issue would "
+        f"open a fresh prompt). {_SILENT_WAIT} A primary session may instead approve prompt "
+        f"{prompt_id} via shell_approve_pending; then shell_wait(prompt_id='{prompt_id}', "
+        "agent_id='<your agent_id>') returns the approve_token for a re-run with the "
+        "identical command, cwd and agent_id." + detach_rerun
+    )
 
 
 def _approval_wait_budget(requested_s: float, elapsed_s: float) -> float:
@@ -3124,7 +3149,12 @@ def _execute_prompt_state(row: dict | None) -> ExecutePromptState:
 
 
 async def _wait_on_prompt(
-    resp: ExecuteResponse, prompt: ExecutePromptInfo, requested_s: float, t0: float
+    resp: ExecuteResponse,
+    prompt: ExecutePromptInfo,
+    requested_s: float,
+    t0: float,
+    *,
+    drop_old_token: bool = False,
 ) -> ExecuteResponse:
     """Opt-in bounded wait for the decision on resp's prompt (issue #119).
 
@@ -3146,11 +3176,15 @@ async def _wait_on_prompt(
         )
         return resp
     state = _execute_prompt_state(row)
+    next_steps = _WAIT_NEXT_STEPS[state].format(id=prompt.id)
+    if drop_old_token and state in ("waiting", "approved"):
+        # A replacement prompt after a spent approval: keep the old-token warning.
+        next_steps = _DROP_OLD_TOKEN_NOTE + next_steps
     waited = prompt.model_copy(
         update={
             "state": state,
             "waited_s": time.monotonic() - started,
-            "next_steps": _WAIT_NEXT_STEPS[state].format(id=prompt.id),
+            "next_steps": next_steps,
         }
     )
     decision = "denied" if state == "denied" else "prompt_required"

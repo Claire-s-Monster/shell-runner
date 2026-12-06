@@ -124,6 +124,10 @@ To run it as a systemd user service, copy `scripts/shell-runner-notify.service.e
 
 - `POST /pending` is unauthenticated, so keep the server bound to `127.0.0.1` (guarded by `tests/unit/test_service_bind.py`).
 
+### Banner screen-edge glow (#176)
+
+While at least one prompt is pending, the approval banner (`python3 -m shell_runner.banner_ui`) also draws a thin amber (`#FFB000`) glow along all four edges of every monitor, pulsing gently, so a waiting prompt is hard to miss. The strips are click-through (empty input shape), never take focus and reserve no screen space; without a compositor they are a solid 3px line. The glow hides when nothing is pending (or the server is unreachable) and follows monitor changes. Disable it with `--no-glow` or `SHELL_RUNNER_BANNER_GLOW=0`; set the colour with `SHELL_RUNNER_BANNER_GLOW_COLOR=#RRGGBB` (bad values fall back to amber). The click-through input shape needs pycairo with GObject support (`sudo apt install python3-gi-cairo`); without it the banner runs without the glow and logs why.
+
 ## Approval precedence & agent_cap
 
 When a command is classified, `_apply_template_approval` (server.py) may
@@ -202,6 +206,14 @@ never re-used. The audit row of a re-attached call carries a `reattached` tag in
 | `expired` | `prompt_required` | stop (also reported for a prompt swept by cleanup) |
 | `consumed` | `prompt_required` | an earlier identical call used the approval; re-issue to request a new one |
 | `waiting` | `prompt_required` | re-issue the identical call to keep waiting (re-attaches) |
+
+**Agents wait for the banner decision (#176).** A human reviews each prompt in the
+desktop banner, so the tool description and every `prompt_required`/`waiting`
+`next_steps` tell agents to pass `approval_wait_s=15` and keep re-issuing the
+identical call until the state is `approved` (then re-issue once to run),
+`denied` or `expired` — silently (no asking the user in chat to confirm or
+announce the approval) and without giving up early. A primary session may still
+approve via `shell_approve_pending` instead.
 
 `approve_once` (and every `detach=true` approval, since template/verb approvals
 are downgraded for detached runs) is single-use: one re-call runs, the next
