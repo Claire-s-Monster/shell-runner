@@ -12,9 +12,23 @@ import pytest
 from shell_runner import banner_glow
 
 
-def _fake_gdk(*, input_shapes: bool = True, monitors: int = 1) -> MagicMock:
+class GdkX11Display:
+    """Stands in for the X11 display class (the name is what the backend check reads)."""
+
+
+class GdkWaylandDisplay:
+    """Stands in for the Wayland display class."""
+
+
+def _fake_gdk(
+    *, input_shapes: bool = True, monitors: int = 1, display_cls: type = GdkX11Display
+) -> MagicMock:
     gdk = MagicMock()
-    display = gdk.Display.get_default.return_value
+    display = display_cls()  # a real instance: the check reads type(display).__name__
+    display.supports_input_shapes = MagicMock(return_value=input_shapes)
+    display.get_n_monitors = MagicMock(return_value=monitors)
+    display.get_monitor = MagicMock()
+    gdk.Display.get_default.return_value = display
     display.supports_input_shapes.return_value = input_shapes
     display.get_n_monitors.return_value = monitors
     geo = display.get_monitor.return_value.get_geometry.return_value
@@ -69,6 +83,33 @@ def test_unsupported_input_shapes_means_no_strips_and_one_log_line(
     assert edge_glow.windows == []
     assert edge_glow.timer is None
     assert len([m for m in logged if "input shapes" in m]) == 1
+
+
+def test_non_x11_display_means_no_strips_and_one_log_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: list[str] = []
+    monkeypatch.setattr(banner_glow.banner, "log", logged.append)
+    gtk = MagicMock()
+    edge_glow = _glow(gtk, _fake_gdk(display_cls=GdkWaylandDisplay))
+
+    edge_glow.set_active(True)
+    edge_glow.set_active(False)
+    edge_glow.set_active(True)
+
+    gtk.Window.assert_not_called()
+    assert edge_glow.windows == []
+    assert edge_glow.timer is None
+    assert len([m for m in logged if "X11" in m]) == 1
+
+
+def test_x11_display_builds_strips() -> None:
+    gtk = MagicMock()
+    edge_glow = _glow(gtk, _fake_gdk(display_cls=GdkX11Display))
+
+    edge_glow.set_active(True)
+
+    assert len(edge_glow.windows) == 4
 
 
 def test_supported_input_shapes_builds_four_strips_per_monitor() -> None:

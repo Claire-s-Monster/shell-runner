@@ -37,6 +37,7 @@ class EdgeGlow:
         self.windows: list[Any] = []
         self.timer: int | None = None
         self.warned_no_shapes = False
+        self.warned_not_x11 = False
         self.composited = False
         self.started = 0.0
         self.opacity = glow.PULSE_MAX
@@ -73,6 +74,12 @@ class EdgeGlow:
         import cairo  # pycairo; an empty Region is the click-through input shape
 
         display = self.gdk.Display.get_default()
+        if "X11" not in type(display).__name__:
+            # Wayland ignores move() on toplevels: strips would land inside the desktop.
+            if not self.warned_not_x11:
+                self.warned_not_x11 = True
+                banner.log("edge glow disabled: only shown on X11 displays")
+            return
         if not display.supports_input_shapes():
             # Without input shapes the strips would swallow edge clicks: no glow.
             if not self.warned_no_shapes:

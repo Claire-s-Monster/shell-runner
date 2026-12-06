@@ -1161,7 +1161,7 @@ async def _reprompt_script_changed(
     # issue #119: a caller that opted into the wait gets it on the replacement prompt too.
     if not req.approval_wait_s or resp.prompt is None:
         return resp
-    return await _wait_on_prompt(resp, resp.prompt, req.approval_wait_s, t0)
+    return await _wait_on_prompt(resp, resp.prompt, req.approval_wait_s, t0, drop_old_token=True)
 
 
 async def _execute_approved_command(
@@ -3081,6 +3081,10 @@ _EXECUTE_PROMPT_STATES: dict[str, ExecutePromptState] = {
 }
 
 
+_DROP_OLD_TOKEN_NOTE = (
+    "Re-issue WITHOUT the old approve_token (it was spent by the earlier approval). "
+)
+
 _SILENT_WAIT = (
     "Do this silently: do not ask the user in chat to confirm or announce the approval, "
     "and do not give up early; the user needs time to read the command."
@@ -3119,11 +3123,7 @@ def _prompt_next_steps(
     *drop_old_token*: a replacement prompt after a spent approval; the caller's earlier
     approve_token is consumed and must not be sent again.
     """
-    token_note = (
-        "Re-issue WITHOUT the old approve_token (it was spent by the earlier approval). "
-        if drop_old_token
-        else ""
-    )
+    token_note = _DROP_OLD_TOKEN_NOTE if drop_old_token else ""
     return (
         f"Prompt {prompt_id} needs approval; a human reviews it in the desktop banner. "
         f"{token_note}"
@@ -3149,7 +3149,12 @@ def _execute_prompt_state(row: dict | None) -> ExecutePromptState:
 
 
 async def _wait_on_prompt(
-    resp: ExecuteResponse, prompt: ExecutePromptInfo, requested_s: float, t0: float
+    resp: ExecuteResponse,
+    prompt: ExecutePromptInfo,
+    requested_s: float,
+    t0: float,
+    *,
+    drop_old_token: bool = False,
 ) -> ExecuteResponse:
     """Opt-in bounded wait for the decision on resp's prompt (issue #119).
 
@@ -3171,11 +3176,15 @@ async def _wait_on_prompt(
         )
         return resp
     state = _execute_prompt_state(row)
+    next_steps = _WAIT_NEXT_STEPS[state].format(id=prompt.id)
+    if drop_old_token and state in ("waiting", "approved"):
+        # A replacement prompt after a spent approval: keep the old-token warning.
+        next_steps = _DROP_OLD_TOKEN_NOTE + next_steps
     waited = prompt.model_copy(
         update={
             "state": state,
             "waited_s": time.monotonic() - started,
-            "next_steps": _WAIT_NEXT_STEPS[state].format(id=prompt.id),
+            "next_steps": next_steps,
         }
     )
     decision = "denied" if state == "denied" else "prompt_required"

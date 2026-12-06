@@ -308,6 +308,7 @@ def test_replacement_prompt_honours_approval_wait(
     assert data["prompt"]["id"] != prompt["id"]
     assert data["prompt"]["state"] == "waiting"
     assert data["prompt"]["waited_s"] is not None
+    assert "WITHOUT the old approve_token" in data["prompt"]["next_steps"]
 
 
 def test_rewritten_script_with_token_reprompts_and_burns(
