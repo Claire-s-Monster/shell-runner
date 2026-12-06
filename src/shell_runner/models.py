@@ -186,7 +186,7 @@ class ApproveResponse(BaseModel):
     # issue #153: the script_approvals row an approve_script created
     script_approval_id: int | None = None
     # issue #181: a deny wrote the command's permanent ban, even when the prompt was already
-    # consumed/expired (then applied is False but the ban is real).
+    # consumed/expired (applied is True then too: it includes a successful ban write).
     ban_written: bool = False
 
 

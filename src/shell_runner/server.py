@@ -1301,12 +1301,6 @@ async def _execute_approved_command(
             telemetry_id=telemetry_id,
         )
 
-    # issue #181: re-check the ban after the approval was consumed and right before dispatch,
-    # so a deny that committed since the first lookup still wins (narrows, not closes, the race).
-    late_ban = await asyncio.to_thread(db.get_deny_ban, req.command)
-    if late_ban is not None:
-        return await _denied_by_ban(req, recheck_cls, late_ban, telemetry_writer, t0)
-
     # A prompt stored without a pin that now has something to pin counts as changed, and
     # so does one whose command became unpinnable since. Only an approve_once of a prompt
     # already recorded as unpinnable runs unbound (issue #177): there is nothing to verify.
@@ -1635,6 +1629,8 @@ async def _dispatch_approved(
         ctx = dataclasses.replace(ctx, approval_rule=rule)
 
     if req.detach:
+        if (refused := await _ban_guard(req, ctx, telemetry_writer, t0)) is not None:
+            return refused  # issue #181: pre-spawn guard (systemd unit path)
         # timeout_s is deliberately not passed: the unit's RuntimeMaxSec is the ceiling.
         telemetry_id = str(uuid.uuid4())
         job_id = str(uuid.uuid4())
@@ -1698,6 +1694,9 @@ async def _dispatch_approved(
         if seal is not None:
             seal_kwargs = {"seal": seal, "on_pin_trip": _pin_trip(ctx)}
             sealed_path = seal.real_path
+    # issue #181: the pre-spawn guard, after the async pin validation / seal above
+    if (refused := await _ban_guard(req, ctx, telemetry_writer, t0)) is not None:
+        return refused
     if req.run_in_background or req.output_mode == "file":
         telemetry_id = str(uuid.uuid4())
         await _record(
@@ -1856,6 +1855,69 @@ async def _denied_by_ban(
     t0: float,
 ) -> ExecuteResponse:
     """Refuse a banned command (issue #181): decision 'denied', no prompt, audited."""
+    return await _denied_by_ban_fields(
+        req,
+        ban,
+        telemetry_writer,
+        t0,
+        template=cls.template,
+        command_tier=int(cls.command_tier),
+        final_tier=int(cls.tier),
+        rule_pattern=cls.matched_rule.pattern if cls.matched_rule else None,
+        rule_category=cls.matched_rule.category if cls.matched_rule else None,
+        decision_path=list(cls.decision_path),
+        normalizer_warnings=list(cls.normalizer_warnings),
+        protected_path_match=cls.protected_path_json,
+        flagged=int(cls.flagged),
+    )
+
+
+async def _ban_guard(
+    req: ExecuteRequest,
+    ctx: _DispatchContext,
+    telemetry_writer: TelemetryWriter | None,
+    t0: float,
+) -> ExecuteResponse | None:
+    """The one pre-spawn ban check (issue #181), called by _dispatch_approved immediately
+    before the subprocess / systemd spawn on every path (token, durable approval, template,
+    verb and script-rule dispatch), after any async pin validation. A deny that committed
+    since the early lookups wins: the response is 'denied' and nothing is spawned."""
+    ban = await asyncio.to_thread(db.get_deny_ban, req.command)
+    if ban is None:
+        return None
+    return await _denied_by_ban_fields(
+        req,
+        ban,
+        telemetry_writer,
+        t0,
+        template=ctx.template,
+        command_tier=ctx.command_tier,
+        final_tier=ctx.final_tier,
+        rule_pattern=ctx.matched_rule_pattern,
+        rule_category=ctx.matched_rule_category,
+        decision_path=list(ctx.decision_path),
+        normalizer_warnings=list(ctx.normalizer_warnings),
+        protected_path_match=ctx.protected_path_match,
+        flagged=ctx.flagged,
+    )
+
+
+async def _denied_by_ban_fields(
+    req: ExecuteRequest,
+    ban: dict,
+    telemetry_writer: TelemetryWriter | None,
+    t0: float,
+    *,
+    template: str,
+    command_tier: int,
+    final_tier: int,
+    rule_pattern: str | None,
+    rule_category: str | None,
+    decision_path: list[str],
+    normalizer_warnings: list[str],
+    protected_path_match: Any,
+    flagged: int,
+) -> ExecuteResponse:
     duration_ms = int((time.monotonic() - t0) * 1000)
     telemetry_id = str(uuid.uuid4())
     row: dict[str, Any] = {
@@ -1863,20 +1925,20 @@ async def _denied_by_ban(
         "agent_id": req.agent_id,
         "cwd": req.cwd,
         "raw_cmd": req.command,
-        "normalized_template": cls.template,
-        "command_tier": int(cls.command_tier),
-        "final_tier": int(cls.tier),
+        "normalized_template": template,
+        "command_tier": command_tier,
+        "final_tier": final_tier,
         "decision": "denied",
-        "matched_rule_pattern": cls.matched_rule.pattern if cls.matched_rule else None,
-        "matched_rule_category": cls.matched_rule.category if cls.matched_rule else None,
+        "matched_rule_pattern": rule_pattern,
+        "matched_rule_category": rule_category,
         "exit_code": None,
         "stdout_bytes": 0,
         "stderr_bytes": 0,
         "duration_ms": duration_ms,
-        "decision_path": [*cls.decision_path, "deny_ban"],
-        "normalizer_warnings": list(cls.normalizer_warnings),
-        "protected_path_match": cls.protected_path_json,
-        "flagged": int(cls.flagged),
+        "decision_path": [*decision_path, "deny_ban"],
+        "normalizer_warnings": normalizer_warnings,
+        "protected_path_match": protected_path_match,
+        "flagged": flagged,
     }
     if telemetry_writer is not None:
         await telemetry_writer.submit(**row)
@@ -1889,8 +1951,8 @@ async def _denied_by_ban(
     )
     return ExecuteResponse(
         decision="denied",
-        tier=int(cls.tier),
-        matched_rule=cls.matched_rule.pattern if cls.matched_rule else None,
+        tier=final_tier,
+        matched_rule=rule_pattern,
         exit_code=None,
         stdout="",
         stderr=note,
@@ -1946,10 +2008,12 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
                 detail="approve_token does not match: " + "; ".join(mismatches),
             )
         # issue #181: an approval cannot lift a ban, so a token for a banned command is void.
+        # T0 keeps precedence (its own denial runs in _execute_approved_command's recheck).
         ban = await asyncio.to_thread(db.get_deny_ban, req.command)
         if ban is not None:
             ban_cls = await offload.classify_async(req.command, req.cwd, req.agent_id)
-            return await _denied_by_ban(req, ban_cls, ban, telemetry_writer, t0)
+            if Tier.DENY not in (ban_cls.tier, ban_cls.command_tier):
+                return await _denied_by_ban(req, ban_cls, ban, telemetry_writer, t0)
         if req.detach:
             await _refuse_if_detach_full()  # before consume: a refusal must not burn the token
         prompt = await asyncio.to_thread(db.consume_approve_token, token=req.approve_token)
@@ -2067,11 +2131,6 @@ async def _execute_classified(
 
     # T1/T2 — auto-execute
     if cls.tier in (Tier.AUTO_LOG, Tier.AUTO_CAPPED):
-        if cls.approval_rule is not None:
-            # issue #181: re-check the ban right before a rule-promoted dispatch.
-            rule_ban = await asyncio.to_thread(db.get_deny_ban, req.command)
-            if rule_ban is not None:
-                return await _denied_by_ban(req, cls, rule_ban, telemetry_writer, t0)
         try:
             return await _dispatch_approved(
                 req,
@@ -3353,13 +3412,15 @@ async def _wait_on_prompt(
         return resp
     state = _execute_prompt_state(row)
     next_steps = _WAIT_NEXT_STEPS[state].format(id=prompt.id)
-    # only claim a ban that exists: it may have been revoked since the deny
-    if (
-        state == "denied"
-        and row is not None
-        and await asyncio.to_thread(db.get_deny_ban, row["raw_cmd"]) is None
-    ):
-        next_steps = _DENIED_NO_BAN_STEPS.format(id=prompt.id)
+    if state in ("denied", "expired", "consumed"):
+        # an active ban wins over "re-issue" guidance; and only claim a ban that exists
+        # (it may have been revoked since the deny)
+        active_ban = await asyncio.to_thread(db.get_deny_ban, prompt.raw_cmd)
+        if active_ban is not None:
+            state = "denied"
+            next_steps = _WAIT_NEXT_STEPS["denied"].format(id=prompt.id)
+        elif state == "denied":
+            next_steps = _DENIED_NO_BAN_STEPS.format(id=prompt.id)
     busy_update: dict[str, Any] = {}
     if retry_after is not None:
         busy_update = {"slots_busy": True, "retry_after_s": retry_after}

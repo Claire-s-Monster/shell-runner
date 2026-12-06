@@ -219,6 +219,92 @@ def test_ban_applies_to_auto_executable_tiers_too(
     )
 
 
+def _ban_now(command: str, cwd: Path) -> None:
+    """Write a ban the way a concurrent deny would."""
+    with srv.db._write_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT OR REPLACE INTO deny_bans (command_key, command, cwd, prompt_id, denied_at,"
+            " denied_by) VALUES (?, ?, ?, 'race', '2026-01-01T00:00:00', 'primary')",
+            (command_key(command), command, str(cwd)),
+        )
+        conn.execute("COMMIT")
+
+
+def test_ban_written_after_token_consumption_still_blocks_the_spawn(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command = COMMAND  # T3: prompts, then runs on the token
+    pid = _execute(client, tmp_path, command=command)["prompt"]["id"]
+    token = srv.db.approve_prompt(prompt_id=pid, decision="approve_once")
+    real = srv._approved_pin_unchanged
+
+    def pin_validation_with_a_racing_deny(*args: object, **kwargs: object) -> bool:
+        _ban_now(command, tmp_path)  # the deny commits after consumption, before the spawn
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(srv, "_approved_pin_unchanged", pin_validation_with_a_racing_deny)
+    resp = client.post(
+        "/execute",
+        json={"command": command, "cwd": str(tmp_path), "agent_id": AGENT, "approve_token": token},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["decision"] == "denied"
+    assert resp.json()["stdout"] == ""  # `expr 40 + 2` would have printed 42
+
+
+def test_ban_written_during_script_rule_pin_validation_blocks_the_spawn(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from shell_runner.models import ExecuteRequest
+
+    marker = tmp_path / "ran-rule"
+    command = f"touch {marker}"
+
+    def seal_with_a_racing_deny(*_args: object, **_kwargs: object) -> None:
+        _ban_now(command, tmp_path)
+
+    monkeypatch.setattr(srv, "_seal_plan_for", seal_with_a_racing_deny)
+    ctx = srv._DispatchContext(
+        template=command,
+        command_tier=1,
+        final_tier=1,
+        matched_rule_pattern=None,
+        matched_rule_category=None,
+        decision_path=["script_rule"],
+        normalizer_warnings=[],
+        protected_path_match=None,
+        flagged=0,
+        script_stats={"x": object()},  # type: ignore[dict-item]
+    )
+    req = ExecuteRequest(command=command, cwd=str(tmp_path), agent_id=AGENT)
+    resp = asyncio.run(srv._dispatch_approved(req, ctx, None, None, 0.0))
+    assert resp.decision == "denied"
+    assert not marker.exists()
+
+
+def test_wait_reports_an_active_ban_over_expired_guidance(
+    client: TestClient, tmp_path: Path
+) -> None:
+    import asyncio
+    import time
+
+    from shell_runner.models import ExecuteResponse
+
+    resp = ExecuteResponse(**_execute(client, tmp_path))
+    assert resp.prompt is not None
+    with srv.db._conn() as conn:
+        conn.execute("UPDATE pending_prompts SET expires_at = '2000-01-01T00:00:00+00:00'")
+    _ban_now(COMMAND, tmp_path)
+    waited = asyncio.run(srv._wait_on_prompt(resp, resp.prompt, 0.0, time.monotonic(), AGENT))
+    assert waited.decision == "denied"
+    assert waited.prompt is not None
+    assert waited.prompt.state == "denied"
+    assert "banned" in (waited.prompt.next_steps or "")
+
+
 def test_classify_reports_banned(client: TestClient, tmp_path: Path) -> None:
     body = {"command": COMMAND, "cwd": str(tmp_path), "agent_id": AGENT}
     assert client.post("/classify", json=body).json()["banned"] is False
