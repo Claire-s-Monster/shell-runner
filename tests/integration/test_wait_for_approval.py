@@ -397,6 +397,71 @@ def test_saturated_semaphore_returns_waiting_immediately(
     prompt = _execute(client, tmp_path, approval_wait_s=5)["prompt"]
     assert prompt["state"] == "waiting"
     assert prompt["waited_s"] < 1
+    assert prompt["slots_busy"] is True
+    assert 1 <= prompt["retry_after_s"] <= 15
+    assert "retry_after_s" in prompt["next_steps"]
+    assert "re-issue immediately" not in prompt["next_steps"].lower()
+
+
+def test_busy_retry_after_grows_and_is_capped(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(srv, "_wait_semaphore", asyncio.Semaphore(0))
+    srv._busy_hits.clear()
+    delays = [
+        _execute(client, tmp_path, approval_wait_s=5)["prompt"]["retry_after_s"] for _ in range(7)
+    ]
+    assert delays[1] > delays[0]
+    assert delays[3] > delays[1]
+    assert all(d <= 15 for d in delays)
+    assert delays[-1] >= 12  # 1,2,4,8,15,15,15 plus jitter, capped
+    srv._busy_hits.clear()
+
+
+def test_free_slot_resets_the_busy_backoff(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    srv._busy_hits.clear()
+    with monkeypatch.context() as m:
+        m.setattr(srv, "_wait_semaphore", asyncio.Semaphore(0))
+        _execute(client, tmp_path, approval_wait_s=5)
+        _execute(client, tmp_path, approval_wait_s=5)
+    assert srv._busy_hits
+    prompt = _execute(client, tmp_path, approval_wait_s=0.05)["prompt"]
+    assert prompt["slots_busy"] is False
+    assert prompt["retry_after_s"] is None
+    assert not srv._busy_hits
+
+
+def test_expired_prompt_reissue_opens_a_fresh_prompt(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _on_poll(monkeypatch, _DECIDE["expired"])
+    first = _execute(client, tmp_path, approval_wait_s=5)["prompt"]
+    assert first["state"] == "expired"
+    assert "re-issue" in first["next_steps"].lower()
+    second = _execute(client, tmp_path)
+    assert second["decision"] == "prompt_required"
+    assert second["prompt"]["id"] != first["id"]
+    assert second["prompt"]["reattached"] is False
+    assert "re-issue the identical" in second["prompt"]["next_steps"]
+    assert "Stop if state is 'denied'." in second["prompt"]["next_steps"]
+
+
+def test_shell_wait_busy_slots_back_off(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = _request_prompt(client, tmp_path)
+    srv._busy_hits.clear()
+    monkeypatch.setattr(srv, "_wait_semaphore", asyncio.Semaphore(0))
+    first = _wait(client, pid, wait_s=5)
+    second = _wait(client, pid, wait_s=5)
+    assert first["state"] == "waiting"
+    assert first["slots_busy"] is True
+    assert second["retry_after_s"] > first["retry_after_s"] >= 1
+    assert second["retry_after_s"] <= 15
+    assert "retry_after_s" in second["next_steps"]
+    srv._busy_hits.clear()
 
 
 def test_short_wait_without_decision_is_waiting(client: TestClient, tmp_path: Path) -> None:
@@ -460,7 +525,7 @@ def test_db_error_during_wait_still_returns_the_prompt(
     [
         ("approved", "prompt_required", "Re-issue the identical shell_execute call"),
         ("denied", "denied", "Stop: do not re-issue"),
-        ("expired", "prompt_required", "expired before a decision. Stop"),
+        ("expired", "prompt_required", "expired before a decision. Re-issue the identical call"),
     ],
 )
 def test_next_steps_for_decided_states(
@@ -590,7 +655,7 @@ def test_approve_once_wait_then_recall_runs_once(
     assert again["prompt"]["reattached"] is False
 
 
-def test_deny_then_identical_recall_creates_fresh_prompt(
+def test_deny_then_identical_recall_is_banned_until_the_ban_is_lifted(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _on_poll(monkeypatch, _DECIDE["denied"])
@@ -598,11 +663,19 @@ def test_deny_then_identical_recall_creates_fresh_prompt(
     assert denied["decision"] == "denied"
     assert denied["prompt"]["state"] == "denied"
 
-    again = _execute(client, tmp_path)  # no suppression window: the human may change their mind
-    assert again["decision"] == "prompt_required"
-    assert again["prompt"]["id"] != denied["prompt"]["id"]
-    assert again["prompt"]["reattached"] is False
-    assert [r["id"] for r in srv.db.list_pending_prompts()] == [again["prompt"]["id"]]
+    again = _execute(client, tmp_path)  # issue #181: a deny is a permanent ban
+    assert again["decision"] == "denied"
+    assert again["prompt"] is None
+    assert denied["prompt"]["id"] in again["approval_note"]
+
+    lift = client.post(
+        "/deny_bans/revoke", json={"command": COMMAND, "approver_agent_id": "primary"}
+    )
+    assert lift.status_code == 200
+    fresh = _execute(client, tmp_path)
+    assert fresh["decision"] == "prompt_required"
+    assert fresh["prompt"]["id"] != denied["prompt"]["id"]
+    assert fresh["prompt"]["reattached"] is False
 
 
 def test_two_waiters_one_approve_once_exactly_one_runs(

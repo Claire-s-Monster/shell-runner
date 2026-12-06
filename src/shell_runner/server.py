@@ -9,6 +9,8 @@ Routes:
     POST /audit           — read-only audit query over shell_calls (rows or per-agent summary)
     POST /script_approvals        — list approve_script rules (issue #153)
     POST /script_approvals/revoke — revoke one approve_script rule (issue #153)
+    POST /deny_bans               — list permanent deny bans (issue #181; HTTP only)
+    POST /deny_bans/revoke        — lift one deny ban (issue #181; HTTP only)
     POST /extra_path_dirs         — trust a PATH dir for approve_script pinning (issue #157)
     GET  /extra_path_dirs         — list the trusted PATH dirs
     POST /extra_path_dirs/revoke  — revoke a trusted PATH dir
@@ -26,6 +28,7 @@ import json
 import logging
 import math
 import os
+import random
 import signal
 import time
 import uuid
@@ -73,6 +76,9 @@ from .models import (
     AuditResponse,
     ClassifyRequest,
     ClassifyResponse,
+    DenyBanInfo,
+    DenyBansRequest,
+    DenyBansResponse,
     ExecutePromptInfo,
     ExecutePromptState,
     ExecuteRequest,
@@ -86,6 +92,8 @@ from .models import (
     ObserveRequest,
     ObserveResponse,
     PendingPromptDetail,
+    RevokeDenyBanRequest,
+    RevokeDenyBanResponse,
     RevokeExtraPathDirRequest,
     RevokeExtraPathDirResponse,
     RevokeScriptApprovalRequest,
@@ -113,6 +121,7 @@ from .persistence import (
     RuleMatch,
     ScriptApprovalRule,
     TelemetryWriter,
+    command_key,
     parse_time_bound,
 )
 from .sandbox_config import SandboxState, sandbox_canary
@@ -1166,7 +1175,7 @@ async def _reprompt_script_changed(
     # issue #119: a caller that opted into the wait gets it on the replacement prompt too.
     if not req.approval_wait_s or resp.prompt is None:
         return resp
-    return await _wait_on_prompt(resp, resp.prompt, req.approval_wait_s, t0)
+    return await _wait_on_prompt(resp, resp.prompt, req.approval_wait_s, t0, req.agent_id)
 
 
 async def _execute_approved_command(
@@ -1825,6 +1834,60 @@ async def _dispatch_approved(
     )
 
 
+async def _denied_by_ban(
+    req: ExecuteRequest,
+    cls: ClassificationResult,
+    ban: dict,
+    telemetry_writer: TelemetryWriter | None,
+    t0: float,
+) -> ExecuteResponse:
+    """Refuse a banned command (issue #181): decision 'denied', no prompt, audited."""
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    telemetry_id = str(uuid.uuid4())
+    row: dict[str, Any] = {
+        "call_id": telemetry_id,
+        "agent_id": req.agent_id,
+        "cwd": req.cwd,
+        "raw_cmd": req.command,
+        "normalized_template": cls.template,
+        "command_tier": int(cls.command_tier),
+        "final_tier": int(cls.tier),
+        "decision": "denied",
+        "matched_rule_pattern": cls.matched_rule.pattern if cls.matched_rule else None,
+        "matched_rule_category": cls.matched_rule.category if cls.matched_rule else None,
+        "exit_code": None,
+        "stdout_bytes": 0,
+        "stderr_bytes": 0,
+        "duration_ms": duration_ms,
+        "decision_path": [*cls.decision_path, "deny_ban"],
+        "normalizer_warnings": list(cls.normalizer_warnings),
+        "protected_path_match": cls.protected_path_json,
+        "flagged": int(cls.flagged),
+    }
+    if telemetry_writer is not None:
+        await telemetry_writer.submit(**row)
+    else:
+        await asyncio.to_thread(db.record_call, **row)
+    note = (
+        f"This exact command was denied by the user on {ban['denied_at']} "
+        f"(prompt {ban['prompt_id']}). Do not retry it; use the dedicated MCP tool or a "
+        "different route, or ask the user."
+    )
+    return ExecuteResponse(
+        decision="denied",
+        tier=int(cls.tier),
+        matched_rule=cls.matched_rule.pattern if cls.matched_rule else None,
+        exit_code=None,
+        stdout="",
+        stderr=note,
+        stdout_full_path=None,
+        stderr_full_path=None,
+        duration_ms=duration_ms,
+        telemetry_id=telemetry_id,
+        approval_note=note,
+    )
+
+
 @app.post("/execute", response_model=ExecuteResponse)
 async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteResponse:
     t0 = time.monotonic()
@@ -1868,6 +1931,11 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
                 status_code=403,
                 detail="approve_token does not match: " + "; ".join(mismatches),
             )
+        # issue #181: an approval cannot lift a ban, so a token for a banned command is void.
+        ban = await asyncio.to_thread(db.get_deny_ban, req.command)
+        if ban is not None:
+            ban_cls = await offload.classify_async(req.command, req.cwd, req.agent_id)
+            return await _denied_by_ban(req, ban_cls, ban, telemetry_writer, t0)
         if req.detach:
             await _refuse_if_detach_full()  # before consume: a refusal must not burn the token
         prompt = await asyncio.to_thread(db.consume_approve_token, token=req.approve_token)
@@ -1882,6 +1950,12 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
 
     # Path B: no token — classify first
     cls = await offload.classify_async(req.command, req.cwd, req.agent_id)
+    # issue #181: a permanently denied T3/T4 command is refused before any template, verb or
+    # script rule can promote it to auto-execution (and before a prompt is created).
+    if cls.tier in (Tier.APPROVE_ONCE, Tier.ALWAYS_APPROVE):
+        ban = await asyncio.to_thread(db.get_deny_ban, req.command)
+        if ban is not None:
+            return await _denied_by_ban(req, cls, ban, telemetry_writer, t0)
     cls = await offload.run_bounded(
         _apply_template_approval, cls, req.agent_id, req.cwd, req.detach, req.command
     )
@@ -2208,7 +2282,9 @@ async def _execute_classified(
             f"Meanwhile call shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') "
             "repeatedly until state is 'approved', then re-run shell_execute with the "
             "identical command, cwd and agent_id plus approve_token. "
-            "Stop if state is 'denied' or 'expired'." + detach_rerun
+            "Stop if state is 'denied'. If it is 'expired', re-issue the identical "
+            "shell_execute call (same command, cwd, agent_id and detach, no approve_token) "
+            "to open a fresh prompt." + detach_rerun
         ),
         detach=req.detach,
         reattached=reattached,
@@ -2231,7 +2307,7 @@ async def _execute_classified(
     # does not update it (#119 plan, "Spec deviations" item 5).
     if not req.approval_wait_s:  # None or 0: return at once, as before #119
         return resp
-    return await _wait_on_prompt(resp, prompt_info, req.approval_wait_s, t0)
+    return await _wait_on_prompt(resp, prompt_info, req.approval_wait_s, t0, req.agent_id)
 
 
 @app.post("/classify", response_model=ClassifyResponse)
@@ -2767,6 +2843,46 @@ async def revoke_script_approval_route(
     return RevokeScriptApprovalResponse(revoked=True, approval=_script_approval_info(row))
 
 
+@app.post("/deny_bans", response_model=DenyBansResponse)
+async def list_deny_bans_route(body: DenyBansRequest) -> DenyBansResponse:
+    """List permanent deny bans (issue #181), newest first. Read-only, HTTP only."""
+    rows = await asyncio.to_thread(db.list_deny_bans, body.limit)
+    return DenyBansResponse(bans=[DenyBanInfo(**r) for r in rows])
+
+
+@app.post(
+    "/deny_bans/revoke",
+    response_model=RevokeDenyBanResponse,
+    responses={
+        400: {"description": "Neither command_key nor command given"},
+        403: {"description": "Approver identity rejected"},
+        404: {"description": "No ban for this command"},
+    },
+)
+async def revoke_deny_ban_route(req: RevokeDenyBanRequest) -> RevokeDenyBanResponse:
+    """Lift one deny ban (issue #181). HTTP only: deliberately not an MCP tool, so an agent
+    cannot lift its own ban. Same approver requirement as /script_approvals/revoke."""
+    if not req.approver_agent_id or not is_primary_identity(req.approver_agent_id):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "approver_agent_id is required and must be a primary identity "
+                "(e.g. 'primary' or 'primary-session-<id>')"
+            ),
+        )
+    if req.command_key:
+        key = req.command_key
+    elif req.command:
+        key = command_key(req.command)
+    else:
+        raise HTTPException(status_code=400, detail="command_key or command is required")
+    row = await asyncio.to_thread(db.revoke_deny_ban, key)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"no deny ban with command_key {key}")
+    logger.info("deny ban %s lifted by %s", key, req.approver_agent_id)
+    return RevokeDenyBanResponse(revoked=True, ban=DenyBanInfo(**row))
+
+
 # --- trusted PATH dirs (issue #157) -----------------------------------------------------
 
 
@@ -3023,6 +3139,54 @@ WAIT_POLL_INTERVAL_S = 0.5
 
 _wait_semaphore = asyncio.Semaphore(MAX_CONCURRENT_WAITS)
 
+# issue #181: back-off for callers that hit a saturated wait semaphore. Consecutive busy hits
+# are counted per (agent_id, prompt or job id); a slot acquired for that key resets it.
+BUSY_BACKOFF_BASE_S = 1.0
+BUSY_BACKOFF_CAP_S = 15.0
+BUSY_JITTER_MAX = 0.25
+_BUSY_ENTRY_TTL_S = 600.0
+_BUSY_MAX_ENTRIES = 1024
+_busy_hits: dict[tuple[str, str], tuple[int, float]] = {}
+
+
+def _busy_evict(now: float) -> None:
+    for key in [k for k, (_, seen) in _busy_hits.items() if now - seen > _BUSY_ENTRY_TTL_S]:
+        del _busy_hits[key]
+    while len(_busy_hits) >= _BUSY_MAX_ENTRIES:
+        del _busy_hits[min(_busy_hits, key=lambda k: _busy_hits[k][1])]
+
+
+def _busy_retry_after(agent_id: str | None, ref: str) -> float:
+    """Jittered exponential back-off for the next busy hit of (agent_id, ref):
+    1s, 2s, 4s ... capped at 15s, plus 0-25% jitter (never above the cap)."""
+    key = (agent_id or "", ref)
+    now = time.monotonic()
+    _busy_evict(now)
+    hits = _busy_hits.get(key, (0, now))[0] + 1
+    _busy_hits[key] = (hits, now)
+    delay = min(BUSY_BACKOFF_CAP_S, BUSY_BACKOFF_BASE_S * 2 ** (hits - 1))
+    delay *= 1 + random.uniform(0, BUSY_JITTER_MAX)  # noqa: S311 - jitter, not security
+    return round(min(BUSY_BACKOFF_CAP_S, delay), 3)
+
+
+def _busy_fields(retry_after: float | None, undecided: bool) -> dict[str, Any]:
+    """ShellWaitResponse fields for a busy-slot check; next_steps only while undecided."""
+    if retry_after is None:
+        return {}
+    fields: dict[str, Any] = {"slots_busy": True, "retry_after_s": retry_after}
+    if undecided:
+        fields["next_steps"] = _BUSY_NEXT_STEPS
+    return fields
+
+
+def _busy_check(agent_id: str | None, ref: str) -> float | None:
+    """retry_after_s if every wait slot is taken right now, else None (resetting the
+    caller's back-off). Call just before the bounded wait; no await in between."""
+    if _wait_semaphore.locked():
+        return _busy_retry_after(agent_id, ref)
+    _busy_hits.pop((agent_id or "", ref), None)
+    return None
+
 
 def _is_terminal(job: dict) -> bool:
     # Keep in sync with executor._job_is_terminal: anything other than "running" is terminal.
@@ -3099,8 +3263,11 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
         "Prompt {id} was approved. Re-issue the identical shell_execute call (same command, "
         "cwd, agent_id, detach and approval_wait_s) once to run it."
     ),
-    "denied": "Prompt {id} was denied. Stop: do not re-issue this command.",
-    "expired": "Prompt {id} expired before a decision. Stop.",
+    "denied": ("Prompt {id} was denied and the command is now banned. Stop: do not re-issue it."),
+    "expired": (
+        "Prompt {id} expired before a decision. Re-issue the identical call (same command, "
+        "cwd, agent_id and detach) to open a fresh prompt."
+    ),
     "consumed": (
         "This approval was already used by an earlier identical call; re-issue to request "
         "a new approval."
@@ -3108,9 +3275,10 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
     "waiting": (
         "No decision yet on prompt {id}. Re-issue the identical call (same command, cwd, "
         "agent_id, detach, approval_wait_s) to keep waiting; it re-attaches to prompt {id}. "
-        "Stop if state is 'denied' or 'expired'."
+        "Stop if state is 'denied'; on 'expired' re-issue to open a fresh prompt."
     ),
 }
+_BUSY_NEXT_STEPS = "Wait slots busy; wait retry_after_s seconds before polling or re-issuing."
 
 
 def _approval_wait_budget(requested_s: float, elapsed_s: float) -> float:
@@ -3124,7 +3292,11 @@ def _execute_prompt_state(row: dict | None) -> ExecutePromptState:
 
 
 async def _wait_on_prompt(
-    resp: ExecuteResponse, prompt: ExecutePromptInfo, requested_s: float, t0: float
+    resp: ExecuteResponse,
+    prompt: ExecutePromptInfo,
+    requested_s: float,
+    t0: float,
+    agent_id: str | None = None,
 ) -> ExecuteResponse:
     """Opt-in bounded wait for the decision on resp's prompt (issue #119).
 
@@ -3138,6 +3310,7 @@ async def _wait_on_prompt(
     """
     wait_s = _approval_wait_budget(requested_s, time.monotonic() - t0)
     started = time.monotonic()
+    retry_after = _busy_check(agent_id, prompt.id)
     try:
         row = await _bounded_prompt_wait(prompt.id, wait_s)
     except Exception:  # not BaseException: cancellation still propagates
@@ -3146,11 +3319,18 @@ async def _wait_on_prompt(
         )
         return resp
     state = _execute_prompt_state(row)
+    next_steps = _WAIT_NEXT_STEPS[state].format(id=prompt.id)
+    busy_update: dict[str, Any] = {}
+    if retry_after is not None:
+        busy_update = {"slots_busy": True, "retry_after_s": retry_after}
+        if state == "waiting":  # a still-undecided prompt: tell the caller to back off
+            next_steps = _BUSY_NEXT_STEPS
     waited = prompt.model_copy(
         update={
             "state": state,
             "waited_s": time.monotonic() - started,
-            "next_steps": _WAIT_NEXT_STEPS[state].format(id=prompt.id),
+            "next_steps": next_steps,
+            **busy_update,
         }
     )
     decision = "denied" if state == "denied" else "prompt_required"
@@ -3172,6 +3352,7 @@ async def _wait_for_prompt(
     if row is None or row["agent_id"] != agent_id:
         return _wait_error(None, not_yours, started, prompt_id=prompt_id)
 
+    retry_after = _busy_check(agent_id, prompt_id)
     row = await _bounded_prompt_wait(prompt_id, wait_s)
     if row is None:  # expired and swept by cleanup while we waited
         return ShellWaitResponse(
@@ -3188,6 +3369,7 @@ async def _wait_for_prompt(
         state=state,
         approve_token=row["approve_token"] if state == "approved" else None,
         elapsed_s=time.monotonic() - started,
+        **_busy_fields(retry_after, state == "waiting"),
     )
 
 
@@ -3255,7 +3437,8 @@ async def shell_wait_route(body: ShellWaitRequest) -> ShellWaitResponse:
         needles = tuple(body.result_contains)
 
     # Saturated: do a single check rather than queueing behind other waiters.
-    if _wait_semaphore.locked():
+    retry_after = _busy_check(body.agent_id, body.job_id)
+    if retry_after is not None:
         job = await _wait_for_terminal(body.job_id, 0.0)
     else:
         async with _wait_semaphore:
@@ -3274,6 +3457,7 @@ async def shell_wait_route(body: ShellWaitRequest) -> ShellWaitResponse:
         matched_lines=_matched_lines(job, needles, max_lines) if done and needles else [],
         stdout_full_path=job["stdout_path"],
         stderr_full_path=job["stderr_path"],
+        **_busy_fields(None if done else retry_after, True),
     )
 
 

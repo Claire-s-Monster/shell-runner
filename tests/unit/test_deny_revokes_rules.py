@@ -106,7 +106,50 @@ def test_deny_revokes_reusable_rule(
 
     assert _rule_rows(db, prompt["id"]) == 0
     calls.clear()
-    assert _post(client, CMD_A, tmp_path).json()["decision"] == "prompt_required"
+    # issue #181: the denied command is banned, so it neither runs nor prompts again
+    assert _post(client, CMD_A, tmp_path).json()["decision"] == "denied"
+    assert calls == []
+
+
+def test_deny_records_a_ban_and_blocks_rule_auto_execution(
+    client: TestClient, calls: list[Any], db: Persistence, tmp_path: Path
+) -> None:
+    """A template rule created by ANOTHER prompt must not run a banned command."""
+    prompt_a = _prompt(client, CMD_A, tmp_path)
+    prompt_b = _prompt(client, CMD_B, tmp_path)
+    _decide(client, prompt_a["id"], "deny")
+    _decide(client, prompt_b["id"], "approve_template")  # same template as CMD_A
+
+    ban = db.get_deny_ban(CMD_A)
+    assert ban is not None
+    assert ban["prompt_id"] == prompt_a["id"]
+    assert ban["denied_by"] == "primary"
+    assert _post(client, CMD_B, tmp_path).json()["decision"] == "executed"
+    calls.clear()
+    assert _post(client, CMD_A, tmp_path).json()["decision"] == "denied"
+    assert calls == []
+
+
+def test_reapproving_the_denied_prompt_keeps_its_ban(
+    client: TestClient, calls: list[Any], db: Persistence, tmp_path: Path
+) -> None:
+    prompt = _prompt(client, CMD_A, tmp_path)
+    _decide(client, prompt["id"], "deny")
+    approved = _decide(client, prompt["id"], "approve_once")
+    assert db.get_deny_ban(CMD_A) is not None
+    assert _post(client, CMD_A, tmp_path).json()["decision"] == "denied"
+    token = approved.get("approve_token")
+    if token:  # even a token minted by the approve is void for a banned command
+        resp = client.post(
+            "/execute",
+            json={
+                "command": CMD_A,
+                "cwd": str(tmp_path),
+                "agent_id": AGENT,
+                "approve_token": token,
+            },
+        )
+        assert resp.json()["decision"] == "denied"
     assert calls == []
 
 

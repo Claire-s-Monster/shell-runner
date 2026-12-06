@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -402,6 +403,18 @@ CREATE TABLE IF NOT EXISTS prompt_decisions (
 
 CREATE INDEX IF NOT EXISTS idx_prompt_decisions_prompt ON prompt_decisions(prompt_id);
 CREATE INDEX IF NOT EXISTS idx_prompt_decisions_decided_at ON prompt_decisions(decided_at, id);
+
+-- issue #181: a denied T3/T4 command is banned permanently, for every agent and cwd, until a
+-- human lifts the ban over HTTP. Keyed on sha256 of the whitespace-collapsed command text
+-- (not the placeholder template, which would be far too broad); cwd is informational.
+CREATE TABLE IF NOT EXISTS deny_bans (
+    command_key TEXT PRIMARY KEY,
+    command TEXT NOT NULL,
+    cwd TEXT,
+    prompt_id TEXT,
+    denied_at TEXT NOT NULL,
+    denied_by TEXT
+);
 """
 
 # Informational schema marker stored in PRAGMA user_version; nothing gates on it.
@@ -563,6 +576,15 @@ def _close_all_write_conns() -> None:
 
 def _now_utc() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def command_key(command: str) -> str:
+    """Deny-ban key (issue #181): sha256 of the command with whitespace collapsed.
+
+    Deliberately not the placeholder-normalized template (absolute paths become
+    <cwd_path>/<home_path>, so a template ban would cover far more than the denied command).
+    """
+    return hashlib.sha256(" ".join(command.split()).encode("utf-8")).hexdigest()
 
 
 MAX_AUDIT_LIMIT = 1000
@@ -1301,9 +1323,11 @@ class Persistence:
             now = now_dt.isoformat()
             row = conn.execute(
                 "SELECT id, approve_decision, consumed_at, expires_at, created_at, script_paths, "
-                "normalized_template FROM pending_prompts WHERE id = ?",
+                "normalized_template, raw_cmd, cwd FROM pending_prompts WHERE id = ?",
                 (prompt_id,),
             ).fetchone()
+            if row is not None and decision == "deny":
+                self._record_deny_ban(conn, row, prompt_id, approver_agent_id, now)
             if row is None:
                 orphaned = self._revoke_rules_for_prompt(conn, ctx) if decision == "deny" else 0
                 if orphaned:
@@ -1425,6 +1449,58 @@ class Persistence:
         return PromptDecision(
             token=token, rule_id=rule_id, revoked_rules=revoked, script_approval_id=script_id
         )
+
+    @staticmethod
+    def _record_deny_ban(
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        prompt_id: str,
+        denied_by: str | None,
+        denied_at: str,
+    ) -> None:
+        """Ban the denied prompt's exact command (issue #181) on the caller's open write
+        transaction; a newer deny replaces an older ban for the same command."""
+        conn.execute(
+            "INSERT OR REPLACE INTO deny_bans "
+            "(command_key, command, cwd, prompt_id, denied_at, denied_by) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                command_key(row["raw_cmd"]),
+                row["raw_cmd"],
+                row["cwd"],
+                prompt_id,
+                denied_at,
+                denied_by,
+            ),
+        )
+
+    def get_deny_ban(self, command: str) -> dict | None:
+        """The ban covering *command* (whitespace-insensitive), or None."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM deny_bans WHERE command_key = ?", (command_key(command),)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_deny_bans(self, limit: int | None = None) -> list[dict]:
+        """Deny bans, newest first (issue #181)."""
+        sql = "SELECT * FROM deny_bans ORDER BY denied_at DESC, command_key"
+        params: tuple[int, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (max(limit, 0),)
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def revoke_deny_ban(self, key: str) -> dict | None:
+        """Delete the ban with *key* (issue #181); returns the removed row, None if absent."""
+        with self._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM deny_bans WHERE command_key = ?", (key,)).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM deny_bans WHERE command_key = ?", (key,))
+            conn.execute("COMMIT")
+        return dict(row) if row is not None else None
 
     @staticmethod
     def _record_decision(

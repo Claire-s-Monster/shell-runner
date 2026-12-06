@@ -23,7 +23,10 @@ TOOLS: dict[str, dict[str, Any]] = {
             "session must call shell_approve_pending. Meanwhile call "
             "shell_wait(prompt_id, agent_id) repeatedly until state is 'approved' (it returns the "
             "approve_token), then re-call shell_execute with the identical command, cwd and "
-            "agent_id plus approve_token. Stop if state is 'denied' or 'expired'. "
+            "agent_id plus approve_token. Stop if state is 'denied' (the exact command is then "
+            "banned for every agent until the user lifts it); if 'expired', re-issue the "
+            "identical shell_execute call (same command, cwd, agent_id and detach, no "
+            "approve_token) to open a fresh prompt. "
             "Alternatively pass approval_wait_s (max 15) to wait inside shell_execute: the "
             "response's prompt.state is approved|denied|expired|consumed|waiting and "
             "prompt.next_steps says what to do; identical calls re-attach to the same open "
@@ -104,8 +107,10 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "for the decision (clamped to [0, 15] and to an 18s per-call "
                         "deadline). Omit or 0 to return at once. On state 'approved' "
                         "re-issue the identical call once to run it; on 'waiting' re-issue "
-                        "it to keep waiting (it re-attaches to the same prompt); stop on "
-                        "'denied' or 'expired'."
+                        "it to keep waiting (it re-attaches to the same prompt); on "
+                        "'expired' re-issue to open a fresh prompt; stop on 'denied'. If "
+                        "prompt.slots_busy is true no wait happened: wait "
+                        "prompt.retry_after_s seconds before re-issuing."
                     ),
                 },
             },
@@ -456,8 +461,11 @@ TOOLS: dict[str, dict[str, Any]] = {
             "tail). state='waiting' means the job is still running: call shell_wait again. "
             "prompt_id mode (requires agent_id, which must be the agent that got the "
             "prompt_required): wait for a primary session to decide the prompt. Returns state "
-            "approved (with approve_token, single-use, for shell_execute), denied, expired or "
-            "waiting (call again); any other agent_id gets state=error."
+            "approved (with approve_token, single-use, for shell_execute), denied (stop), "
+            "expired (re-issue the identical shell_execute call to open a fresh prompt) or "
+            "waiting (call again); any other agent_id gets state=error. If slots_busy is true "
+            "all wait slots were taken and only a single check was made: wait retry_after_s "
+            "seconds before calling again."
         ),
         "schema": {
             "type": "object",
