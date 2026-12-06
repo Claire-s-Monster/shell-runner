@@ -249,7 +249,7 @@ def test_oversized_non_elf_refusal_explains_size_limit(
     command = f"{shlex.quote(str(tool))} --version"
 
     prompt = _execute(client, command, tmp_path)["prompt"]
-    resp = _approve_raw(client, prompt["id"], "approve_once")
+    resp = _approve_raw(client, prompt["id"], "approve_template")
     assert resp.status_code >= 400
     assert "supported size limit" in resp.text
 
@@ -448,8 +448,8 @@ def test_unpinnable_prompt_stores_sentinel(
     assert row["script_sha256"] == script_pin.UNPINNABLE
 
 
-@pytest.mark.parametrize("decision", ["approve_once", "approve_template", "approve_verb"])
-def test_unpinnable_prompt_refuses_every_approval(
+@pytest.mark.parametrize("decision", ["approve_template", "approve_verb", "approve_script"])
+def test_unpinnable_prompt_refuses_reusable_and_script_approvals(
     client: TestClient, db: Persistence, calls: list[Any], tmp_path: Path, decision: str
 ) -> None:
     prompt = _execute(client, 'bash "$S"', tmp_path)["prompt"]
@@ -467,17 +467,14 @@ def test_unpinnable_prompt_refuses_every_approval(
     assert _approve_raw(client, prompt["id"], "deny").status_code == 200
 
 
-def test_unpinnable_raced_approval_never_executes(
+def test_unpinnable_approve_once_executes_unbound(
     client: TestClient, db: Persistence, calls: list[Any], tmp_path: Path
 ) -> None:
+    # issue #177: approve_once never depends on pinnability
     prompt = _execute(client, 'bash "$S"', tmp_path)["prompt"]
-    db.decide_prompt(
-        prompt_id=prompt["id"], decision="approve_once", approver_agent_id="primary", rule=None
-    )
-    again = _execute(client, 'bash "$S"', tmp_path)
-    assert again["decision"] == "prompt_required"
-    assert "literal script path" in again["prompt"]["why"]
-    assert calls == []
+    assert _approve_raw(client, prompt["id"], "approve_once").status_code == 200
+    assert _execute(client, 'bash "$S"', tmp_path)["decision"] == "executed"
+    assert len(calls) == 1
 
 
 # --- A. stdin sources -----------------------------------------------------------
@@ -1016,7 +1013,7 @@ def test_non_regular_script_refuses_approval(
     else:
         os.mkfifo(tmp_path / "x.sh")
     prompt = _execute(client, "bash x.sh", tmp_path)["prompt"]
-    resp = _approve_raw(client, prompt["id"], "approve_once")
+    resp = _approve_raw(client, prompt["id"], "approve_template")
     assert resp.status_code >= 400
     assert "literal script path" in resp.text
 

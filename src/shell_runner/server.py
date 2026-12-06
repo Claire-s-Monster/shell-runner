@@ -588,6 +588,15 @@ async def _apply_script_approval(
         return dataclasses.replace(cls, decision_path=(*cls.decision_path, RULE_REVOKED))
 
 
+def _unpinnable_once(prompt: dict) -> bool:
+    """Whether a consumed approval is an approve_once of a prompt stored as unpinnable
+    (issue #177): the approver allowed one run knowing its content is not bound."""
+    return (
+        prompt.get("approve_decision") == "approve_once"
+        and prompt.get("script_sha256") == script_pin.UNPINNABLE
+    )
+
+
 def _approved_pin_unchanged(
     command: str,
     cwd: str,
@@ -1054,6 +1063,12 @@ _UNPINNABLE_MESSAGE = (
 )
 
 
+_UNPINNABLE_ONCE_WHY = (
+    "; UNPINNABLE: the script content cannot be bound, so only approve_once (one "
+    "unbound run) or deny is available; template, verb and script approvals are refused"
+)
+
+
 async def _reprompt_script_changed(
     req: ExecuteRequest, cls: ClassificationResult, t0: float
 ) -> ExecuteResponse:
@@ -1269,12 +1284,16 @@ async def _execute_approved_command(
             telemetry_id=telemetry_id,
         )
 
-    # Legacy / raced approvals of an unpinnable command never execute either.
-    # A prompt stored without a pin that now has something to pin counts as changed.
+    # A prompt stored without a pin that now has something to pin counts as changed, and
+    # so does one whose command became unpinnable since. Only an approve_once of a prompt
+    # already recorded as unpinnable runs unbound (issue #177): there is nothing to verify.
     consumed_stats: script_pin.StatMap = {}
     consumed_paths: dict[str, str] = {}
-    if recheck_cls.script_unpinnable or not await asyncio.to_thread(
-        _approved_pin_unchanged, req.command, req.cwd, prompt, consumed_stats, consumed_paths
+    if not _unpinnable_once(prompt) and (
+        recheck_cls.script_unpinnable
+        or not await asyncio.to_thread(
+            _approved_pin_unchanged, req.command, req.cwd, prompt, consumed_stats, consumed_paths
+        )
     ):
         return await _reprompt_script_changed(req, recheck_cls, t0)
 
@@ -2161,6 +2180,8 @@ async def _execute_classified(
         f" → {cls.tier.name}; requires approval via shell_approve_pending from a primary"
         " session (approver identity is self-reported, not a human check — see issue #29)"
     )
+    if prompt_row.get("script_sha256") == script_pin.UNPINNABLE:
+        why += _UNPINNABLE_ONCE_WHY
     if RUNNER_MANIFEST_NOT_APPROVED in cls.decision_path:
         why += _MANIFEST_NOT_APPROVED_WHY
     if SCRIPT_APPROVAL_CHANGED in cls.decision_path:
@@ -2448,9 +2469,11 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
             ),
         )
 
-    # issue #95: a script whose content cannot be bound is never approvable (deny works).
+    # issue #95: a script whose content cannot be bound gets no reusable or script approval.
+    # approve_once (and deny) never depends on pinnability (issue #177): the one run it
+    # allows simply carries no content binding.
     if (
-        req.decision != "deny"
+        req.decision not in ("deny", "approve_once")
         and prompt_for_guard is not None
         and prompt_for_guard.get("script_sha256") == script_pin.UNPINNABLE
     ):
