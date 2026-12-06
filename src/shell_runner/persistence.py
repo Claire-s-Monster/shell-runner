@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import threading
 import uuid
@@ -147,6 +148,7 @@ class PromptDecision:
     prompt_updated: bool = True
     prompt_state: str = "live"  # 'live' | 'consumed' | 'expired' | 'missing'
     script_approval_id: int | None = None  # script_approvals row of an approve_script (#153)
+    ban_written: bool = False  # a deny wrote (or refreshed) the command's deny ban (#181)
 
 
 @dataclass(frozen=True)
@@ -579,12 +581,30 @@ def _now_utc() -> str:
 
 
 def command_key(command: str) -> str:
-    """Deny-ban key (issue #181): sha256 of the command with whitespace collapsed.
+    """Deny-ban key (issue #181): sha256 of the command's shell tokens, line by line.
+
+    Quoting-aware: whitespace between tokens is insignificant and quote style is not
+    (``echo  a`` == ``echo a``, ``echo 'x'`` == ``echo "x"``), but whitespace inside a quoted
+    argument is (``echo "a  b"`` != ``echo "a b"``) and so is the newline / ``;`` / ``&&`` /
+    ``||`` / ``|`` structure (``a\\nb`` != ``a b``). A command shlex cannot tokenize (e.g. an
+    unterminated quote, or a quoted string spanning lines) is keyed on its exact stripped text.
 
     Deliberately not the placeholder-normalized template (absolute paths become
     <cwd_path>/<home_path>, so a template ban would cover far more than the denied command).
     """
-    return hashlib.sha256(" ".join(command.split()).encode("utf-8")).hexdigest()
+
+    def _tokens(line: str) -> list[str]:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=False)
+        lexer.whitespace_split = True  # only whitespace separates tokens
+        lexer.commenters = ""  # '#' is an ordinary character: a comment is still part of the key
+        return list(lexer)
+
+    try:
+        lines = [_tokens(line) for line in command.split("\n")]
+        payload: list[Any] = ["tokens", [t for t in lines if t]]
+    except ValueError:
+        payload = ["raw", command.strip()]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=True).encode("utf-8")).hexdigest()
 
 
 MAX_AUDIT_LIMIT = 1000
@@ -1360,6 +1380,7 @@ class Persistence:
                     revoked_rules=revoked,
                     prompt_updated=False,
                     prompt_state=closed_state,
+                    ban_written=True,  # the deny above recorded the ban even on a closed prompt
                 )
             if (
                 script_rule is not None
@@ -1447,7 +1468,11 @@ class Persistence:
                 "deny of prompt %s revoked %d reusable rule(s) (issue #94)", prompt_id, revoked
             )
         return PromptDecision(
-            token=token, rule_id=rule_id, revoked_rules=revoked, script_approval_id=script_id
+            token=token,
+            rule_id=rule_id,
+            revoked_rules=revoked,
+            script_approval_id=script_id,
+            ban_written=decision == "deny",
         )
 
     @staticmethod
@@ -1488,7 +1513,7 @@ class Persistence:
         params: tuple[int, ...] = ()
         if limit is not None:
             sql += " LIMIT ?"
-            params = (max(limit, 0),)
+            params = (min(max(limit, 1), MAX_AUDIT_LIMIT),)  # clamp 1..1000: no int overflow
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 

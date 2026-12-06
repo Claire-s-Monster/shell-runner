@@ -93,7 +93,10 @@ def test_deny_bans_lists_and_revoke_lifts_the_ban(client: TestClient, tmp_path: 
     listed = client.post("/deny_bans", json={}).json()["bans"]
     assert [b["command_key"] for b in listed] == [command_key(COMMAND)]
     assert listed[0]["prompt_id"] == pid
-    assert client.post("/deny_bans", json={"limit": 0}).json()["bans"] == []
+    assert len(client.post("/deny_bans", json={"limit": 0}).json()["bans"]) == 1  # clamped to 1
+    huge = client.post("/deny_bans", json={"limit": 10**30})  # used to be an HTTP 500
+    assert huge.status_code == 200, huge.text
+    assert len(huge.json()["bans"]) == 1
 
     resp = client.post(
         "/deny_bans/revoke", json={"command": COMMAND, "approver_agent_id": "primary"}
@@ -164,4 +167,76 @@ def test_revoke_requires_a_primary_identity_and_an_existing_ban(
 def test_bans_are_not_exposed_as_mcp_tools() -> None:
     from shell_runner.mcp_wrapper import TOOLS
 
-    assert not [name for name in TOOLS if "ban" in name]
+    # An explicit allow-list: adding a tool (under any name) fails this until it is reviewed
+    # as not exposing ban management.
+    assert set(TOOLS) == {
+        "shell_execute",
+        "shell_classify",
+        "shell_approve_pending",
+        "shell_get_pending",
+        "shell_audit",
+        "shell_list_script_approvals",
+        "shell_revoke_script_approval",
+        "shell_list_extra_path_dirs",
+        "shell_revoke_extra_path_dir",
+        "shell_health",
+        "shell_status",
+        "shell_wait",
+        "shell_monitor",
+        "mcp_restart",
+        "shell_kill",
+    }
+
+
+@pytest.mark.parametrize("extra", [{}, {"detach": True}, {"run_in_background": True}])
+def test_ban_applies_to_auto_executable_tiers_too(
+    client: TestClient, tmp_path: Path, extra: dict
+) -> None:
+    command = "echo banned-but-t1"  # T1: would auto-execute
+    srv.db.create_pending_prompt(
+        agent_id=AGENT,
+        cwd=str(tmp_path),
+        raw_cmd=command,
+        normalized_template=command,
+        command_tier=1,
+        matched_rule_category=None,
+        decision_path=[],
+    )
+    with srv.db._conn() as conn:
+        pid = conn.execute("SELECT id FROM pending_prompts").fetchone()["id"]
+    _deny(client, pid)
+    resp = client.post(
+        "/execute", json={"command": command, "cwd": str(tmp_path), "agent_id": "x", **extra}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["decision"] == "denied"
+    assert resp.json()["stdout"] == ""
+    assert (
+        client.post(
+            "/classify", json={"command": command, "cwd": str(tmp_path), "agent_id": "x"}
+        ).json()["banned"]
+        is True
+    )
+
+
+def test_classify_reports_banned(client: TestClient, tmp_path: Path) -> None:
+    body = {"command": COMMAND, "cwd": str(tmp_path), "agent_id": AGENT}
+    assert client.post("/classify", json=body).json()["banned"] is False
+    _banned_prompt(client, tmp_path)
+    data = client.post("/classify", json=body).json()
+    assert data["banned"] is True
+    assert data["decision_preview"] == "would_deny"
+
+
+def test_deny_of_a_closed_prompt_still_bans_and_says_so(client: TestClient, tmp_path: Path) -> None:
+    pid = _execute(client, tmp_path)["prompt"]["id"]
+    with srv.db._conn() as conn:
+        conn.execute("UPDATE pending_prompts SET consumed_at = ? WHERE id = ?", ("2020", pid))
+    resp = client.post(
+        "/approve_pending",
+        json={"prompt_id": pid, "decision": "deny", "approver_agent_id": "primary"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["ban_written"] is True
+    assert resp.json()["applied"] is True
+    assert _execute(client, tmp_path)["decision"] == "denied"

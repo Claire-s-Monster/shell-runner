@@ -109,8 +109,10 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "re-issue the identical call once to run it; on 'waiting' re-issue "
                         "it to keep waiting (it re-attaches to the same prompt); on "
                         "'expired' re-issue to open a fresh prompt; stop on 'denied'. If "
-                        "prompt.slots_busy is true no wait happened: wait "
-                        "prompt.retry_after_s seconds before re-issuing."
+                        "prompt.slots_busy is true and the state is still 'waiting' no wait "
+                        "happened: wait prompt.retry_after_s seconds before re-issuing. A "
+                        "final state (approved, denied, expired, consumed) overrides "
+                        "retry_after_s: act on that state, no back-off."
                     ),
                 },
             },
@@ -464,8 +466,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "approved (with approve_token, single-use, for shell_execute), denied (stop), "
             "expired (re-issue the identical shell_execute call to open a fresh prompt) or "
             "waiting (call again); any other agent_id gets state=error. If slots_busy is true "
-            "all wait slots were taken and only a single check was made: wait retry_after_s "
-            "seconds before calling again."
+            "and state is still 'waiting', all wait slots were taken and only a single check "
+            "was made: wait retry_after_s seconds before calling again. A final state "
+            "(approved, denied, expired, done) needs no back-off."
         ),
         "schema": {
             "type": "object",

@@ -290,6 +290,14 @@ def test_busy_table_is_bounded_and_evicts_old_entries(monkeypatch: pytest.Monkey
     server_module._busy_hits.clear()
 
 
+def test_busy_retry_after_survives_a_huge_hit_count() -> None:
+    server_module._busy_hits.clear()
+    server_module._busy_hits[("agent", "ref")] = (10_000_000, time.monotonic())
+    delay = server_module._busy_retry_after("agent", "ref")  # 2 ** huge used to overflow
+    assert delay == server_module.BUSY_BACKOFF_CAP_S
+    server_module._busy_hits.clear()
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_non_finite_wait_s_rejected(bad: float) -> None:
     with pytest.raises(ValidationError):

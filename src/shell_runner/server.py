@@ -1167,7 +1167,15 @@ async def _reprompt_script_changed(
                 f"A primary session must approve prompt {prompt_id} via shell_approve_pending. "
                 f"Meanwhile call shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') "
                 "until state is 'approved', then re-run shell_execute with the identical "
-                "command, cwd and agent_id plus approve_token."
+                "command, cwd and agent_id plus approve_token. "
+                "Stop if state is 'denied'. If it is 'expired', re-issue the identical "
+                "shell_execute call (same command, cwd, agent_id and detach, no approve_token) "
+                "to open a fresh prompt."
+                + (
+                    " Re-run with detach=true; the token is refused for any other detach value."
+                    if req.detach
+                    else ""
+                )
             ),
             detach=req.detach,
         ),
@@ -1292,6 +1300,12 @@ async def _execute_approved_command(
             duration_ms=duration_ms,
             telemetry_id=telemetry_id,
         )
+
+    # issue #181: re-check the ban after the approval was consumed and right before dispatch,
+    # so a deny that committed since the first lookup still wins (narrows, not closes, the race).
+    late_ban = await asyncio.to_thread(db.get_deny_ban, req.command)
+    if late_ban is not None:
+        return await _denied_by_ban(req, recheck_cls, late_ban, telemetry_writer, t0)
 
     # A prompt stored without a pin that now has something to pin counts as changed, and
     # so does one whose command became unpinnable since. Only an approve_once of a prompt
@@ -1950,9 +1964,10 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
 
     # Path B: no token — classify first
     cls = await offload.classify_async(req.command, req.cwd, req.agent_id)
-    # issue #181: a permanently denied T3/T4 command is refused before any template, verb or
-    # script rule can promote it to auto-execution (and before a prompt is created).
-    if cls.tier in (Tier.APPROVE_ONCE, Tier.ALWAYS_APPROVE):
+    # issue #181: a permanently denied command is refused for every tier but T0 (which has its
+    # own denial), before any template, verb or script rule can promote it to auto-execution
+    # and before a prompt is created. Detach and run_in_background are covered too.
+    if cls.tier != Tier.DENY:
         ban = await asyncio.to_thread(db.get_deny_ban, req.command)
         if ban is not None:
             return await _denied_by_ban(req, cls, ban, telemetry_writer, t0)
@@ -2052,6 +2067,11 @@ async def _execute_classified(
 
     # T1/T2 — auto-execute
     if cls.tier in (Tier.AUTO_LOG, Tier.AUTO_CAPPED):
+        if cls.approval_rule is not None:
+            # issue #181: re-check the ban right before a rule-promoted dispatch.
+            rule_ban = await asyncio.to_thread(db.get_deny_ban, req.command)
+            if rule_ban is not None:
+                return await _denied_by_ban(req, cls, rule_ban, telemetry_writer, t0)
         try:
             return await _dispatch_approved(
                 req,
@@ -2327,7 +2347,14 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
         Literal["would_execute", "would_deny", "would_prompt", "unknown"],
         _preview_map.get(cls.tier, "unknown"),
     )
+    # issue #181: /execute refuses a banned command for every tier but T0, so preview the same.
+    banned = (
+        cls.tier != Tier.DENY and await asyncio.to_thread(db.get_deny_ban, req.command) is not None
+    )
+    if banned:
+        decision_preview = "would_deny"
     return ClassifyResponse(
+        banned=banned,
         command_tier=int(cls.command_tier),
         agent_cap=int(cls.agent_cap),
         effective_tier=int(cls.tier),
@@ -2714,7 +2741,8 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
     detail = _prompt_detail(row) if row is not None else None
 
     return ApproveResponse(
-        applied=outcome.prompt_updated or outcome.revoked_rules > 0,
+        applied=outcome.prompt_updated or outcome.revoked_rules > 0 or outcome.ban_written,
+        ban_written=outcome.ban_written,
         approve_token=token,
         template_promoted=template_promoted,
         catalog_entry_id=catalog_entry_id,
@@ -3164,7 +3192,8 @@ def _busy_retry_after(agent_id: str | None, ref: str) -> float:
     _busy_evict(now)
     hits = _busy_hits.get(key, (0, now))[0] + 1
     _busy_hits[key] = (hits, now)
-    delay = min(BUSY_BACKOFF_CAP_S, BUSY_BACKOFF_BASE_S * 2 ** (hits - 1))
+    # the exponent is capped so a huge hit count cannot overflow the float conversion
+    delay = min(BUSY_BACKOFF_CAP_S, BUSY_BACKOFF_BASE_S * 2 ** min(hits - 1, 4))
     delay *= 1 + random.uniform(0, BUSY_JITTER_MAX)  # noqa: S311 - jitter, not security
     return round(min(BUSY_BACKOFF_CAP_S, delay), 3)
 
@@ -3278,6 +3307,10 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
         "Stop if state is 'denied'; on 'expired' re-issue to open a fresh prompt."
     ),
 }
+_DENIED_NO_BAN_STEPS = (
+    "Prompt {id} was denied and no ban is active for the command. Stop: do not re-issue it "
+    "unless the user asks."
+)
 _BUSY_NEXT_STEPS = "Wait slots busy; wait retry_after_s seconds before polling or re-issuing."
 
 
@@ -3320,6 +3353,13 @@ async def _wait_on_prompt(
         return resp
     state = _execute_prompt_state(row)
     next_steps = _WAIT_NEXT_STEPS[state].format(id=prompt.id)
+    # only claim a ban that exists: it may have been revoked since the deny
+    if (
+        state == "denied"
+        and row is not None
+        and await asyncio.to_thread(db.get_deny_ban, row["raw_cmd"]) is None
+    ):
+        next_steps = _DENIED_NO_BAN_STEPS.format(id=prompt.id)
     busy_update: dict[str, Any] = {}
     if retry_after is not None:
         busy_update = {"slots_busy": True, "retry_after_s": retry_after}

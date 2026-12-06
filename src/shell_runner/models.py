@@ -125,6 +125,8 @@ class ClassifyResponse(BaseModel):
     category: str | None
     matched_rule: str | None
     segments: list[dict]
+    # issue #181: the exact command was denied by the user and is permanently banned
+    banned: bool = False
 
 
 class PendingPromptDetail(BaseModel):
@@ -183,6 +185,9 @@ class ApproveResponse(BaseModel):
     scope_warning: str | None = None
     # issue #153: the script_approvals row an approve_script created
     script_approval_id: int | None = None
+    # issue #181: a deny wrote the command's permanent ban, even when the prompt was already
+    # consumed/expired (then applied is False but the ban is real).
+    ban_written: bool = False
 
 
 class GetPendingRequest(BaseModel):
