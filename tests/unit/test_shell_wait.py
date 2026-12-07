@@ -232,6 +232,70 @@ async def test_saturated_semaphore_does_single_check(
     resp = await shell_wait_route(ShellWaitRequest(job_id=job_id, wait_s=5))
     assert resp.state == "waiting"
     assert resp.elapsed_s < 1
+    assert resp.slots_busy is True
+    assert resp.retry_after_s is not None
+    assert 1 <= resp.retry_after_s <= 15
+    assert resp.next_steps is not None
+    assert "wait retry_after_s seconds" in resp.next_steps
+
+
+async def test_busy_backoff_grows_then_resets_on_a_free_slot(
+    db: Persistence, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server_module._busy_hits.clear()
+    job_id = _make_job(db, tmp_path)
+    busy = asyncio.Semaphore(0)
+    monkeypatch.setattr(server_module, "_wait_semaphore", busy)
+    delays = []
+    for _ in range(6):
+        resp = await shell_wait_route(ShellWaitRequest(job_id=job_id, agent_id="a", wait_s=5))
+        assert resp.retry_after_s is not None
+        delays.append(resp.retry_after_s)
+    assert delays[2] > delays[0]
+    assert delays[5] > delays[2]
+    assert max(delays) <= 15
+
+    monkeypatch.setattr(server_module, "_wait_semaphore", asyncio.Semaphore(1))
+    free = await shell_wait_route(ShellWaitRequest(job_id=job_id, agent_id="a", wait_s=0))
+    assert free.slots_busy is False
+    assert free.retry_after_s is None
+    monkeypatch.setattr(server_module, "_wait_semaphore", busy)
+    again = await shell_wait_route(ShellWaitRequest(job_id=job_id, agent_id="a", wait_s=5))
+    assert again.retry_after_s is not None
+    assert again.retry_after_s <= 1.25  # back to the base delay plus jitter
+    server_module._busy_hits.clear()
+
+
+async def test_busy_slots_with_a_finished_job_return_normally(
+    db: Persistence, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server_module, "_wait_semaphore", asyncio.Semaphore(0))
+    job_id = _make_job(db, tmp_path)
+    db.update_job_status(job_id, status="completed", exit_code=0, finished_at="2026-01-01")
+    resp = await shell_wait_route(ShellWaitRequest(job_id=job_id, wait_s=5))
+    assert resp.state == "done"
+    assert resp.slots_busy is False
+    assert resp.retry_after_s is None
+    assert resp.next_steps is None
+
+
+def test_busy_table_is_bounded_and_evicts_old_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    server_module._busy_hits.clear()
+    for i in range(server_module._BUSY_MAX_ENTRIES + 50):
+        server_module._busy_retry_after("agent", f"ref-{i}")
+    assert len(server_module._busy_hits) <= server_module._BUSY_MAX_ENTRIES
+    monkeypatch.setattr(server_module, "_BUSY_ENTRY_TTL_S", -1.0)
+    server_module._busy_retry_after("agent", "fresh")
+    assert list(server_module._busy_hits) == [("agent", "fresh")]
+    server_module._busy_hits.clear()
+
+
+def test_busy_retry_after_survives_a_huge_hit_count() -> None:
+    server_module._busy_hits.clear()
+    server_module._busy_hits[("agent", "ref")] = (10_000_000, time.monotonic())
+    delay = server_module._busy_retry_after("agent", "ref")  # 2 ** huge used to overflow
+    assert delay == server_module.BUSY_BACKOFF_CAP_S
+    server_module._busy_hits.clear()
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])

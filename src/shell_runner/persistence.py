@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -146,6 +147,7 @@ class PromptDecision:
     prompt_updated: bool = True
     prompt_state: str = "live"  # 'live' | 'consumed' | 'expired' | 'missing'
     script_approval_id: int | None = None  # script_approvals row of an approve_script (#153)
+    ban_written: bool = False  # a deny wrote (or refreshed) the command's deny ban (#181)
 
 
 @dataclass(frozen=True)
@@ -402,6 +404,18 @@ CREATE TABLE IF NOT EXISTS prompt_decisions (
 
 CREATE INDEX IF NOT EXISTS idx_prompt_decisions_prompt ON prompt_decisions(prompt_id);
 CREATE INDEX IF NOT EXISTS idx_prompt_decisions_decided_at ON prompt_decisions(decided_at, id);
+
+-- issue #181: a denied T3/T4 command is banned permanently, for every agent and cwd, until a
+-- human lifts the ban over HTTP. Keyed on sha256 of the exact (stripped) command text
+-- (not the placeholder template, which would be far too broad); cwd is informational.
+CREATE TABLE IF NOT EXISTS deny_bans (
+    command_key TEXT PRIMARY KEY,
+    command TEXT NOT NULL,
+    cwd TEXT,
+    prompt_id TEXT,
+    denied_at TEXT NOT NULL,
+    denied_by TEXT
+);
 """
 
 # Informational schema marker stored in PRAGMA user_version; nothing gates on it.
@@ -563,6 +577,18 @@ def _close_all_write_conns() -> None:
 
 def _now_utc() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def command_key(command: str) -> str:
+    """Deny-ban key (issue #181): sha256 of the exact command text, outer whitespace stripped.
+
+    Nothing else is normalized (``echo a`` and ``echo  a`` are different commands to a ban):
+    a ban covers the command the user actually denied, never a look-alike.
+
+    Deliberately not the placeholder-normalized template (absolute paths become
+    <cwd_path>/<home_path>, so a template ban would cover far more than the denied command).
+    """
+    return hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
 
 
 MAX_AUDIT_LIMIT = 1000
@@ -1301,9 +1327,11 @@ class Persistence:
             now = now_dt.isoformat()
             row = conn.execute(
                 "SELECT id, approve_decision, consumed_at, expires_at, created_at, script_paths, "
-                "normalized_template FROM pending_prompts WHERE id = ?",
+                "normalized_template, raw_cmd, cwd FROM pending_prompts WHERE id = ?",
                 (prompt_id,),
             ).fetchone()
+            if row is not None and decision == "deny":
+                self._record_deny_ban(conn, row, prompt_id, approver_agent_id, now)
             if row is None:
                 orphaned = self._revoke_rules_for_prompt(conn, ctx) if decision == "deny" else 0
                 if orphaned:
@@ -1336,6 +1364,7 @@ class Persistence:
                     revoked_rules=revoked,
                     prompt_updated=False,
                     prompt_state=closed_state,
+                    ban_written=True,  # the deny above recorded the ban even on a closed prompt
                 )
             if (
                 script_rule is not None
@@ -1423,8 +1452,64 @@ class Persistence:
                 "deny of prompt %s revoked %d reusable rule(s) (issue #94)", prompt_id, revoked
             )
         return PromptDecision(
-            token=token, rule_id=rule_id, revoked_rules=revoked, script_approval_id=script_id
+            token=token,
+            rule_id=rule_id,
+            revoked_rules=revoked,
+            script_approval_id=script_id,
+            ban_written=decision == "deny",
         )
+
+    @staticmethod
+    def _record_deny_ban(
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        prompt_id: str,
+        denied_by: str | None,
+        denied_at: str,
+    ) -> None:
+        """Ban the denied prompt's exact command (issue #181) on the caller's open write
+        transaction; a newer deny replaces an older ban for the same command."""
+        conn.execute(
+            "INSERT OR REPLACE INTO deny_bans "
+            "(command_key, command, cwd, prompt_id, denied_at, denied_by) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                command_key(row["raw_cmd"]),
+                row["raw_cmd"],
+                row["cwd"],
+                prompt_id,
+                denied_at,
+                denied_by,
+            ),
+        )
+
+    def get_deny_ban(self, command: str) -> dict | None:
+        """The ban covering *command* (exact text, outer whitespace ignored), or None."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM deny_bans WHERE command_key = ?", (command_key(command),)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_deny_bans(self, limit: int | None = None) -> list[dict]:
+        """Deny bans, newest first (issue #181)."""
+        sql = "SELECT * FROM deny_bans ORDER BY denied_at DESC, command_key"
+        params: tuple[int, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (min(max(limit, 1), MAX_AUDIT_LIMIT),)  # clamp 1..1000: no int overflow
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def revoke_deny_ban(self, key: str) -> dict | None:
+        """Delete the ban with *key* (issue #181); returns the removed row, None if absent."""
+        with self._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM deny_bans WHERE command_key = ?", (key,)).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM deny_bans WHERE command_key = ?", (key,))
+            conn.execute("COMMIT")
+        return dict(row) if row is not None else None
 
     @staticmethod
     def _record_decision(
@@ -1980,7 +2065,9 @@ class Persistence:
 
         Used when a detach cap recheck refuses after the approval was consumed (default:
         only a consumed detach prompt is touched), and, with ``detach_only=False``, when
-        the execution-time classify recheck times out. Returns whether a row changed.
+        the execution-time classify recheck times out, or when the pre-spawn deny-ban guard
+        refuses the command or its ban lookup fails (issue #181: a ban never burns a one-shot
+        grant, which stays usable if the ban is later lifted). Returns whether a row changed.
         Expiry still applies, so this never extends an approval's lifetime.
         """
         with self._write_conn() as conn:

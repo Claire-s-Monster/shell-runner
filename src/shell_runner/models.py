@@ -79,6 +79,10 @@ class ExecutePromptInfo(BaseModel):
     reattached: bool = False
     state: ExecutePromptState | None = None
     waited_s: float | None = None
+    # issue #181: every wait slot was taken, so no real wait happened; poll again only
+    # after retry_after_s (jittered exponential back-off per agent and prompt).
+    slots_busy: bool = False
+    retry_after_s: float | None = None
 
 
 class ExecuteResponse(BaseModel):
@@ -123,6 +127,8 @@ class ClassifyResponse(BaseModel):
     category: str | None
     matched_rule: str | None
     segments: list[dict]
+    # issue #181: the exact command was denied by the user and is permanently banned
+    banned: bool = False
 
 
 class PendingPromptDetail(BaseModel):
@@ -181,6 +187,9 @@ class ApproveResponse(BaseModel):
     scope_warning: str | None = None
     # issue #153: the script_approvals row an approve_script created
     script_approval_id: int | None = None
+    # issue #181: a deny wrote the command's permanent ban, even when the prompt was already
+    # consumed/expired (applied is True then too: it includes a successful ban write).
+    ban_written: bool = False
 
 
 class GetPendingRequest(BaseModel):
@@ -283,6 +292,38 @@ class RevokeScriptApprovalRequest(BaseModel):
 class RevokeScriptApprovalResponse(BaseModel):
     revoked: bool
     approval: ScriptApprovalInfo | None = None
+
+
+class DenyBansRequest(BaseModel):
+    """List permanent deny bans (issue #181). HTTP only; never an MCP tool."""
+
+    limit: int | None = None
+
+
+class DenyBanInfo(BaseModel):
+    command_key: str
+    command: str
+    cwd: str | None = None
+    prompt_id: str | None = None
+    denied_at: str
+    denied_by: str | None = None
+
+
+class DenyBansResponse(BaseModel):
+    bans: list[DenyBanInfo]
+
+
+class RevokeDenyBanRequest(BaseModel):
+    """Lift one deny ban by command_key or by the command text (issue #181)."""
+
+    command_key: str | None = None
+    command: str | None = None
+    approver_agent_id: str | None = None
+
+
+class RevokeDenyBanResponse(BaseModel):
+    revoked: bool
+    ban: DenyBanInfo | None = None
 
 
 class AddExtraPathDirRequest(BaseModel):
@@ -450,6 +491,10 @@ class ShellWaitResponse(BaseModel):
     stdout_full_path: str | None = None
     stderr_full_path: str | None = None
     error: str | None = None
+    # issue #181: all wait slots were busy, so only a single check was made.
+    slots_busy: bool = False
+    retry_after_s: float | None = None
+    next_steps: str | None = None
 
 
 class ShellMonitorRequest(BaseModel):
