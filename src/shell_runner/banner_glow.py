@@ -32,7 +32,26 @@ def _ignore_x_error(_display: Any, _event: Any) -> int:
 _ERROR_HANDLER = _ERROR_HANDLER_TYPE(_ignore_x_error)
 
 
+_X11_CACHE: list[Any] = []  # [bound library] or [the exception that loading raised]
+
+
 def _x11() -> Any:
+    """libX11 with its bindings, loaded once per process (a failure is cached too).
+
+    find_library can spawn ldconfig, which must not happen on the GTK thread per render.
+    """
+    if not _X11_CACHE:
+        try:
+            _X11_CACHE.append(_load_x11())
+        except Exception as exc:
+            _X11_CACHE.append(exc)
+    cached = _X11_CACHE[0]
+    if isinstance(cached, Exception):
+        raise cached
+    return cached
+
+
+def _load_x11() -> Any:
     lib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
     ulong, void_p = ctypes.c_ulong, ctypes.c_void_p
     lib.XOpenDisplay.argtypes = [ctypes.c_char_p]

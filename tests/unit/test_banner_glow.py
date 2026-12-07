@@ -562,6 +562,56 @@ def test_the_display_is_closed_before_the_previous_error_handler_is_restored(
     assert fake.handlers[-1] == fake.previous_handler
 
 
+def _count_loads(monkeypatch: pytest.MonkeyPatch, cdll: Any) -> list[str]:
+    """A fresh _x11 cache, with find_library counted and CDLL replaced."""
+    found: list[str] = []
+    monkeypatch.setattr(banner_glow, "_X11_CACHE", [])
+    monkeypatch.setattr(
+        ctypes.util, "find_library", lambda name: found.append(name) or "libX11.so.6"
+    )
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+    return found
+
+
+def test_the_x11_library_is_loaded_once_per_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = _count_loads(monkeypatch, lambda _name: MagicMock())
+    first = banner_glow._x11()
+    assert banner_glow._x11() is first
+    assert found == ["X11"]  # find_library (and its ldconfig) ran once
+
+
+def test_two_restacks_look_the_library_up_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    lib = MagicMock()
+    lib.XOpenDisplay.return_value = 0  # no display: find_frame raises after the lookup
+    found = _count_loads(monkeypatch, lambda _name: lib)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="cannot open"):
+            banner_glow.find_frame(42)
+    assert lib.XOpenDisplay.call_count == 2  # X is still queried afresh each time
+    assert found == ["X11"]  # but the library was looked up and bound once
+
+
+def test_a_failed_library_load_is_cached_and_falls_back_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(_name: str) -> Any:
+        raise OSError("no libX11")
+
+    found = _count_loads(monkeypatch, broken)
+    for _ in range(2):
+        with pytest.raises(OSError, match="no libX11"):
+            banner_glow.find_frame(42)
+    assert found == ["X11"]  # the failure is not retried per render
+    # the glow itself shrugs it off: strips stay on top, nothing is torn down
+    edge_glow = banner_glow.EdgeGlow(
+        MagicMock(), _distinct_windows(), _fake_gdk(), (1.0, 0.0, 0.0), banner_xid=lambda: 42
+    )
+    edge_glow.set_active(True)
+    edge_glow.restack()
+    assert edge_glow.active and len(edge_glow.windows) == 4
+    assert found == ["X11"]
+
+
 def test_no_x_display_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeX11({})
     fake.XOpenDisplay = lambda _n: None  # type: ignore[method-assign,assignment]
