@@ -146,8 +146,19 @@ def test_a_black_glow_still_pulses_without_a_compositor() -> None:
     assert dim != glow.pulse_color(black, 1.0)
 
 
+def test_the_plain_pulse_is_continuous_across_the_dark_limit() -> None:
+    below = glow.pulse_color((0x3F / 255,) * 3, glow.PULSE_MIN)
+    above = glow.pulse_color((0x40 / 255,) * 3, glow.PULSE_MIN)
+    assert all(abs(a - b) < 0.02 for a, b in zip(below, above, strict=True))
+    for level in (1.0, 0.7, glow.PULSE_MIN):  # no jump anywhere on the way up either
+        steps = [glow.pulse_color((v / 255,) * 3, level)[0] for v in range(0, 256, 1)]
+        assert all(abs(a - b) < 0.03 for a, b in zip(steps, steps[1:], strict=False))
+
+
 @pytest.mark.parametrize(
-    "value", ["-1", "10.1", "nan", "inf", "-inf", "1e999", "-1e999", "fast", "abc", "", " "]
+    "value",
+    ["-1", "10.1", "nan", "inf", "-inf", "1e999", "-1e999", "-1e-999", "-0", "-0.0"]
+    + ["fast", "abc", "", " "],
 )
 def test_bad_pulse_rates(value: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError):

@@ -106,8 +106,21 @@ class EdgeGlow:
                 self._strip(cairo, edge, rect, visual)  # registers itself in self.windows
         for window in self.windows:
             window.show()
-        if self.raise_banner is not None and self.windows:
-            self.raise_banner()  # new override-redirect strips map on top: lift the banner
+        if self.windows:
+            self._restack()
+
+    def _restack(self) -> None:
+        """Put the banner above the strips, whatever the window manager does with frames.
+
+        Strips are override-redirect root children, so lowering them works even when a
+        reparenting WM (i3) keeps the banner inside a frame; the banner is lifted as well.
+        """
+        for window in self.windows:
+            gdk_window = window.get_window()
+            if gdk_window is not None:
+                gdk_window.lower()
+        if self.raise_banner is not None:
+            self.raise_banner()
 
     def _strip(self, cairo: Any, edge: str, rect: glow.Rect, visual: Any) -> Any:
         gtk = self.gtk

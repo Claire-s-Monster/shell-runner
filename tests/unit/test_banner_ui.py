@@ -443,6 +443,10 @@ class FakeWidget:
 class FakeGdkWindow:
     def __init__(self, xid: int | Exception) -> None:
         self.xid = xid
+        self.raised = 0
+
+    def raise_(self) -> None:
+        self.raised += 1
 
     def get_xid(self) -> int:
         if isinstance(self.xid, Exception):
@@ -2085,8 +2089,9 @@ def test_trust_safely_turns_a_crash_into_an_error(monkeypatch: pytest.MonkeyPatc
 
 
 class GlowSpy:
-    def __init__(self, *args: Any) -> None:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.args = args
+        self.kwargs = kwargs
         self.states: list[bool] = []
         self.rebuilds = 0
 
@@ -2102,13 +2107,39 @@ def _glowing(
 ) -> tuple[banner_ui._Banner, list[GlowSpy]]:
     spies: list[GlowSpy] = []
 
-    def make(*args: Any, **_kwargs: Any) -> GlowSpy:  # raise_banner is covered elsewhere
-        spies.append(GlowSpy(*args))
+    def make(*args: Any, **kwargs: Any) -> GlowSpy:
+        spies.append(GlowSpy(*args, **kwargs))
         return spies[-1]
 
     monkeypatch.setattr(banner_glow, "EdgeGlow", make)
     ban, _window, _calls = _make_banner(monkeypatch, glow_flags=flags or [])
     return ban, spies
+
+
+def test_the_glow_gets_a_callback_that_raises_the_shown_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, spies = _glowing(monkeypatch)
+    callback = spies[0].kwargs["raise_banner"]
+    assert callback == ban._raise_banner
+    gdk_window = ban.window.get_window()
+    ban.shown = True
+    callback()
+    assert gdk_window.raised == 1
+
+
+def test_raising_a_hidden_or_unrealized_banner_does_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _spies = _glowing(monkeypatch)
+    gdk_window = ban.window.get_window()
+    ban.shown = False  # hidden
+    ban._raise_banner()
+    assert gdk_window.raised == 0
+    ban.shown = True  # shown but no gdk window yet (withdrawn / not realized)
+    ban.window.get_window = lambda: None
+    ban._raise_banner()
+    assert gdk_window.raised == 0
 
 
 def test_no_glow_flag_parses() -> None:

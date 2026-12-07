@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import types
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -122,9 +122,17 @@ def test_strips_are_override_redirect_popups_with_an_empty_input_shape() -> None
     # POPUP is override-redirect on X11: no WM (i3 floating minimum size) manages a strip
     for call in gtk.Window.call_args_list:
         assert call.kwargs == {"type": gtk.WindowType.POPUP}
+    empty = sys.modules["cairo"].Region.return_value  # what cairo.Region() produced
+    assert sys.modules["cairo"].Region.call_args_list == [call()] * 4  # no rectangles: empty
     for window in edge_glow.windows:
-        window.input_shape_combine_region.assert_called_once()
+        window.input_shape_combine_region.assert_called_once_with(empty)
         window.set_type_hint.assert_not_called()
+        window.set_accept_focus.assert_called_once_with(False)
+        window.set_focus_on_map.assert_called_once_with(False)
+        names = [c[0] for c in window.method_calls]
+        assert names.index("input_shape_combine_region") < names.index("show")
+        assert names.index("set_accept_focus") < names.index("show")
+        assert names.index("set_focus_on_map") < names.index("show")
 
 
 def _sized(edge_glow: banner_glow.EdgeGlow) -> set[tuple[int, int]]:
@@ -197,7 +205,15 @@ def test_rebuild_replaces_the_timer_without_leaking() -> None:
 
 def test_the_banner_is_raised_above_the_strips_after_every_build_and_rebuild() -> None:
     events: list[str] = []
-    gtk = _distinct_windows()
+
+    def make_window(**_kw: Any) -> MagicMock:
+        window = MagicMock()
+        window.show.side_effect = lambda: events.append("show")
+        window.get_window.return_value.lower.side_effect = lambda: events.append("lower")
+        return window
+
+    gtk = MagicMock()
+    gtk.Window.side_effect = make_window
     edge_glow = banner_glow.EdgeGlow(
         MagicMock(),
         gtk,
@@ -205,12 +221,20 @@ def test_the_banner_is_raised_above_the_strips_after_every_build_and_rebuild() -
         (1.0, 0.0, 0.0),
         raise_banner=lambda: events.append("raise"),
     )
+    expected = ["show"] * 4 + ["lower"] * 4 + ["raise"]  # restack only after every show
     edge_glow.set_active(True)
-    assert events == ["raise"]
-    # every strip was shown before the banner was lifted
-    assert all(w.show.called for w in edge_glow.windows)
+    assert events == expected
+    events.clear()
     edge_glow.rebuild()
-    assert events == ["raise", "raise"]
+    assert events == expected
+
+
+def test_restack_tolerates_unrealized_strips_and_a_missing_callback() -> None:
+    edge_glow = _glow(_distinct_windows(), _fake_gdk())  # no raise_banner callback
+    edge_glow.set_active(True)
+    for window in edge_glow.windows:
+        window.get_window.return_value = None
+    edge_glow._restack()  # must not raise
 
 
 def test_a_failed_build_leaves_no_timer() -> None:

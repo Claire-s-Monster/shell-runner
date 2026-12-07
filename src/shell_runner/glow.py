@@ -78,7 +78,8 @@ def pulse_hz_arg(value: str) -> float:
         hertz = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError("glow pulse rate must be a number") from None
-    if not math.isfinite(hertz) or not 0 <= hertz <= MAX_PULSE_HZ:
+    # copysign catches -0.0, which "-1e-999" underflows to and 0 <= -0.0 would accept
+    if math.copysign(1.0, hertz) < 0 or not math.isfinite(hertz) or hertz > MAX_PULSE_HZ:
         raise argparse.ArgumentTypeError(
             f"glow pulse rate must be between 0 and {MAX_PULSE_HZ:g} Hz"
         )
@@ -100,13 +101,14 @@ def pulse_color(color: RGB, level: float) -> RGB:
     """`color` at `level` (1.0 = full colour): the no-compositor pulse.
 
     Colours scale toward black; a very dark colour (black stays black) would not visibly
-    pulse, so it blends toward white instead, by up to half at the dimmest level.
+    pulse, so it blends toward white instead, by up to half at the dimmest level. The two
+    behaviours are mixed by brightness (all dark below DARK_LIMIT, none above), so
+    neighbouring colours give neighbouring results.
     """
-    red, green, blue = color
-    if max(color) < DARK_LIMIT:
-        mix = (1.0 - level) * 0.5
-        return (red + (1 - red) * mix, green + (1 - green) * mix, blue + (1 - blue) * mix)
-    return (red * level, green * level, blue * level)
+    mix = (1.0 - level) * 0.5
+    keep = min(1.0, max(color) / DARK_LIMIT)  # 0 = fully dark colour, 1 = bright enough
+    red, green, blue = (keep * (c * level) + (1.0 - keep) * (c + (1 - c) * mix) for c in color)
+    return (red, green, blue)
 
 
 def pending_count(view: BannerView) -> int:
