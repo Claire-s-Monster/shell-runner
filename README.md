@@ -202,7 +202,7 @@ never re-used. The audit row of a re-attached call carries a `reattached` tag in
 | `prompt.state` | `decision` | what to do |
 |---|---|---|
 | `approved` | `prompt_required` | re-issue the identical call once to run it |
-| `denied` | `denied` | stop: the denial is a permanent ban on the exact command until the user lifts it |
+| `denied` | `denied` | stop: the command is banned unless the user has lifted the ban |
 | `expired` | `prompt_required` | re-issue the identical call (no approve_token) for a fresh prompt (also reported for a prompt swept by cleanup) |
 | `consumed` | `prompt_required` | an earlier identical call used the approval; re-issue to request a new one |
 | `waiting` | `prompt_required` | re-issue the identical call to keep waiting (re-attaches); if `slots_busy` is true no wait happened, so wait `retry_after_s` seconds first |

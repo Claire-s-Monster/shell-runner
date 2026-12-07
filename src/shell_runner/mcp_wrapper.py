@@ -114,8 +114,8 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "once to run it; on 'waiting' silently re-issue it to keep waiting "
                         "(it re-attaches to the same prompt; do not give up early); on "
                         "'expired' re-issue to open a fresh prompt; stop on 'denied'. If "
-                        "prompt.slots_busy is true and the state is still 'waiting' no wait "
-                        "happened: wait prompt.retry_after_s seconds before re-issuing. A "
+                        "prompt.slots_busy is true and the state is not final ('waiting' or "
+                        "null) no wait happened: wait prompt.retry_after_s seconds before re-issuing. A "
                         "final state (approved, denied, expired, consumed) overrides "
                         "retry_after_s: act on that state, no back-off."
                     ),

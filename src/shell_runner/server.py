@@ -1179,9 +1179,6 @@ async def _reprompt_script_changed(
     )
     # issue #119: a caller that opted into the wait gets it on the replacement prompt too.
     if not req.approval_wait_s or resp.prompt is None:
-        # a ban that committed while the replacement prompt was written wins
-        if (late := await _banned_response(req, cls, None, t0)) is not None:
-            return late
         return resp
     return await _wait_on_prompt(
         resp, resp.prompt, req.approval_wait_s, t0, req.agent_id, drop_old_token=True
@@ -2436,9 +2433,6 @@ async def _execute_classified(
     # issue #119: the shell_calls row above stays decision="prompt_required"; the wait
     # does not update it (#119 plan, "Spec deviations" item 5).
     if not req.approval_wait_s:  # None or 0: return at once, as before #119
-        # a ban that committed while the prompt/telemetry were written wins over the retry text
-        if (late := await _banned_response(req, cls, telemetry_writer, t0)) is not None:
-            return late
         return resp
     return await _wait_on_prompt(resp, prompt_info, req.approval_wait_s, t0, req.agent_id)
 
