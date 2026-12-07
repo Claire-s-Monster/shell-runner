@@ -1,6 +1,6 @@
 """Screen-edge glow of the approval banner (GTK 3 + cairo, issue #176).
 
-While a prompt is pending, four thin strips pulse along the edges of every monitor.
+While a prompt is pending, four strips pulse along the edges of every monitor.
 Each strip is its own override-redirect (Gtk POPUP) window that no window manager
 manages, so tiling WMs cannot float or resize it; it is click-through (an empty input
 shape), never takes focus and reserves no space. Without a compositor it is a solid
@@ -26,12 +26,16 @@ class EdgeGlow:
         gtk: Any,
         gdk: Any,
         color: glow.RGB,
+        width: int = glow.THICKNESS_PX,
+        pulse_hz: float = glow.DEFAULT_PULSE_HZ,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.glib = glib
         self.gtk = gtk
         self.gdk = gdk
         self.color = color
+        self.width = width
+        self.pulse_hz = pulse_hz
         self.clock = clock
         self.active = False
         self.windows: list[Any] = []
@@ -67,7 +71,9 @@ class EdgeGlow:
             return
         self.started = self.clock()
         self.opacity = glow.PULSE_MAX
-        if self.composited:  # the solid fallback does not pulse
+        if (
+            self.windows and self.pulse_hz > 0
+        ):  # opacity pulse when composited, colour lerp otherwise
             self.timer = self.glib.timeout_add(glow.PULSE_INTERVAL_MS, self._tick)
 
     def _create_windows(self) -> None:
@@ -89,7 +95,7 @@ class EdgeGlow:
         screen = self.gdk.Screen.get_default()
         visual = screen.get_rgba_visual() if screen.is_composited() else None
         self.composited = visual is not None
-        thickness = glow.THICKNESS_PX if self.composited else glow.FALLBACK_THICKNESS_PX
+        thickness = self.width if self.composited else glow.plain_width(self.width)
         monitors = [display.get_monitor(i) for i in range(display.get_n_monitors())]
         for monitor in monitors:
             geo = monitor.get_geometry()
@@ -126,7 +132,7 @@ class EdgeGlow:
         red, green, blue = self.color
         cr.set_operator(cairo.OPERATOR_SOURCE)
         if not self.composited:
-            cr.set_source_rgb(red, green, blue)
+            cr.set_source_rgb(*glow.pulse_color(self.color, self.opacity))
             cr.paint()
             return False
         vector = glow.gradient_vector(
@@ -143,7 +149,7 @@ class EdgeGlow:
         if not self.active or not self.windows:
             self.timer = None  # the source ends by returning False
             return False
-        self.opacity = glow.pulse_opacity(self.clock() - self.started)
+        self.opacity = glow.pulse_opacity(self.clock() - self.started, 1.0 / self.pulse_hz)
         for window in self.windows:
             window.queue_draw()
         return True

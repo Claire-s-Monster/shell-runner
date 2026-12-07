@@ -2116,6 +2116,45 @@ def test_no_glow_flag_parses() -> None:
     assert banner_ui.parse_args(["--no-glow"]).no_glow is True
 
 
+def test_glow_option_defaults_and_values() -> None:
+    args = banner_ui.parse_args([])
+    assert (args.glow_width, args.glow_color, args.glow_pulse_hz) == (20, None, 1.0)
+    args = banner_ui.parse_args(
+        ["--glow-width", "40", "--glow-color", "#112233", "--glow-pulse-hz", "0"]
+    )
+    assert (args.glow_width, args.glow_color, args.glow_pulse_hz) == (40, "#112233", 0.0)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--glow-width", "0"],
+        ["--glow-width", "201"],
+        ["--glow-width", "wide"],
+        ["--glow-color", "orange"],
+        ["--glow-color", "#abc"],
+        ["--glow-pulse-hz", "11"],
+        ["--glow-pulse-hz", "-1"],
+    ],
+)
+def test_bad_glow_options_are_argparse_errors(
+    flags: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        banner_ui.parse_args(flags)
+    assert exc.value.code == 2
+    assert "glow" in capsys.readouterr().err
+
+
+def test_glow_options_reach_the_edge_glow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(glow.ENV_ENABLED, raising=False)
+    monkeypatch.setenv(glow.ENV_COLOR, "#00ff00")  # the flag wins over the env var
+    _ban, spies = _glowing(
+        monkeypatch, ["--glow-width", "33", "--glow-color", "#0000ff", "--glow-pulse-hz", "2.5"]
+    )
+    assert spies[0].args[3:] == ((0.0, 0.0, 1.0), 33, 2.5)
+
+
 def test_the_glow_follows_the_pending_count(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(glow.ENV_ENABLED, raising=False)
     monkeypatch.setenv(glow.ENV_COLOR, "#00ff00")

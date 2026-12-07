@@ -127,6 +127,137 @@ def test_strips_are_override_redirect_popups_with_an_empty_input_shape() -> None
         window.set_type_hint.assert_not_called()
 
 
+def _sized(edge_glow: banner_glow.EdgeGlow) -> set[tuple[int, int]]:
+    return {c.args for w in edge_glow.windows for c in w.set_size_request.call_args_list}
+
+
+def _composited(gdk: MagicMock) -> MagicMock:
+    screen = gdk.Screen.get_default.return_value
+    screen.is_composited.return_value = True
+    screen.get_rgba_visual.return_value = MagicMock()
+    return gdk
+
+
+def _distinct_windows() -> MagicMock:
+    gtk = MagicMock()
+    gtk.Window.side_effect = lambda **_kw: MagicMock()
+    return gtk
+
+
+def test_plain_strips_are_12px_and_composited_strips_20px() -> None:
+    plain = _glow(_distinct_windows(), _fake_gdk())
+    plain.set_active(True)
+    assert _sized(plain) == {(1920, 12), (12, 1080)}
+
+    composited = _glow(_distinct_windows(), _composited(_fake_gdk()))
+    composited.set_active(True)
+    assert _sized(composited) == {(1920, 20), (20, 1080)}
+
+
+def test_a_configured_width_reaches_the_strips() -> None:
+    gdk = _fake_gdk()
+    edge_glow = banner_glow.EdgeGlow(MagicMock(), _distinct_windows(), gdk, (1.0, 0.0, 0.0), 40)
+    edge_glow.set_active(True)
+    assert _sized(edge_glow) == {(1920, 24), (24, 1080)}  # plain: 60% of 40
+
+    edge_glow = banner_glow.EdgeGlow(
+        MagicMock(), _distinct_windows(), _composited(_fake_gdk()), (1.0, 0.0, 0.0), 40
+    )
+    edge_glow.set_active(True)
+    assert _sized(edge_glow) == {(1920, 40), (40, 1080)}
+
+
+@pytest.mark.parametrize("composited", [False, True])
+def test_the_pulse_timer_starts_on_show_and_is_removed_on_hide(composited: bool) -> None:
+    glib = MagicMock()
+    glib.timeout_add.return_value = 77
+    gdk = _fake_gdk()
+    if composited:
+        _composited(gdk)
+    edge_glow = banner_glow.EdgeGlow(glib, _distinct_windows(), gdk, (1.0, 0.0, 0.0))
+
+    edge_glow.set_active(True)
+    glib.timeout_add.assert_called_once_with(40, edge_glow._tick)
+    assert edge_glow.timer == 77
+
+    edge_glow.set_active(False)
+    glib.source_remove.assert_called_once_with(77)
+    assert edge_glow.timer is None
+
+
+def test_rebuild_replaces_the_timer_without_leaking() -> None:
+    glib = MagicMock()
+    glib.timeout_add.side_effect = [1, 2]
+    edge_glow = banner_glow.EdgeGlow(glib, _distinct_windows(), _fake_gdk(), (1.0, 0.0, 0.0))
+    edge_glow.set_active(True)
+    edge_glow.rebuild()
+    glib.source_remove.assert_called_once_with(1)
+    assert edge_glow.timer == 2
+
+
+def test_a_failed_build_leaves_no_timer() -> None:
+    glib = MagicMock()
+    gtk = MagicMock()
+    gtk.Window.side_effect = RuntimeError("boom")
+    edge_glow = banner_glow.EdgeGlow(glib, gtk, _fake_gdk(), (1.0, 0.0, 0.0))
+    edge_glow.set_active(True)
+    glib.timeout_add.assert_not_called()
+    assert edge_glow.timer is None
+
+
+def test_pulse_rate_zero_means_no_timer_and_a_configured_rate_is_used() -> None:
+    glib = MagicMock()
+    steady = banner_glow.EdgeGlow(
+        glib, _distinct_windows(), _fake_gdk(), (1.0, 0.0, 0.0), pulse_hz=0.0
+    )
+    steady.set_active(True)
+    glib.timeout_add.assert_not_called()
+    assert steady.timer is None
+
+    now = [0.0]
+    fast = banner_glow.EdgeGlow(
+        glib, _distinct_windows(), _fake_gdk(), (1.0, 0.0, 0.0), pulse_hz=2.0, clock=lambda: now[0]
+    )
+    fast.set_active(True)
+    now[0] = 0.25  # half of a 0.5s period: the dimmest point
+    assert fast._tick() is True
+    assert fast.opacity == pytest.approx(0.4)
+
+
+def test_the_tick_ends_once_the_glow_is_hidden() -> None:
+    edge_glow = _glow(_distinct_windows(), _fake_gdk())
+    edge_glow.set_active(True)
+    edge_glow.set_active(False)
+    assert edge_glow._tick() is False
+
+
+def test_a_composited_strip_is_fully_saturated_at_its_edge() -> None:
+    cairo = MagicMock()
+    edge_glow = _glow(MagicMock(), MagicMock())
+    edge_glow.color = (1.0, 0xA0 / 255, 0.0)
+    edge_glow.composited = True
+    edge_glow.opacity = 1.0
+    widget = MagicMock()
+    widget.get_allocated_width.return_value = 1920
+    widget.get_allocated_height.return_value = 20
+    edge_glow._on_draw(widget, MagicMock(), cairo, "top")
+    stops = cairo.LinearGradient.return_value.add_color_stop_rgba.call_args_list
+    assert stops[0].args == (0.0, 1.0, 0xA0 / 255, 0.0, 1.0)
+    assert stops[1].args[0] == 1.0 and stops[1].args[-1] == 0.0
+
+
+def test_a_plain_strip_is_painted_in_the_pulsed_solid_colour() -> None:
+    edge_glow = _glow(MagicMock(), MagicMock())
+    edge_glow.color = (1.0, 0.5, 0.0)
+    cr = MagicMock()
+    edge_glow.opacity = 1.0
+    edge_glow._on_draw(MagicMock(), cr, MagicMock(), "top")
+    cr.set_source_rgb.assert_called_with(1.0, 0.5, 0.0)
+    edge_glow.opacity = 0.5
+    edge_glow._on_draw(MagicMock(), cr, MagicMock(), "top")
+    cr.set_source_rgb.assert_called_with(0.5, 0.25, 0.0)
+
+
 def test_supported_input_shapes_builds_four_strips_per_monitor() -> None:
     gtk = MagicMock()
     edge_glow = _glow(gtk, _fake_gdk(monitors=2))

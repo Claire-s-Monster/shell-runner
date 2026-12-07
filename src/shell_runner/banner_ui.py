@@ -123,6 +123,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=f"no screen-edge glow while prompts are pending (or {glow.ENV_ENABLED}=0)",
     )
+    parser.add_argument(
+        "--glow-width",
+        type=glow.width_arg,
+        default=glow.THICKNESS_PX,
+        metavar="PX",
+        help=(
+            f"glow strip width, 1..{glow.MAX_WIDTH_PX} (default {glow.THICKNESS_PX}); "
+            f"without a compositor {glow.PLAIN_RATIO:.0%} of it".replace("%", "%%")
+        ),
+    )
+    parser.add_argument(
+        "--glow-color",
+        type=glow.color_arg,
+        default=None,
+        metavar="#RRGGBB",
+        help=f"glow colour (default {glow.DEFAULT_COLOR}, or {glow.ENV_COLOR})",
+    )
+    parser.add_argument(
+        "--glow-pulse-hz",
+        type=glow.pulse_hz_arg,
+        default=glow.DEFAULT_PULSE_HZ,
+        metavar="HZ",
+        help=f"glow pulses per second, 0..{glow.MAX_PULSE_HZ:g}; 0 = steady "
+        f"(default {glow.DEFAULT_PULSE_HZ:g})",
+    )
     return parser.parse_args(argv)
 
 
@@ -301,7 +326,14 @@ class _Banner:
         self.dialog_note: Any = None
         self.glow: banner_glow.EdgeGlow | None = None
         if glow.glow_enabled(os.environ, args.no_glow):
-            self.glow = banner_glow.EdgeGlow(glib, gtk, gdk, glow.glow_color(os.environ))
+            self.glow = banner_glow.EdgeGlow(
+                glib,
+                gtk,
+                gdk,
+                glow.glow_color(os.environ, args.glow_color),
+                args.glow_width,
+                args.glow_pulse_hz,
+            )
         self.loop = glib.MainLoop()
         self._build_window()
 

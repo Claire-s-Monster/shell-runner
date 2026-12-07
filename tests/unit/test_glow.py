@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from shell_runner import banner, glow
 
-AMBER = (1.0, 0xB0 / 255, 0.0)
+AMBER = (1.0, 0xA0 / 255, 0.0)
 
 
 def _row(prompt_id: str) -> banner.BannerRow:
@@ -82,7 +83,7 @@ def test_the_env_var_turns_the_glow_off(value: str) -> None:
 
 
 def test_the_default_colour_is_amber() -> None:
-    assert glow.DEFAULT_COLOR == "#FFB000"
+    assert glow.DEFAULT_COLOR == "#FFA000"
     assert glow.parse_color(None) == AMBER
     assert glow.glow_color({}) == AMBER
 
@@ -108,7 +109,45 @@ def test_the_pulse_spans_its_bounds() -> None:
     assert glow.pulse_opacity(0.0) == pytest.approx(glow.PULSE_MAX)
     assert glow.pulse_opacity(glow.PULSE_PERIOD_S / 2) == pytest.approx(glow.PULSE_MIN)
     assert glow.pulse_opacity(glow.PULSE_PERIOD_S) == pytest.approx(glow.PULSE_MAX)
-    assert (glow.PULSE_MIN, glow.PULSE_MAX, glow.PULSE_PERIOD_S) == (0.35, 0.9, 1.6)
+    assert (glow.PULSE_MIN, glow.PULSE_MAX, glow.PULSE_PERIOD_S) == (0.4, 1.0, 1.0)
+    assert glow.pulse_opacity(0.25, 0.5) == pytest.approx(glow.PULSE_MIN)  # custom period
+
+
+def test_sizes_and_the_plain_colour_pulse() -> None:
+    assert glow.THICKNESS_PX == 20
+    assert glow.plain_width(glow.THICKNESS_PX) == 12
+    assert glow.plain_width(1) == 1
+    assert glow.pulse_color((1.0, 0.5, 0.0), 1.0) == (1.0, 0.5, 0.0)
+    assert glow.pulse_color((1.0, 0.5, 0.0), 0.5) == (0.5, 0.25, 0.0)
+    assert glow.glow_color({glow.ENV_COLOR: "#00ff00"}, "#0000ff") == (0.0, 0.0, 1.0)
+
+
+@pytest.mark.parametrize("value", ["1", "20", "200"])
+def test_good_widths(value: str) -> None:
+    assert glow.width_arg(value) == int(value)
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "201", "2.5", "x", ""])
+def test_bad_widths(value: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        glow.width_arg(value)
+
+
+@pytest.mark.parametrize("value", ["0", "0.5", "10"])
+def test_good_pulse_rates(value: str) -> None:
+    assert glow.pulse_hz_arg(value) == float(value)
+
+
+@pytest.mark.parametrize("value", ["-1", "10.1", "nan", "inf", "fast"])
+def test_bad_pulse_rates(value: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        glow.pulse_hz_arg(value)
+
+
+@pytest.mark.parametrize("value", ["red", "#fff", "ffa000", "#gggggg", "#FFA0000"])
+def test_bad_colour_args(value: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        glow.color_arg(value)
 
 
 def test_the_pulse_stays_within_bounds() -> None:

@@ -6,6 +6,7 @@ pulse and its geometry. shell_runner.banner_glow draws it with GTK and cairo.
 
 from __future__ import annotations
 
+import argparse
 import math
 import re
 from collections.abc import Mapping
@@ -14,13 +15,16 @@ from shell_runner.banner import BannerView
 
 ENV_ENABLED = "SHELL_RUNNER_BANNER_GLOW"
 ENV_COLOR = "SHELL_RUNNER_BANNER_GLOW_COLOR"
-DEFAULT_COLOR = "#FFB000"  # amber
-THICKNESS_PX = 6  # composited: gradient from opaque at the edge to transparent inward
-FALLBACK_THICKNESS_PX = 3  # no compositor: a solid strip, no transparency
-PULSE_PERIOD_S = 1.6
-PULSE_MIN = 0.35
-PULSE_MAX = 0.9
-PULSE_INTERVAL_MS = 50
+DEFAULT_COLOR = "#FFA000"  # saturated amber
+THICKNESS_PX = 20  # composited: gradient from opaque at the edge to transparent inward
+PLAIN_RATIO = 0.6  # no compositor: a solid strip, no transparency, this share of the width
+MAX_WIDTH_PX = 200
+DEFAULT_PULSE_HZ = 1.0
+MAX_PULSE_HZ = 10.0
+PULSE_PERIOD_S = 1.0 / DEFAULT_PULSE_HZ
+PULSE_MIN = 0.4
+PULSE_MAX = 1.0
+PULSE_INTERVAL_MS = 40
 EDGES = ("top", "bottom", "left", "right")
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _HEX_COLOR = re.compile(r"#?([0-9a-fA-F]{6})")
@@ -44,14 +48,57 @@ def parse_color(text: str | None) -> RGB:
     return (red, green, blue)
 
 
-def glow_color(env: Mapping[str, str]) -> RGB:
-    return parse_color(env.get(ENV_COLOR))
+def glow_color(env: Mapping[str, str], flag: str | None = None) -> RGB:
+    """--glow-color wins over the environment, which wins over DEFAULT_COLOR."""
+    return parse_color(flag if flag is not None else env.get(ENV_COLOR))
 
 
-def pulse_opacity(elapsed_s: float) -> float:
+def width_arg(value: str) -> int:
+    """argparse type of --glow-width: an integer of 1..MAX_WIDTH_PX."""
+    try:
+        width = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("glow width must be an integer") from None
+    if not 1 <= width <= MAX_WIDTH_PX:
+        raise argparse.ArgumentTypeError(f"glow width must be between 1 and {MAX_WIDTH_PX}")
+    return width
+
+
+def color_arg(value: str) -> str:
+    """argparse type of --glow-color: strict '#RRGGBB' (what Gdk.RGBA.parse accepts too)."""
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        raise argparse.ArgumentTypeError("glow colour must look like #RRGGBB")
+    return value
+
+
+def pulse_hz_arg(value: str) -> float:
+    """argparse type of --glow-pulse-hz: a finite number of 0..MAX_PULSE_HZ (0 = no pulse)."""
+    try:
+        hertz = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("glow pulse rate must be a number") from None
+    if not math.isfinite(hertz) or not 0 <= hertz <= MAX_PULSE_HZ:
+        raise argparse.ArgumentTypeError(
+            f"glow pulse rate must be between 0 and {MAX_PULSE_HZ:g} Hz"
+        )
+    return hertz
+
+
+def plain_width(width: int) -> int:
+    """Strip width without a compositor: scaled to PLAIN_RATIO of the composited width."""
+    return max(1, round(width * PLAIN_RATIO))
+
+
+def pulse_opacity(elapsed_s: float, period_s: float = PULSE_PERIOD_S) -> float:
     """Opacity at `elapsed_s` into the pulse: PULSE_MAX at 0, PULSE_MIN at half a period."""
-    phase = (1 + math.cos(2 * math.pi * elapsed_s / PULSE_PERIOD_S)) / 2
+    phase = (1 + math.cos(2 * math.pi * elapsed_s / period_s)) / 2
     return PULSE_MIN + (PULSE_MAX - PULSE_MIN) * phase
+
+
+def pulse_color(color: RGB, level: float) -> RGB:
+    """`color` scaled toward black by `level` (1.0 = full colour): the no-compositor pulse."""
+    red, green, blue = color
+    return (red * level, green * level, blue * level)
 
 
 def pending_count(view: BannerView) -> int:
