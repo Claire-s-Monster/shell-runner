@@ -10,11 +10,95 @@ functions; the decisions live in shell_runner.glow.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
 
 from shell_runner import banner, glow
+
+_log = logging.getLogger(__name__)
+
+_CW_SIBLING = 0x20
+_CW_STACK_MODE = 0x40
+_BELOW = 1
+
+
+def _x11() -> Any:
+    lib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    ulong, void_p, int_p = ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int
+    lib.XQueryTree.restype = int_p
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XOpenDisplay.restype = void_p
+    lib.XCloseDisplay.argtypes = [void_p]
+    lib.XFlush.argtypes = [void_p]
+    lib.XFree.argtypes = [void_p]
+    lib.XQueryTree.argtypes = [
+        void_p,
+        ulong,
+        ctypes.POINTER(ulong),
+        ctypes.POINTER(ulong),
+        ctypes.POINTER(void_p),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    lib.XConfigureWindow.argtypes = [void_p, ulong, ctypes.c_uint, void_p]
+    lib.XConfigureWindow.restype = int_p
+    return lib
+
+
+class _XWindowChanges(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("sibling", ctypes.c_ulong),
+        ("stack_mode", ctypes.c_int),
+    ]
+
+
+def restack_below_frame(banner_xid: int, strip_xids: list[int]) -> None:
+    """Stack each strip directly below the banner's top-level window (a root child).
+
+    Walks XQueryTree parents from `banner_xid` up to the root: the last window before the
+    root is the WM frame on a reparenting WM, or the banner itself otherwise. The strips
+    are override-redirect, so XConfigureWindow reaches them without the WM. Raises on any
+    failure; the caller leaves the strips on top.
+    """
+    lib = _x11()
+    display = lib.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("cannot open the X display")
+    try:
+        frame = banner_xid
+        for _ in range(64):  # a window tree is shallow; the bound guards a bad answer
+            root, parent = ctypes.c_ulong(), ctypes.c_ulong()
+            children, count = ctypes.c_void_p(), ctypes.c_uint()
+            if not lib.XQueryTree(
+                display,
+                frame,
+                ctypes.byref(root),
+                ctypes.byref(parent),
+                ctypes.byref(children),
+                ctypes.byref(count),
+            ):
+                raise RuntimeError(f"XQueryTree failed for window {frame:#x}")
+            if children:
+                lib.XFree(children)
+            if parent.value in (0, root.value):
+                break
+            frame = parent.value
+        else:
+            raise RuntimeError("banner window tree too deep")
+        changes = _XWindowChanges(sibling=frame, stack_mode=_BELOW)
+        for xid in strip_xids:
+            lib.XConfigureWindow(display, xid, _CW_SIBLING | _CW_STACK_MODE, ctypes.byref(changes))
+        lib.XFlush(display)
+    finally:
+        lib.XCloseDisplay(display)
 
 
 class EdgeGlow:
@@ -29,9 +113,11 @@ class EdgeGlow:
         width: int = glow.THICKNESS_PX,
         pulse_hz: float = glow.DEFAULT_PULSE_HZ,
         clock: Callable[[], float] = time.monotonic,
-        raise_banner: Callable[[], None] | None = None,
+        banner_xid: Callable[[], int | None] | None = None,
+        x_restack: Callable[[int, list[int]], None] | None = None,
     ) -> None:
-        self.raise_banner = raise_banner  # restacks the banner above the strips
+        self.banner_xid = banner_xid  # X id of the shown banner, or None
+        self.x_restack = x_restack or restack_below_frame
         self.glib = glib
         self.gtk = gtk
         self.gdk = gdk
@@ -110,17 +196,22 @@ class EdgeGlow:
             self._restack()
 
     def _restack(self) -> None:
-        """Put the banner above the strips, whatever the window manager does with frames.
+        """Stack the strips just below the banner's top-level frame (failure: they stay on top).
 
-        Strips are override-redirect root children, so lowering them works even when a
-        reparenting WM (i3) keeps the banner inside a frame; the banner is lifted as well.
+        Newly mapped override-redirect strips sit above everything, hiding the banner's
+        controls at narrow widths. The banner is a child of a WM frame on a reparenting WM
+        (i3), so only the frame, a direct child of the root, can be a sibling.
         """
-        for window in self.windows:
-            gdk_window = window.get_window()
-            if gdk_window is not None:
-                gdk_window.lower()
-        if self.raise_banner is not None:
-            self.raise_banner()
+        if self.banner_xid is None:
+            return
+        try:
+            banner_xid = self.banner_xid()
+            if banner_xid is None:  # hidden or not realized: nothing to stack under
+                return
+            strip_xids = [w.get_window().get_xid() for w in self.windows]
+            self.x_restack(banner_xid, strip_xids)
+        except Exception as exc:  # cosmetic: the strips simply stay on top
+            _log.debug("could not restack the glow below the banner: %r", exc)
 
     def _strip(self, cairo: Any, edge: str, rect: glow.Rect, visual: Any) -> Any:
         gtk = self.gtk

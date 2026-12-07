@@ -443,10 +443,6 @@ class FakeWidget:
 class FakeGdkWindow:
     def __init__(self, xid: int | Exception) -> None:
         self.xid = xid
-        self.raised = 0
-
-    def raise_(self) -> None:
-        self.raised += 1
 
     def get_xid(self) -> int:
         if isinstance(self.xid, Exception):
@@ -2116,30 +2112,23 @@ def _glowing(
     return ban, spies
 
 
-def test_the_glow_gets_a_callback_that_raises_the_shown_banner(
+def test_the_glow_gets_a_provider_of_the_shown_banners_xid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ban, spies = _glowing(monkeypatch)
-    callback = spies[0].kwargs["raise_banner"]
-    assert callback == ban._raise_banner
-    gdk_window = ban.window.get_window()
+    provider = spies[0].kwargs["banner_xid"]
+    assert provider == ban._banner_xid
     ban.shown = True
-    callback()
-    assert gdk_window.raised == 1
+    assert provider() == 42  # _make_banner's default xid
 
 
-def test_raising_a_hidden_or_unrealized_banner_does_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_hidden_or_unrealized_banner_has_no_xid(monkeypatch: pytest.MonkeyPatch) -> None:
     ban, _spies = _glowing(monkeypatch)
-    gdk_window = ban.window.get_window()
     ban.shown = False  # hidden
-    ban._raise_banner()
-    assert gdk_window.raised == 0
+    assert ban._banner_xid() is None
     ban.shown = True  # shown but no gdk window yet (withdrawn / not realized)
     ban.window.get_window = lambda: None
-    ban._raise_banner()
-    assert gdk_window.raised == 0
+    assert ban._banner_xid() is None
 
 
 def test_no_glow_flag_parses() -> None:

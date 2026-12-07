@@ -333,7 +333,7 @@ class _Banner:
                 glow.glow_color(os.environ, args.glow_color),
                 args.glow_width,
                 args.glow_pulse_hz,
-                raise_banner=self._raise_banner,
+                banner_xid=self._banner_xid,
             )
         self.loop = glib.MainLoop()
         self._build_window()
@@ -760,11 +760,10 @@ class _Banner:
             self.window.resize(self.geo[1], 1)
         self.shown_slots = shown
 
-    def _raise_banner(self) -> None:
-        """Restack the banner above the glow strips (they must never hide its controls)."""
+    def _banner_xid(self) -> int | None:
+        """X id of the shown banner, so the glow can stack its strips below the banner's frame."""
         gdk_window = self.window.get_window() if self.shown else None
-        if gdk_window is not None:
-            gdk_window.raise_()
+        return int(gdk_window.get_xid()) if gdk_window is not None else None
 
     def _sync_glow(self, view: banner.BannerView | None) -> None:
         """Glow along the screen edges while a prompt is pending (issue #176)."""

@@ -203,38 +203,165 @@ def test_rebuild_replaces_the_timer_without_leaking() -> None:
     assert edge_glow.timer == 2
 
 
-def test_the_banner_is_raised_above_the_strips_after_every_build_and_rebuild() -> None:
-    events: list[str] = []
+def _restacking_glow(
+    events: list[Any], banner_xid: Any, x_restack: Any = None
+) -> banner_glow.EdgeGlow:
+    """An EdgeGlow whose strips record "show" and whose X layer records the restack."""
+    counter = iter(range(100, 200))
 
     def make_window(**_kw: Any) -> MagicMock:
         window = MagicMock()
+        window.get_window.return_value.get_xid.return_value = next(counter)
         window.show.side_effect = lambda: events.append("show")
-        window.get_window.return_value.lower.side_effect = lambda: events.append("lower")
         return window
 
     gtk = MagicMock()
     gtk.Window.side_effect = make_window
-    edge_glow = banner_glow.EdgeGlow(
+    return banner_glow.EdgeGlow(
         MagicMock(),
         gtk,
         _fake_gdk(),
         (1.0, 0.0, 0.0),
-        raise_banner=lambda: events.append("raise"),
+        banner_xid=banner_xid,
+        x_restack=x_restack or (lambda xid, strips: events.append(("restack", xid, strips))),
     )
-    expected = ["show"] * 4 + ["lower"] * 4 + ["raise"]  # restack only after every show
+
+
+def test_strips_are_restacked_below_the_banner_after_every_show_build_and_rebuild() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, lambda: 42)
     edge_glow.set_active(True)
-    assert events == expected
+    assert events == ["show"] * 4 + [("restack", 42, [100, 101, 102, 103])]
     events.clear()
-    edge_glow.rebuild()
-    assert events == expected
+    edge_glow.rebuild()  # new strips, new restack, still after every show
+    assert events == ["show"] * 4 + [("restack", 42, [104, 105, 106, 107])]
 
 
-def test_restack_tolerates_unrealized_strips_and_a_missing_callback() -> None:
-    edge_glow = _glow(_distinct_windows(), _fake_gdk())  # no raise_banner callback
+def test_no_strip_is_ever_lowered() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, lambda: 42)
     edge_glow.set_active(True)
+    edge_glow.rebuild()
     for window in edge_glow.windows:
-        window.get_window.return_value = None
-    edge_glow._restack()  # must not raise
+        window.get_window.return_value.lower.assert_not_called()
+        window.lower.assert_not_called()
+
+
+def test_a_hidden_banner_leaves_the_strips_on_top() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, lambda: None)  # not shown / not realized
+    edge_glow.set_active(True)
+    assert events == ["show"] * 4  # no restack
+
+
+def test_no_banner_provider_leaves_the_strips_on_top() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, None)
+    edge_glow.set_active(True)
+    assert events == ["show"] * 4
+
+
+@pytest.mark.parametrize("failure", ["banner_xid", "strip_xid", "x_layer"])
+def test_any_restack_failure_is_logged_at_debug_and_leaves_the_strips_on_top(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[Any] = []
+
+    def boom(*_a: Any) -> None:
+        raise OSError("X error")
+
+    edge_glow = _restacking_glow(
+        events,
+        boom if failure == "banner_xid" else (lambda: 42),
+        boom if failure == "x_layer" else None,
+    )
+    with caplog.at_level("DEBUG", logger="shell_runner.banner_glow"):
+        edge_glow.set_active(True)
+        if failure == "strip_xid":
+            for window in edge_glow.windows:
+                window.get_window.return_value.get_xid.side_effect = OSError("gone")
+            edge_glow._restack()
+    assert edge_glow.active and len(edge_glow.windows) == 4  # nothing torn down
+    assert any("could not restack" in r.getMessage() for r in caplog.records)
+    assert all(r.levelname == "DEBUG" for r in caplog.records if "restack" in r.getMessage())
+
+
+class _FakeX11:
+    """Stands in for libX11: a window tree {child: parent}, a root, recorded calls."""
+
+    def __init__(self, parents: dict[int, int], root: int = 1, fail: bool = False) -> None:
+        self.parents, self.root, self.fail = parents, root, fail
+        self.configured: list[tuple[int, int, int, int]] = []  # win, mask, sibling, mode
+        self.flushed = False
+        self.closed = False
+
+    def XOpenDisplay(self, _name: Any) -> int:  # noqa: N802
+        return 7
+
+    def XQueryTree(
+        self, _d: Any, win: int, root: Any, parent: Any, children: Any, count: Any
+    ) -> int:  # noqa: N802
+        if self.fail:
+            return 0
+        root._obj.value = self.root
+        parent._obj.value = self.parents.get(win, self.root)
+        return 1
+
+    def XFree(self, _p: Any) -> None:  # noqa: N802
+        pass
+
+    def XConfigureWindow(self, _d: Any, win: int, mask: int, changes: Any) -> int:  # noqa: N802
+        values = changes._obj
+        self.configured.append((win, mask, values.sibling, values.stack_mode))
+        return 1
+
+    def XFlush(self, _d: Any) -> None:  # noqa: N802
+        self.flushed = True
+
+    def XCloseDisplay(self, _d: Any) -> None:  # noqa: N802
+        self.closed = True
+
+
+def _x_layer(monkeypatch: pytest.MonkeyPatch, fake: _FakeX11) -> None:
+    monkeypatch.setattr(banner_glow, "_x11", lambda: fake)
+
+
+def test_strips_go_directly_below_the_wm_frame_of_a_reparented_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeX11({42: 30, 30: 1})  # banner 42 inside frame 30, a child of root 1
+    _x_layer(monkeypatch, fake)
+    banner_glow.restack_below_frame(42, [100, 101])
+    below, mask = banner_glow._BELOW, banner_glow._CW_SIBLING | banner_glow._CW_STACK_MODE
+    assert fake.configured == [(100, mask, 30, below), (101, mask, 30, below)]
+    assert fake.flushed and fake.closed
+
+
+def test_strips_go_directly_below_the_banner_itself_without_a_reparenting_wm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeX11({42: 1})  # banner is already a root child
+    _x_layer(monkeypatch, fake)
+    banner_glow.restack_below_frame(42, [100])
+    assert [c[2] for c in fake.configured] == [42]
+
+
+def test_a_failed_tree_lookup_raises_and_restacks_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeX11({42: 30}, fail=True)
+    _x_layer(monkeypatch, fake)
+    with pytest.raises(RuntimeError):
+        banner_glow.restack_below_frame(42, [100])
+    assert fake.configured == [] and fake.closed
+
+
+def test_no_x_display_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeX11({})
+    fake.XOpenDisplay = lambda _n: None  # type: ignore[method-assign,assignment]
+    _x_layer(monkeypatch, fake)
+    with pytest.raises(RuntimeError):
+        banner_glow.restack_below_frame(42, [100])
 
 
 def test_a_failed_build_leaves_no_timer() -> None:
