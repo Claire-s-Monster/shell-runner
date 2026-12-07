@@ -1109,7 +1109,16 @@ def test_a_monitor_layout_change_while_hidden_does_nothing(
 def test_the_banner_follows_monitor_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     ban, _window, _calls = _make_banner(monkeypatch)
     screen = ban.gdk.Screen.get_default.return_value
-    screen.connect.assert_called_once_with("monitors-changed", ban._on_monitors_changed)
+    screen.connect.assert_any_call("monitors-changed", ban._on_monitors_changed)
+
+
+def test_the_glow_rebuilds_on_composited_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    screen = ban.gdk.Screen.get_default.return_value
+    screen.connect.assert_any_call("composited-changed", ban._on_composited_changed)
+    ban.glow = MagicMock()
+    ban._on_composited_changed()
+    ban.glow.rebuild.assert_called_once_with()
 
 
 def test_slots_grow_shrink_and_reset_on_reuse(monkeypatch: pytest.MonkeyPatch) -> None:

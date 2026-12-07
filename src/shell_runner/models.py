@@ -60,7 +60,9 @@ class ExecuteRequest(BaseModel):
             "up to this many seconds for the decision; pass 15 (issues #119, #176). Clamped "
             "to [0, 15] and to an 18s per-call deadline; None or 0 returns at once. Keep "
             "re-issuing the identical call silently (it re-attaches to the same prompt) "
-            "until the state is approved (then re-issue once to run), denied or expired."
+            "until the state is approved (then re-issue once to run), denied (stop; the "
+            "command is banned) or expired (re-issue for a fresh prompt). If a waiting "
+            "reply has slots_busy true, wait retry_after_s seconds before re-issuing."
         ),
     )
 

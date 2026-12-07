@@ -1179,6 +1179,9 @@ async def _reprompt_script_changed(
     )
     # issue #119: a caller that opted into the wait gets it on the replacement prompt too.
     if not req.approval_wait_s or resp.prompt is None:
+        # a ban that committed while the replacement prompt was written wins
+        if (late := await _banned_response(req, cls, None, t0)) is not None:
+            return late
         return resp
     return await _wait_on_prompt(
         resp, resp.prompt, req.approval_wait_s, t0, req.agent_id, drop_old_token=True
@@ -2433,6 +2436,9 @@ async def _execute_classified(
     # issue #119: the shell_calls row above stays decision="prompt_required"; the wait
     # does not update it (#119 plan, "Spec deviations" item 5).
     if not req.approval_wait_s:  # None or 0: return at once, as before #119
+        # a ban that committed while the prompt/telemetry were written wins over the retry text
+        if (late := await _banned_response(req, cls, telemetry_writer, t0)) is not None:
+            return late
         return resp
     return await _wait_on_prompt(resp, prompt_info, req.approval_wait_s, t0, req.agent_id)
 
@@ -3500,21 +3506,33 @@ async def _wait_on_prompt(
         logger.warning(
             "approval wait on prompt %s failed; returning unwaited", prompt.id, exc_info=True
         )
-        return resp
+        if retry_after is None:
+            return resp
+        # slots were busy: keep the back-off (never fall back to "re-issue immediately")
+        note = _DROP_OLD_TOKEN_NOTE if drop_old_token else ""
+        busy_prompt = prompt.model_copy(
+            update={
+                "slots_busy": True,
+                "retry_after_s": retry_after,
+                "next_steps": note + _BUSY_NEXT_STEPS,
+            }
+        )
+        return resp.model_copy(update={"prompt": busy_prompt})
     next_steps = _WAIT_NEXT_STEPS[state].format(id=prompt.id)
-    if drop_old_token and state in ("waiting", "approved"):
-        # A replacement prompt after a spent approval: keep the old-token warning.
+    busy_update: dict[str, Any] = {}
+    if retry_after is not None:
+        busy_update = {"slots_busy": True, "retry_after_s": retry_after}
+        if state == "waiting":  # a still-undecided prompt: tell the caller to back off
+            next_steps = _BUSY_NEXT_STEPS
+    if drop_old_token and state != "denied":
+        # A replacement prompt after a spent approval: the old-token warning composes with
+        # every state's text (waiting, busy, expired, consumed, approved).
         next_steps = _DROP_OLD_TOKEN_NOTE + next_steps
     if active_ban is not None:
         state = "denied"
         next_steps = _WAIT_NEXT_STEPS["denied"].format(id=active_ban["prompt_id"])
     elif state == "denied":
         next_steps = _DENIED_NO_BAN_STEPS.format(id=prompt.id)
-    busy_update: dict[str, Any] = {}
-    if retry_after is not None:
-        busy_update = {"slots_busy": True, "retry_after_s": retry_after}
-        if state == "waiting":  # a still-undecided prompt: tell the caller to back off
-            next_steps = _BUSY_NEXT_STEPS
     waited = prompt.model_copy(
         update={
             "state": state,
@@ -3543,7 +3561,23 @@ async def _wait_for_prompt(
         return _wait_error(None, not_yours, started, prompt_id=prompt_id)
 
     retry_after = _busy_check(agent_id, prompt_id)
+    raw_cmd = row["raw_cmd"]
     row = await _bounded_prompt_wait(prompt_id, wait_s)
+    # issue #181: an active ban overrides every state, as on the shell_execute wait path
+    # (denying an expired prompt records a ban without changing this row). A failed lookup
+    # falls through: the pre-spawn ban guard still refuses a banned command.
+    try:
+        active_ban = await asyncio.to_thread(db.get_deny_ban, raw_cmd)
+    except Exception:  # not BaseException: cancellation still propagates
+        logger.warning("ban lookup for prompt %s failed", prompt_id, exc_info=True)
+        active_ban = None
+    if active_ban is not None:
+        return ShellWaitResponse(
+            prompt_id=prompt_id,
+            state="denied",
+            elapsed_s=time.monotonic() - started,
+            next_steps=_WAIT_NEXT_STEPS["denied"].format(id=active_ban["prompt_id"]),
+        )
     if row is None:  # expired and swept by cleanup while we waited
         return ShellWaitResponse(
             prompt_id=prompt_id, state="expired", elapsed_s=time.monotonic() - started

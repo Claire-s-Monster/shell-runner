@@ -1,9 +1,9 @@
 """Screen-edge glow of the approval banner (GTK 3 + cairo, issue #176).
 
 While a prompt is pending, four thin strips pulse along the edges of every monitor.
-Each strip is its own undecorated, keep-above, sticky window that is click-through
-(an empty input shape) and never takes focus. Its NOTIFICATION type hint reserves
-no space, so other windows are not pushed around. Without a compositor it is a solid
+Each strip is its own override-redirect (Gtk POPUP) window that no window manager
+manages, so tiling WMs cannot float or resize it; it is click-through (an empty input
+shape), never takes focus and reserves no space. Without a compositor it is a solid
 FALLBACK_THICKNESS_PX strip. Like banner_ui, gi and cairo are imported only inside
 functions; the decisions live in shell_runner.glow.
 """
@@ -100,18 +100,15 @@ class EdgeGlow:
             window.show()
 
     def _strip(self, cairo: Any, edge: str, rect: glow.Rect, visual: Any) -> Any:
-        gtk, gdk = self.gtk, self.gdk
+        gtk = self.gtk
         x, y, width, height = rect
-        window = gtk.Window(type=gtk.WindowType.TOPLEVEL)
+        # POPUP = override-redirect on X11: no window manager manages the strip, so a
+        # tiling WM (i3, ...) cannot float, tile or enforce a minimum size on it, and it
+        # reserves no space. It maps on top and is placed exactly by move().
+        window = gtk.Window(type=gtk.WindowType.POPUP)
         self.windows.append(window)  # teardown owns it even if configuration raises below
         window.set_title("shell-runner glow")
-        window.set_type_hint(gdk.WindowTypeHint.NOTIFICATION)  # not DOCK: reserves nothing
-        window.set_decorated(False)
         window.set_resizable(False)
-        window.set_keep_above(True)
-        window.stick()
-        window.set_skip_taskbar_hint(True)
-        window.set_skip_pager_hint(True)
         window.set_accept_focus(False)
         window.set_focus_on_map(False)
         window.set_app_paintable(True)

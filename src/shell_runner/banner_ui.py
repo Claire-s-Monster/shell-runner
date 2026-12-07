@@ -319,6 +319,11 @@ class _Banner:
             gdk.Screen.get_default().connect("monitors-changed", self._on_monitors_changed)
         except Exception as exc:  # cosmetic: without it the banner keeps its first placement
             banner.log(f"monitor changes will not be followed: {exc!r}")
+        try:
+            # a compositor starting or stopping changes the glow's visual, thickness and timer
+            gdk.Screen.get_default().connect("composited-changed", self._on_composited_changed)
+        except Exception as exc:  # cosmetic: the glow keeps the mode it was built with
+            banner.log(f"compositor changes will not be followed: {exc!r}")
         window = gtk.Window(type=gtk.WindowType.TOPLEVEL)
         window.set_title("shell-runner approvals")
         window.set_type_hint(gdk.WindowTypeHint.DOCK)
@@ -799,6 +804,11 @@ class _Banner:
         self.window.set_size_request(width, ROW_H)  # a minimum only: one row
         self.window.resize(width, 1)  # shrinks to the content, never below the request
         self.window.move(x, geo.y)
+
+    def _on_composited_changed(self, *_args: Any) -> None:
+        """Rebuild the glow so it picks up the new compositing mode."""
+        if self.glow is not None:
+            self.glow.rebuild()  # the glow catches and logs its own failures
 
     def _on_monitors_changed(self, *_args: Any) -> None:
         """Re-place the banner and rewrite its strut when the monitor layout changes."""

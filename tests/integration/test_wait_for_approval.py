@@ -492,6 +492,40 @@ def test_shell_wait_busy_slots_back_off(
     srv._busy_hits.clear()
 
 
+def test_shell_wait_reports_a_ban_over_an_expired_prompt(
+    client: TestClient, tmp_path: Path
+) -> None:
+    pid = _request_prompt(client, tmp_path)
+    _expire(pid)
+    srv.db.approve_prompt(prompt_id=pid, decision="deny")  # ban recorded, expired row unchanged
+    assert srv.db.get_deny_ban(COMMAND) is not None
+
+    data = _wait(client, pid)
+    assert data["state"] == "denied"
+    assert data["approve_token"] is None
+    assert "Stop" in data["next_steps"]
+    assert "fresh prompt" not in data["next_steps"]
+    assert "Re-issue the identical" not in data["next_steps"]
+
+
+def test_no_wait_return_reports_a_ban_that_committed_during_prompt_creation(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = srv.db.get_deny_ban
+    calls = {"n": 0}
+
+    def late_ban(command: str) -> dict | None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real(command)  # the check before the prompt is created: no ban yet
+        return {"denied_at": "2026-01-01T00:00:00+00:00", "prompt_id": "other"}
+
+    monkeypatch.setattr(srv.db, "get_deny_ban", late_ban)
+    data = _execute(client, tmp_path)
+    assert data["decision"] == "denied"
+    assert data["prompt"] is None
+
+
 def test_short_wait_without_decision_is_waiting(client: TestClient, tmp_path: Path) -> None:
     data = _execute(client, tmp_path, approval_wait_s=0.05)
     prompt = data["prompt"]

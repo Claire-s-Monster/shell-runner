@@ -202,10 +202,13 @@ never re-used. The audit row of a re-attached call carries a `reattached` tag in
 | `prompt.state` | `decision` | what to do |
 |---|---|---|
 | `approved` | `prompt_required` | re-issue the identical call once to run it |
-| `denied` | `denied` | stop (a later identical call opens a fresh prompt) |
-| `expired` | `prompt_required` | stop (also reported for a prompt swept by cleanup) |
+| `denied` | `denied` | stop: the denial is a permanent ban on the exact command until the user lifts it |
+| `expired` | `prompt_required` | re-issue the identical call (no approve_token) for a fresh prompt (also reported for a prompt swept by cleanup) |
 | `consumed` | `prompt_required` | an earlier identical call used the approval; re-issue to request a new one |
-| `waiting` | `prompt_required` | re-issue the identical call to keep waiting (re-attaches) |
+| `waiting` | `prompt_required` | re-issue the identical call to keep waiting (re-attaches); if `slots_busy` is true no wait happened, so wait `retry_after_s` seconds first |
+
+A ban overrides every state. After a replacement prompt (a spent approval), the
+reply says to drop the old `approve_token`.
 
 **Agents wait for the banner decision (#176).** A human reviews each prompt in the
 desktop banner, so the tool description and every `prompt_required`/`waiting`

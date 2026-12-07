@@ -51,7 +51,7 @@ def test_a_strip_that_fails_to_configure_is_destroyed_by_teardown() -> None:
 
     def make_window(**_kw: Any) -> MagicMock:
         window = MagicMock()
-        window.set_keep_above.side_effect = RuntimeError("boom")
+        window.set_resizable.side_effect = RuntimeError("boom")
         created.append(window)
         return window
 
@@ -110,6 +110,21 @@ def test_x11_display_builds_strips() -> None:
     edge_glow.set_active(True)
 
     assert len(edge_glow.windows) == 4
+
+
+def test_strips_are_override_redirect_popups_with_an_empty_input_shape() -> None:
+    gtk = MagicMock()
+    gtk.Window.side_effect = lambda **_kw: MagicMock()  # a distinct window per strip
+    edge_glow = _glow(gtk, _fake_gdk())
+
+    edge_glow.set_active(True)
+
+    # POPUP is override-redirect on X11: no WM (i3 floating minimum size) manages a strip
+    for call in gtk.Window.call_args_list:
+        assert call.kwargs == {"type": gtk.WindowType.POPUP}
+    for window in edge_glow.windows:
+        window.input_shape_combine_region.assert_called_once()
+        window.set_type_hint.assert_not_called()
 
 
 def test_supported_input_shapes_builds_four_strips_per_monitor() -> None:
