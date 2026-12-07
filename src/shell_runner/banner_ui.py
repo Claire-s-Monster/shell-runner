@@ -333,6 +333,7 @@ class _Banner:
                 glow.glow_color(os.environ, args.glow_color),
                 args.glow_width,
                 args.glow_pulse_hz,
+                raise_banner=self._raise_banner,
             )
         self.loop = glib.MainLoop()
         self._build_window()
@@ -758,6 +759,12 @@ class _Banner:
             # Shrink as well as grow: drop the size left from the taller content.
             self.window.resize(self.geo[1], 1)
         self.shown_slots = shown
+
+    def _raise_banner(self) -> None:
+        """Restack the banner above the glow strips (they must never hide its controls)."""
+        gdk_window = self.window.get_window() if self.shown else None
+        if gdk_window is not None:
+            gdk_window.raise_()
 
     def _sync_glow(self, view: banner.BannerView | None) -> None:
         """Glow along the screen edges while a prompt is pending (issue #176)."""

@@ -195,6 +195,24 @@ def test_rebuild_replaces_the_timer_without_leaking() -> None:
     assert edge_glow.timer == 2
 
 
+def test_the_banner_is_raised_above_the_strips_after_every_build_and_rebuild() -> None:
+    events: list[str] = []
+    gtk = _distinct_windows()
+    edge_glow = banner_glow.EdgeGlow(
+        MagicMock(),
+        gtk,
+        _fake_gdk(),
+        (1.0, 0.0, 0.0),
+        raise_banner=lambda: events.append("raise"),
+    )
+    edge_glow.set_active(True)
+    assert events == ["raise"]
+    # every strip was shown before the banner was lifted
+    assert all(w.show.called for w in edge_glow.windows)
+    edge_glow.rebuild()
+    assert events == ["raise", "raise"]
+
+
 def test_a_failed_build_leaves_no_timer() -> None:
     glib = MagicMock()
     gtk = MagicMock()

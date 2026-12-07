@@ -2102,7 +2102,7 @@ def _glowing(
 ) -> tuple[banner_ui._Banner, list[GlowSpy]]:
     spies: list[GlowSpy] = []
 
-    def make(*args: Any) -> GlowSpy:
+    def make(*args: Any, **_kwargs: Any) -> GlowSpy:  # raise_banner is covered elsewhere
         spies.append(GlowSpy(*args))
         return spies[-1]
 

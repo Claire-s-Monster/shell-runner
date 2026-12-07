@@ -138,7 +138,17 @@ def test_good_pulse_rates(value: str) -> None:
     assert glow.pulse_hz_arg(value) == float(value)
 
 
-@pytest.mark.parametrize("value", ["-1", "10.1", "nan", "inf", "fast"])
+def test_a_black_glow_still_pulses_without_a_compositor() -> None:
+    black = (0.0, 0.0, 0.0)
+    assert glow.pulse_color(black, 1.0) == black
+    dim = glow.pulse_color(black, glow.PULSE_MIN)
+    assert all(channel > 0.2 for channel in dim)
+    assert dim != glow.pulse_color(black, 1.0)
+
+
+@pytest.mark.parametrize(
+    "value", ["-1", "10.1", "nan", "inf", "-inf", "1e999", "-1e999", "fast", "abc", "", " "]
+)
 def test_bad_pulse_rates(value: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError):
         glow.pulse_hz_arg(value)

@@ -29,7 +29,9 @@ class EdgeGlow:
         width: int = glow.THICKNESS_PX,
         pulse_hz: float = glow.DEFAULT_PULSE_HZ,
         clock: Callable[[], float] = time.monotonic,
+        raise_banner: Callable[[], None] | None = None,
     ) -> None:
+        self.raise_banner = raise_banner  # restacks the banner above the strips
         self.glib = glib
         self.gtk = gtk
         self.gdk = gdk
@@ -104,6 +106,8 @@ class EdgeGlow:
                 self._strip(cairo, edge, rect, visual)  # registers itself in self.windows
         for window in self.windows:
             window.show()
+        if self.raise_banner is not None and self.windows:
+            self.raise_banner()  # new override-redirect strips map on top: lift the banner
 
     def _strip(self, cairo: Any, edge: str, rect: glow.Rect, visual: Any) -> Any:
         gtk = self.gtk

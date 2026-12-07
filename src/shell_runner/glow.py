@@ -25,6 +25,7 @@ PULSE_PERIOD_S = 1.0 / DEFAULT_PULSE_HZ
 PULSE_MIN = 0.4
 PULSE_MAX = 1.0
 PULSE_INTERVAL_MS = 40
+DARK_LIMIT = 0.25  # brightest channel below this: the plain pulse lightens instead of dimming
 EDGES = ("top", "bottom", "left", "right")
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _HEX_COLOR = re.compile(r"#?([0-9a-fA-F]{6})")
@@ -96,8 +97,15 @@ def pulse_opacity(elapsed_s: float, period_s: float = PULSE_PERIOD_S) -> float:
 
 
 def pulse_color(color: RGB, level: float) -> RGB:
-    """`color` scaled toward black by `level` (1.0 = full colour): the no-compositor pulse."""
+    """`color` at `level` (1.0 = full colour): the no-compositor pulse.
+
+    Colours scale toward black; a very dark colour (black stays black) would not visibly
+    pulse, so it blends toward white instead, by up to half at the dimmest level.
+    """
     red, green, blue = color
+    if max(color) < DARK_LIMIT:
+        mix = (1.0 - level) * 0.5
+        return (red + (1 - red) * mix, green + (1 - green) * mix, blue + (1 - blue) * mix)
     return (red * level, green * level, blue * level)
 
 
