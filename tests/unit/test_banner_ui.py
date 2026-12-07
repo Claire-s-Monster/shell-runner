@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from shell_runner import banner, banner_ui, notifier
+from shell_runner import banner, banner_glow, banner_ui, glow, notifier
 
 # --- argparse ----------------------------------------------------------------------
 
@@ -443,6 +443,10 @@ class FakeWidget:
 class FakeGdkWindow:
     def __init__(self, xid: int | Exception) -> None:
         self.xid = xid
+        self.raised = 0
+
+    def raise_(self) -> None:
+        self.raised += 1
 
     def get_xid(self) -> int:
         if isinstance(self.xid, Exception):
@@ -494,6 +498,7 @@ def _make_banner(
     worker: Callable[[threading.Event], None] | None = None,
     monitor_geo: tuple[int, int, int] = (0, 1920, 0),  # x, width, y
     css_error: Exception | None = None,
+    glow_flags: list[str] | None = None,
 ) -> tuple[banner_ui._Banner, FakeWindow, list[tuple[str, int, Any]]]:
     strut_calls: list[tuple[str, int, Any]] = []
     monkeypatch.setattr(
@@ -516,7 +521,8 @@ def _make_banner(
     display = SimpleNamespace(get_primary_monitor=lambda: monitor, get_monitor=lambda _i: monitor)
     gdk = MagicMock()
     gdk.Display.get_default.return_value = display
-    args = banner_ui.parse_args([])
+    # The glow is off unless a test asks for it (the glow wiring has its own tests).
+    args = banner_ui.parse_args(["--no-glow"] if glow_flags is None else glow_flags)
     ban = banner_ui._Banner(FakeGlib(), gtk, gdk, MagicMock(), args)
     holder.append(ban)
     return ban, window, strut_calls
@@ -1107,7 +1113,16 @@ def test_a_monitor_layout_change_while_hidden_does_nothing(
 def test_the_banner_follows_monitor_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     ban, _window, _calls = _make_banner(monkeypatch)
     screen = ban.gdk.Screen.get_default.return_value
-    screen.connect.assert_called_once_with("monitors-changed", ban._on_monitors_changed)
+    screen.connect.assert_any_call("monitors-changed", ban._on_monitors_changed)
+
+
+def test_the_glow_rebuilds_on_composited_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    screen = ban.gdk.Screen.get_default.return_value
+    screen.connect.assert_any_call("composited-changed", ban._on_composited_changed)
+    ban.glow = MagicMock()
+    ban._on_composited_changed()
+    ban.glow.rebuild.assert_called_once_with()
 
 
 def test_slots_grow_shrink_and_reset_on_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2068,3 +2083,164 @@ def test_trust_safely_turns_a_crash_into_an_error(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(banner, "trust_dirs", boom)
     result = banner_ui.trust_safely("http://h/x", "p1", ("/opt/a",))
     assert result == banner.ApproveResult(banner.Outcome.ERROR, "internal error")
+
+
+# --- screen-edge glow wiring (issue #176); the GTK strips are covered manually ------------
+
+
+class GlowSpy:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.args = args
+        self.kwargs = kwargs
+        self.states: list[bool] = []
+        self.rebuilds = 0
+
+    def set_active(self, active: bool) -> None:
+        self.states.append(active)
+
+    def rebuild(self) -> None:
+        self.rebuilds += 1
+
+
+def _glowing(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str] | None = None
+) -> tuple[banner_ui._Banner, list[GlowSpy]]:
+    spies: list[GlowSpy] = []
+
+    def make(*args: Any, **kwargs: Any) -> GlowSpy:
+        spies.append(GlowSpy(*args, **kwargs))
+        return spies[-1]
+
+    monkeypatch.setattr(banner_glow, "EdgeGlow", make)
+    ban, _window, _calls = _make_banner(monkeypatch, glow_flags=flags or [])
+    return ban, spies
+
+
+def test_the_glow_gets_a_callback_that_raises_the_shown_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, spies = _glowing(monkeypatch)
+    callback = spies[0].kwargs["raise_banner"]
+    assert callback == ban._raise_banner
+    gdk_window = ban.window.get_window()
+    ban.shown = True
+    callback()
+    assert gdk_window.raised == 1
+
+
+def test_raising_a_hidden_or_unrealized_banner_does_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _spies = _glowing(monkeypatch)
+    gdk_window = ban.window.get_window()
+    ban.shown = False  # hidden
+    ban._raise_banner()
+    assert gdk_window.raised == 0
+    ban.shown = True  # shown but no gdk window yet (withdrawn / not realized)
+    ban.window.get_window = lambda: None
+    ban._raise_banner()
+    assert gdk_window.raised == 0
+
+
+def test_no_glow_flag_parses() -> None:
+    assert banner_ui.parse_args([]).no_glow is False
+    assert banner_ui.parse_args(["--no-glow"]).no_glow is True
+
+
+def test_glow_option_defaults_and_values() -> None:
+    args = banner_ui.parse_args([])
+    assert (args.glow_width, args.glow_color, args.glow_pulse_hz) == (20, None, 1.0)
+    args = banner_ui.parse_args(
+        ["--glow-width", "40", "--glow-color", "#112233", "--glow-pulse-hz", "0"]
+    )
+    assert (args.glow_width, args.glow_color, args.glow_pulse_hz) == (40, "#112233", 0.0)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--glow-width", "0"],
+        ["--glow-width", "201"],
+        ["--glow-width", "wide"],
+        ["--glow-color", "orange"],
+        ["--glow-color", "#abc"],
+        ["--glow-pulse-hz", "11"],
+        ["--glow-pulse-hz", "-1"],
+    ],
+)
+def test_bad_glow_options_are_argparse_errors(
+    flags: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        banner_ui.parse_args(flags)
+    assert exc.value.code == 2
+    assert "glow" in capsys.readouterr().err
+
+
+def test_glow_options_reach_the_edge_glow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(glow.ENV_ENABLED, raising=False)
+    monkeypatch.setenv(glow.ENV_COLOR, "#00ff00")  # the flag wins over the env var
+    _ban, spies = _glowing(
+        monkeypatch, ["--glow-width", "33", "--glow-color", "#0000ff", "--glow-pulse-hz", "2.5"]
+    )
+    assert spies[0].args[3:] == ((0.0, 0.0, 1.0), 33, 2.5)
+
+
+def test_the_glow_follows_the_pending_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(glow.ENV_ENABLED, raising=False)
+    monkeypatch.setenv(glow.ENV_COLOR, "#00ff00")
+    ban, spies = _glowing(monkeypatch)
+    assert len(spies) == 1
+    assert spies[0].args[3] == (0.0, 1.0, 0.0)
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    ban.view = _full_view(_row("p1"), ghosts=frozenset({"p1"}))  # decided: no longer pending
+    ban._render()
+    ban.view = _full_view(more=2)  # only overflow
+    ban._render()
+    assert spies[0].states == [True, False, True]
+
+
+def test_the_glow_is_rebuilt_on_monitor_changes_and_hidden_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(glow.ENV_ENABLED, raising=False)
+    ban, spies = _glowing(monkeypatch)
+    ban._on_monitors_changed()
+    assert spies[0].rebuilds == 1
+    ban.loop.on_start = ban.loop.quit
+    ban.run()
+    assert spies[0].states[-1] is False
+
+
+@pytest.mark.parametrize(("flags", "env"), [(["--no-glow"], None), ([], "0")])
+def test_the_glow_can_be_disabled(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], env: str | None
+) -> None:
+    if env is None:
+        monkeypatch.delenv(glow.ENV_ENABLED, raising=False)
+    else:
+        monkeypatch.setenv(glow.ENV_ENABLED, env)
+    spies: list[GlowSpy] = []
+    monkeypatch.setattr(banner_glow, "EdgeGlow", lambda *a: spies.append(GlowSpy(*a)))
+    ban, _window, _calls = _make_banner(monkeypatch, glow_flags=flags)
+    assert ban.glow is None
+    assert spies == []
+    ban.view = _full_view(_row("p1"))
+    ban._render()  # rendering without a glow is fine
+
+
+def test_a_failing_glow_never_breaks_a_render(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(glow.ENV_ENABLED, raising=False)
+    ban, spies = _glowing(monkeypatch)
+
+    def boom(_active: bool) -> None:
+        raise RuntimeError("no compositor today")
+
+    spies[0].set_active = boom  # type: ignore[method-assign]
+    ban.view = _full_view(_row("p1"))
+    ban._render()
+    assert ban.shown
+    assert "edge glow failed" in capsys.readouterr().err

@@ -9,6 +9,7 @@ the approval and re-prompts. Nothing real runs: _dispatch_approved is spied.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import shlex
@@ -284,6 +285,18 @@ def test_retry_after_script_change_reattaches_to_replacement_prompt(
     assert calls == []
 
 
+def test_replacement_prompt_next_steps_drop_the_spent_token(
+    client: TestClient, script: Path, tmp_path: Path
+) -> None:
+    prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    _approve(client, prompt["id"])
+    script.write_text("echo rewritten\n")
+
+    steps = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]["next_steps"]
+    assert "WITHOUT the old approve_token" in steps
+    assert "approval_wait_s=15" in steps
+
+
 def test_replacement_prompt_honours_approval_wait(
     client: TestClient, script: Path, tmp_path: Path
 ) -> None:
@@ -296,6 +309,93 @@ def test_replacement_prompt_honours_approval_wait(
     assert data["prompt"]["id"] != prompt["id"]
     assert data["prompt"]["state"] == "waiting"
     assert data["prompt"]["waited_s"] is not None
+    assert "WITHOUT the old approve_token" in data["prompt"]["next_steps"]
+
+
+def _replacement_wait(
+    client: TestClient, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spend an approval and rewrite the script: the next call opens a replacement prompt."""
+    prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
+    _approve(client, prompt["id"])
+    script.write_text("echo rewritten\n")
+
+
+def test_old_token_note_survives_a_busy_reply_on_a_replacement_prompt(
+    client: TestClient, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _replacement_wait(client, script, tmp_path, monkeypatch)
+    monkeypatch.setattr(srv, "_wait_semaphore", asyncio.Semaphore(0))
+
+    prompt = _execute(client, SCRIPT_CMD, tmp_path, approval_wait_s=5)["prompt"]
+    assert prompt["slots_busy"] is True
+    assert prompt["retry_after_s"] >= 1
+    assert "WITHOUT the old approve_token" in prompt["next_steps"]
+    assert "retry_after_s" in prompt["next_steps"]
+    assert "re-issue immediately" not in prompt["next_steps"].lower()
+
+
+def test_old_token_note_survives_an_expired_reply_on_a_replacement_prompt(
+    client: TestClient, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _replacement_wait(client, script, tmp_path, monkeypatch)
+    original = srv.db.get_pending_prompt
+
+    def expired_row(prompt_id: str) -> dict | None:
+        row = original(prompt_id)
+        return None if row is None else {**row, "expires_at": "2000-01-01T00:00:00+00:00"}
+
+    monkeypatch.setattr(srv.db, "get_pending_prompt", expired_row)
+    prompt = _execute(client, SCRIPT_CMD, tmp_path, approval_wait_s=5)["prompt"]
+    assert prompt["state"] == "expired"
+    assert "WITHOUT the old approve_token" in prompt["next_steps"]
+    assert "fresh prompt" in prompt["next_steps"]
+
+
+def test_busy_back_off_survives_a_failed_prompt_read_after_busy_detection(
+    client: TestClient, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _replacement_wait(client, script, tmp_path, monkeypatch)
+    monkeypatch.setattr(srv, "_wait_semaphore", asyncio.Semaphore(0))
+
+    def broken(_prompt_id: str) -> dict | None:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(srv.db, "get_pending_prompt", broken)
+    prompt = _execute(client, SCRIPT_CMD, tmp_path, approval_wait_s=5)["prompt"]
+    assert prompt["state"] is None  # unwaited
+    assert prompt["slots_busy"] is True
+    assert prompt["retry_after_s"] >= 1
+    assert "retry_after_s" in prompt["next_steps"]
+    assert "WITHOUT the old approve_token" in prompt["next_steps"]
+    assert "re-issue immediately" not in prompt["next_steps"].lower()
+
+
+def test_busy_back_off_survives_a_failed_ban_lookup(
+    client: TestClient, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _replacement_wait(client, script, tmp_path, monkeypatch)
+    monkeypatch.setattr(srv, "_wait_semaphore", asyncio.Semaphore(0))
+    original = srv.db.get_deny_ban
+    wait_done = {"v": False}
+    real_wait = srv._bounded_prompt_wait
+
+    async def waited(prompt_id: str, wait_s: float) -> dict | None:
+        row = await real_wait(prompt_id, wait_s)
+        wait_done["v"] = True
+        return row
+
+    def flaky(command: str) -> dict | None:
+        if wait_done["v"]:  # only the lookup right after the wait fails
+            raise RuntimeError("database is locked")
+        return original(command)
+
+    monkeypatch.setattr(srv, "_bounded_prompt_wait", waited)
+    monkeypatch.setattr(srv.db, "get_deny_ban", flaky)
+    prompt = _execute(client, SCRIPT_CMD, tmp_path, approval_wait_s=5)["prompt"]
+    assert prompt["slots_busy"] is True
+    assert prompt["retry_after_s"] >= 1
+    assert "retry_after_s" in prompt["next_steps"]
 
 
 def test_rewritten_script_with_token_reprompts_and_burns(

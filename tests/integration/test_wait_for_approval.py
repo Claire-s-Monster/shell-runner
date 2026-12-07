@@ -143,6 +143,34 @@ def test_prompt_required_carries_next_steps(client: TestClient, tmp_path: Path) 
     assert "shell_approve_pending" in prompt["next_steps"]
 
 
+def test_prompt_required_next_steps_say_wait_for_the_banner(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """Issue #176: agents re-issue the identical call with approval_wait_s, silently."""
+    resp = client.post(
+        "/execute", json={"command": COMMAND, "cwd": str(tmp_path), "agent_id": AGENT}
+    )
+    steps = resp.json()["prompt"]["next_steps"]
+    assert "approval_wait_s=15" in steps
+    assert "Re-issue the identical shell_execute call" in steps
+    assert "desktop banner" in steps
+    assert "silently" in steps
+    assert "do not give up early" in steps
+
+
+def test_waiting_next_steps_say_keep_waiting_silently(client: TestClient, tmp_path: Path) -> None:
+    prompt = _execute(client, tmp_path, approval_wait_s=0.05)["prompt"]
+    assert prompt["state"] == "waiting"
+    steps = prompt["next_steps"]
+    assert "Re-issue the identical call" in steps
+    assert "with approval_wait_s=15" in steps
+    assert "same approval_wait_s" not in steps
+    assert "stop" in steps and "fresh prompt" in steps
+    assert "desktop banner" in steps
+    assert "silently" in steps
+    assert "shell_approve_pending" in steps
+
+
 def test_full_flow_wait_returns_token_and_execute_succeeds(
     client: TestClient, tmp_path: Path
 ) -> None:
@@ -445,7 +473,7 @@ def test_expired_prompt_reissue_opens_a_fresh_prompt(
     assert second["prompt"]["id"] != first["id"]
     assert second["prompt"]["reattached"] is False
     assert "re-issue the identical" in second["prompt"]["next_steps"]
-    assert "Stop if state is 'denied'." in second["prompt"]["next_steps"]
+    assert "stop on 'denied'" in second["prompt"]["next_steps"]
 
 
 def test_shell_wait_busy_slots_back_off(
@@ -462,6 +490,22 @@ def test_shell_wait_busy_slots_back_off(
     assert second["retry_after_s"] <= 15
     assert "retry_after_s" in second["next_steps"]
     srv._busy_hits.clear()
+
+
+def test_shell_wait_reports_a_ban_over_an_expired_prompt(
+    client: TestClient, tmp_path: Path
+) -> None:
+    pid = _request_prompt(client, tmp_path)
+    _expire(pid)
+    srv.db.approve_prompt(prompt_id=pid, decision="deny")  # ban recorded, expired row unchanged
+    assert srv.db.get_deny_ban(COMMAND) is not None
+
+    data = _wait(client, pid)
+    assert data["state"] == "denied"
+    assert data["approve_token"] is None
+    assert "Stop" in data["next_steps"]
+    assert "fresh prompt" not in data["next_steps"]
+    assert "Re-issue the identical" not in data["next_steps"]
 
 
 def test_short_wait_without_decision_is_waiting(client: TestClient, tmp_path: Path) -> None:

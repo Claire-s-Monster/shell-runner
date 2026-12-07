@@ -124,6 +124,10 @@ To run it as a systemd user service, copy `scripts/shell-runner-notify.service.e
 
 - `POST /pending` is unauthenticated, so keep the server bound to `127.0.0.1` (guarded by `tests/unit/test_service_bind.py`).
 
+### Banner screen-edge glow (#176)
+
+While at least one prompt is pending, the approval banner (`python3 -m shell_runner.banner_ui`) also draws a bright amber (`#FFA000`) glow along all four edges of every monitor, pulsing once a second, so a waiting prompt is hard to miss. The strips are click-through (empty input shape), never take focus and reserve no screen space; they are 20px wide with a compositor (opaque at the edge, fading inward) and a solid 12px line (60% of the width) without one. Tune it with `--glow-width PX` (1..200, default 20), `--glow-color #RRGGBB` (overrides the env var) and `--glow-pulse-hz HZ` (0..10, default 1; 0 = steady); bad values are rejected at startup. The glow hides when nothing is pending (or the server is unreachable) and follows monitor changes. Disable it with `--no-glow` or `SHELL_RUNNER_BANNER_GLOW=0`; set the colour with `SHELL_RUNNER_BANNER_GLOW_COLOR=#RRGGBB` (bad values fall back to amber). The click-through input shape needs pycairo with GObject support (`sudo apt install python3-gi-cairo`); without it the banner runs without the glow and logs why.
+
 ## Approval precedence & agent_cap
 
 When a command is classified, `_apply_template_approval` (server.py) may
@@ -198,10 +202,21 @@ never re-used. The audit row of a re-attached call carries a `reattached` tag in
 | `prompt.state` | `decision` | what to do |
 |---|---|---|
 | `approved` | `prompt_required` | re-issue the identical call once to run it |
-| `denied` | `denied` | stop (a later identical call opens a fresh prompt) |
-| `expired` | `prompt_required` | stop (also reported for a prompt swept by cleanup) |
+| `denied` | `denied` | stop: the command is banned unless the user has lifted the ban |
+| `expired` | `prompt_required` | re-issue the identical call (no approve_token) for a fresh prompt (also reported for a prompt swept by cleanup) |
 | `consumed` | `prompt_required` | an earlier identical call used the approval; re-issue to request a new one |
-| `waiting` | `prompt_required` | re-issue the identical call to keep waiting (re-attaches) |
+| `waiting` | `prompt_required` | re-issue the identical call to keep waiting (re-attaches); if `slots_busy` is true no wait happened, so wait `retry_after_s` seconds first |
+
+A ban overrides every state. After a replacement prompt (a spent approval), the
+reply says to drop the old `approve_token`.
+
+**Agents wait for the banner decision (#176).** A human reviews each prompt in the
+desktop banner, so the tool description and every `prompt_required`/`waiting`
+`next_steps` tell agents to pass `approval_wait_s=15` and keep re-issuing the
+identical call until the state is `approved` (then re-issue once to run),
+`denied` or `expired` — silently (no asking the user in chat to confirm or
+announce the approval) and without giving up early. A primary session may still
+approve via `shell_approve_pending` instead.
 
 `approve_once` (and every `detach=true` approval, since template/verb approvals
 are downgraded for detached runs) is single-use: one re-call runs, the next
