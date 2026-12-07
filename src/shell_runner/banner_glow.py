@@ -32,27 +32,35 @@ def _ignore_x_error(_display: Any, _event: Any) -> int:
 _ERROR_HANDLER = _ERROR_HANDLER_TYPE(_ignore_x_error)
 
 
-_X11_CACHE: list[Any] = []  # [bound library] or [the exception that loading raised]
+_X11_CACHE: list[Any] = []  # [bound library] or [the failure message (a str)]
+_X11_SONAME = "libX11.so.6"
 
 
 def _x11() -> Any:
     """libX11 with its bindings, loaded once per process (a failure is cached too).
 
     find_library can spawn ldconfig, which must not happen on the GTK thread per render.
+    Only the failure MESSAGE is cached: a fresh exception is raised on every call, so no
+    traceback (and the frame locals it keeps alive) accumulates on a shared object.
     """
     if not _X11_CACHE:
         try:
             _X11_CACHE.append(_load_x11())
         except Exception as exc:
-            _X11_CACHE.append(exc)
+            _X11_CACHE.append(f"libX11 unavailable: {type(exc).__name__}: {exc}")
     cached = _X11_CACHE[0]
-    if isinstance(cached, Exception):
-        raise cached
+    if isinstance(cached, str):
+        raise OSError(cached)
     return cached
 
 
 def _load_x11() -> Any:
-    lib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    try:
+        found = ctypes.util.find_library("X11")
+    except Exception:  # find_library shells out (ldconfig/gcc) and can fail in odd ways
+        found = None
+    # the soname is the fallback when the lookup fails or finds nothing
+    lib = ctypes.CDLL(found or _X11_SONAME)
     ulong, void_p = ctypes.c_ulong, ctypes.c_void_p
     lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
     lib.XOpenDisplay.restype = void_p

@@ -317,7 +317,8 @@ def test_a_changed_frame_xid_without_a_map_event_is_picked_up_and_restacked_agai
     assert ("wrap", 31, True) in events
     restacked = [e[1] for e in events if isinstance(e, tuple) and e[0] == "restack"]
     assert restacked == [wrappers[31]] * 4  # against the new frame, not the old one
-    assert edge_glow._frame_wrapper is not None and edge_glow._frame_wrapper[0] == 31
+    assert edge_glow._frame_wrapper is not None
+    assert edge_glow._frame_wrapper[0] == 31
 
 
 def test_hiding_the_banner_or_the_glow_drops_the_wrapper() -> None:
@@ -444,10 +445,12 @@ def test_any_restack_failure_is_logged_at_debug_and_leaves_the_strips_on_top(
     )
     with caplog.at_level("DEBUG", logger="shell_runner.banner_glow"):
         edge_glow.set_active(True)
-    assert edge_glow.active and len(edge_glow.windows) == 4  # nothing torn down
+    assert edge_glow.active  # nothing torn down
+    assert len(edge_glow.windows) == 4
     assert ("restack", FRAME, False) not in events
     records = [r for r in caplog.records if "restack" in r.getMessage()]
-    assert records and all(r.levelname == "DEBUG" for r in records)
+    assert records
+    assert all(r.levelname == "DEBUG" for r in records)
 
 
 def test_an_x_error_trapped_by_gtk_is_logged_and_never_raised(
@@ -468,7 +471,8 @@ def test_a_raising_restack_still_pops_the_error_trap() -> None:
     edge_glow.windows[0].get_window.return_value.restack.side_effect = RuntimeError("boom")
     events.clear()
     edge_glow.restack()  # swallowed
-    assert events.count("trap_push") == 1 and events.count("trap_pop") == 1
+    assert events.count("trap_push") == 1
+    assert events.count("trap_pop") == 1
 
 
 class _FakeX11:
@@ -523,7 +527,8 @@ def test_the_frame_of_a_reparented_banner_is_its_root_child(
     _x_layer(monkeypatch, fake)
     assert banner_glow.find_frame(42) == 30
     assert fake.freed == [0xDEAD, 0xDEAD]  # one XFree per XQueryTree answer
-    assert fake.synced and fake.closed
+    assert fake.synced
+    assert fake.closed
 
 
 def test_without_a_reparenting_wm_the_banner_is_its_own_frame(
@@ -608,8 +613,61 @@ def test_a_failed_library_load_is_cached_and_falls_back_cleanly(
     )
     edge_glow.set_active(True)
     edge_glow.restack()
-    assert edge_glow.active and len(edge_glow.windows) == 4
+    assert edge_glow.active
+    assert len(edge_glow.windows) == 4
     assert found == ["X11"]
+
+
+def test_a_cached_load_failure_raises_a_fresh_exception_each_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(_name: str) -> Any:
+        raise OSError("no libX11")
+
+    _count_loads(monkeypatch, broken)
+    caught: list[OSError] = []
+    for _ in range(3):
+        with pytest.raises(OSError, match="no libX11") as info:
+            banner_glow._x11()
+        caught.append(info.value)
+    assert len({id(exc) for exc in caught}) == 3  # never the same object twice
+    assert all(isinstance(entry, str) for entry in banner_glow._X11_CACHE)  # only text kept
+    depths = []
+    for exc in caught:
+        depth, tb = 0, exc.__traceback__
+        while tb is not None:
+            depth, tb = depth + 1, tb.tb_next
+        depths.append(depth)
+    assert depths[2] <= depths[0]  # the traceback does not grow with each render
+
+
+@pytest.mark.parametrize("lookup", ["raises", "none"])
+def test_the_soname_is_the_fallback_when_find_library_fails_or_finds_nothing(
+    monkeypatch: pytest.MonkeyPatch, lookup: str
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(banner_glow, "_X11_CACHE", [])
+
+    def find_library(_name: str) -> str | None:
+        if lookup == "raises":
+            raise OSError("ldconfig exploded")
+        return None
+
+    monkeypatch.setattr(ctypes.util, "find_library", find_library)
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: opened.append(name) or MagicMock())
+    banner_glow._x11()
+    assert opened == ["libX11.so.6"]
+
+
+def test_the_name_find_library_returns_is_preferred_over_the_soname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(banner_glow, "_X11_CACHE", [])
+    monkeypatch.setattr(ctypes.util, "find_library", lambda _n: "libX11.so.99")
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: opened.append(name) or MagicMock())
+    banner_glow._x11()
+    assert opened == ["libX11.so.99"]
 
 
 def test_no_x_display_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -713,7 +771,8 @@ def test_a_composited_strip_is_fully_saturated_at_its_edge() -> None:
     edge_glow._on_draw(widget, MagicMock(), cairo, "top")
     stops = cairo.LinearGradient.return_value.add_color_stop_rgba.call_args_list
     assert stops[0].args == (0.0, 1.0, 0xA0 / 255, 0.0, 1.0)
-    assert stops[1].args[0] == 1.0 and stops[1].args[-1] == 0.0
+    assert stops[1].args[0] == 1.0
+    assert stops[1].args[-1] == 0.0
 
 
 def test_a_plain_strip_is_painted_in_the_pulsed_solid_colour() -> None:

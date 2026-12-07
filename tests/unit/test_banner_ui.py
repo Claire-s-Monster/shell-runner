@@ -2121,6 +2121,7 @@ def _glowing(
         return spies[-1]
 
     monkeypatch.setattr(banner_glow, "EdgeGlow", make)
+    monkeypatch.delenv("SHELL_RUNNER_BANNER_GLOW", raising=False)  # an inherited =0 must not win
     ban, _window, _calls = _make_banner(monkeypatch, glow_flags=flags or [])
     return ban, spies
 
@@ -2145,7 +2146,8 @@ def test_the_glow_is_restacked_when_the_banner_is_shown_rendered_and_mapped(
     assert handlers == [ban._on_map]  # the real signal is connected, to the real handler
     ban.view = _view(True)
     ban._render()  # shows the banner (the glow was built before it existed) and restacks
-    assert ban.shown and spy.restacks >= 2  # once in _show, once at the end of the render
+    assert ban.shown
+    assert spy.restacks >= 2  # once in _show, once at the end of the render
     before = spy.restacks
     ban._render()  # a later render retries: idempotent
     assert spy.restacks == before + 1
@@ -2160,7 +2162,8 @@ def test_hiding_the_banner_drops_the_glows_cached_frame(monkeypatch: pytest.Monk
     forgets = spies[0].forgets
     ban.view = _view(False)
     ban._render()
-    assert not ban.shown and spies[0].forgets == forgets + 1
+    assert not ban.shown
+    assert spies[0].forgets == forgets + 1
 
 
 def test_a_failing_glow_restack_never_breaks_a_render(monkeypatch: pytest.MonkeyPatch) -> None:
