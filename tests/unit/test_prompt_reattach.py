@@ -137,6 +137,36 @@ def test_decided_prompt_is_never_reattached(db: Persistence, decision: str) -> N
     assert row["id"] != first["id"]
 
 
+def test_reissue_after_expiry_opens_a_fresh_prompt_for_any_agent_view(db: Persistence) -> None:
+    first, _ = _open(db)
+    with db._write_conn() as conn:
+        conn.execute(
+            "UPDATE pending_prompts SET expires_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", first["id"]),
+        )
+    second, reattached = _open(db)
+    assert reattached is False
+    assert second["id"] != first["id"]
+    assert datetime.fromisoformat(second["expires_at"]) > datetime.now(UTC)
+
+
+def test_deny_bans_the_exact_command_independent_of_agent_and_cwd(
+    db: Persistence,
+) -> None:
+    first, _ = _open(db, raw_cmd="mytool --flag")
+    assert db.get_deny_ban("mytool --flag") is None
+    db.approve_prompt(prompt_id=first["id"], decision="deny", approver_agent_id="primary")
+    ban = db.get_deny_ban(" mytool --flag\n")  # outer whitespace only
+    assert ban is not None
+    assert ban["prompt_id"] == first["id"]
+    assert ban["cwd"] == BASE["cwd"]
+    assert db.get_deny_ban("mytool --other") is None
+    assert len(db.list_deny_bans()) == 1
+    assert db.revoke_deny_ban(ban["command_key"]) is not None
+    assert db.revoke_deny_ban(ban["command_key"]) is None
+    assert db.get_deny_ban("mytool --flag") is None
+
+
 def test_consumed_prompt_is_never_reattached(db: Persistence) -> None:
     first, _ = _open(db)
     db.approve_prompt(prompt_id=first["id"], decision="approve_once")
