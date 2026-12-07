@@ -89,8 +89,10 @@ def find_frame(banner_xid: int) -> int:
             frame = parent.value
         raise RuntimeError("banner window tree too deep")
     finally:
-        lib.XSetErrorHandler(previous)
-        lib.XCloseDisplay(display)
+        try:
+            lib.XCloseDisplay(display)  # may still sync and send: keep our handler installed
+        finally:
+            lib.XSetErrorHandler(previous)
 
 
 def foreign_window(gdk_display: Any, xid: int) -> Any:
@@ -122,6 +124,8 @@ class EdgeGlow:
         self.banner_xid = banner_xid  # X id of the shown banner, or None
         self.find_frame = find_frame_fn or find_frame
         self.foreign_window = foreign_window_fn or foreign_window
+        self._frame_cache: tuple[int, int] | None = None  # (banner xid, frame xid)
+        self._frame_wrapper: tuple[int, Any] | None = None  # (frame xid, GdkWindow)
         self.glib = glib
         self.gtk = gtk
         self.gdk = gdk
@@ -213,12 +217,11 @@ class EdgeGlow:
         try:
             banner_xid = self.banner_xid()
             if banner_xid is None:  # hidden or not realized: nothing to stack under
+                self.forget_frame()
                 return
             display = self.gdk.Display.get_default()
             display.flush()  # the strips' create/map requests must reach the server first
-            frame = self.foreign_window(display, self.find_frame(banner_xid))
-            if frame is None:
-                raise RuntimeError("could not wrap the banner frame")
+            frame = self._frame_window(display, banner_xid)
             display.error_trap_push()
             try:
                 for window in self.windows:
@@ -231,7 +234,39 @@ class EdgeGlow:
             if error:
                 _log.debug("X error %s while restacking the glow below the banner", error)
         except Exception as exc:  # cosmetic: the strips simply stay on top
+            self.forget_frame()
             _log.debug("could not restack the glow below the banner: %r", exc)
+
+    def _frame_window(self, display: Any, banner_xid: int) -> Any:
+        """The banner's frame as a GdkWindow, looked up and wrapped once while it is stable.
+
+        The frame xid is cached per banner xid while the banner stays mapped (no X
+        connection per render); the foreign wrapper is reused while the frame xid is
+        unchanged, so GTK's native refs to stale wrappers do not pile up.
+        """
+        cached = self._frame_cache
+        if cached is not None and cached[0] == banner_xid:
+            frame_xid = cached[1]
+        else:
+            frame_xid = self.find_frame(banner_xid)
+            # A banner that is its own frame may still be about to be reparented: re-ask.
+            self._frame_cache = (banner_xid, frame_xid) if frame_xid != banner_xid else None
+        wrapper = self._frame_wrapper
+        if wrapper is None or wrapper[0] != frame_xid:
+            window = self.foreign_window(display, frame_xid)
+            if window is None:
+                raise RuntimeError("could not wrap the banner frame")
+            wrapper = self._frame_wrapper = (frame_xid, window)
+        return wrapper[1]
+
+    def invalidate_frame(self) -> None:
+        """The banner was (re)mapped: look the frame up again (the wrapper is kept)."""
+        self._frame_cache = None
+
+    def forget_frame(self) -> None:
+        """Drop the cached frame xid and the foreign wrapper reference."""
+        self._frame_cache = None
+        self._frame_wrapper = None
 
     def _strip(self, cairo: Any, edge: str, rect: glow.Rect, visual: Any) -> Any:
         gtk = self.gtk
@@ -283,6 +318,7 @@ class EdgeGlow:
         return True
 
     def _teardown(self) -> None:
+        self.forget_frame()
         if self.timer is not None:
             self.glib.source_remove(self.timer)
             self.timer = None

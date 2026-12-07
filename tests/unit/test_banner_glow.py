@@ -238,13 +238,15 @@ def _restacking_glow(
         (1.0, 0.0, 0.0),
         banner_xid=banner_xid,
         find_frame_fn=find_frame or (lambda xid: events.append(("frame_of", xid)) or 30),
-        foreign_window_fn=foreign or (lambda _d, xid: events.append(("wrap", xid)) or FRAME),
+        foreign_window_fn=foreign
+        # the wrapper must be made on GTK's own display, never None
+        or (lambda d, xid: events.append(("wrap", xid, d is display)) or FRAME),
     )
 
 
 _RESTACK_SEQUENCE = [
     ("frame_of", 42),
-    ("wrap", 30),
+    ("wrap", 30, True),
     "trap_push",
     *[("restack", FRAME, False)] * 4,
     "flush",
@@ -276,8 +278,88 @@ def test_restack_is_idempotent_and_can_be_retried_after_the_banner_appears() -> 
     assert ("restack", FRAME, False) in events
     first = list(events)
     events.clear()
-    edge_glow.restack()  # again: the same result, nothing accumulates
-    assert events == first
+    edge_glow.restack()  # again: same restacks (frame lookup and wrapper are cached)
+    assert events == [
+        e for e in first if not (isinstance(e, tuple) and e[0] in ("frame_of", "wrap"))
+    ]
+
+
+def _lookups(events: list[Any]) -> int:
+    return sum(1 for e in events if isinstance(e, tuple) and e[0] == "frame_of")
+
+
+def _wraps(events: list[Any]) -> int:
+    return sum(1 for e in events if isinstance(e, tuple) and e[0] == "wrap")
+
+
+def test_the_frame_is_looked_up_and_wrapped_once_while_the_banner_stays_mapped() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, lambda: 42)
+    edge_glow.set_active(True)
+    edge_glow.restack()
+    edge_glow.restack()
+    assert _lookups(events) == 1 and _wraps(events) == 1  # no X connection per render
+    assert events.count(("restack", FRAME, False)) == 12  # but every render restacks
+
+
+def test_a_map_looks_the_frame_up_again_but_reuses_an_unchanged_wrapper() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, lambda: 42)
+    edge_glow.set_active(True)
+    edge_glow.invalidate_frame()
+    edge_glow.restack()
+    assert _lookups(events) == 2  # looked up again ...
+    assert _wraps(events) == 1  # ... same frame xid: the wrapper is reused
+
+
+def test_a_changed_frame_xid_gets_a_new_wrapper() -> None:
+    events: list[Any] = []
+    frames = iter([30, 31])
+    edge_glow = _restacking_glow(events, lambda: 42, lambda xid: next(frames))
+    edge_glow.set_active(True)
+    edge_glow.invalidate_frame()
+    edge_glow.restack()
+    assert _wraps(events) == 2
+    assert edge_glow._frame_wrapper is not None and edge_glow._frame_wrapper[0] == 31
+
+
+def test_hiding_the_banner_or_the_glow_drops_the_cached_frame_and_wrapper() -> None:
+    events: list[Any] = []
+    xid: list[int | None] = [42]
+    edge_glow = _restacking_glow(events, lambda: xid[0])
+    edge_glow.set_active(True)
+    assert edge_glow._frame_cache == (42, 30) and edge_glow._frame_wrapper is not None
+    xid[0] = None  # banner unmapped
+    edge_glow.restack()
+    assert edge_glow._frame_cache is None and edge_glow._frame_wrapper is None
+    xid[0] = 42
+    edge_glow.restack()
+    assert edge_glow._frame_wrapper is not None
+    edge_glow.set_active(False)  # glow hidden
+    assert edge_glow._frame_cache is None and edge_glow._frame_wrapper is None
+
+
+def test_a_banner_that_is_its_own_frame_is_looked_up_again_each_time() -> None:
+    events: list[Any] = []
+    asked: list[int] = []
+    edge_glow = _restacking_glow(
+        events,
+        lambda: 42,
+        lambda xid: asked.append(xid) or xid,  # not reparented (yet)
+    )
+    edge_glow.set_active(True)
+    edge_glow.restack()
+    assert asked == [42, 42]  # a possible later reparenting is not missed
+    assert edge_glow._frame_cache is None
+
+
+def test_a_failed_restack_drops_the_cache() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, lambda: 42)
+    edge_glow.set_active(True)
+    edge_glow.windows[0].get_window.return_value.restack.side_effect = RuntimeError("x")
+    edge_glow.restack()
+    assert edge_glow._frame_cache is None and edge_glow._frame_wrapper is None
 
 
 def test_restack_does_nothing_while_the_glow_is_inactive() -> None:
@@ -379,6 +461,7 @@ class _FakeX11:
         self.handlers: list[Any] = []  # every XSetErrorHandler argument, in order
         self.synced = False
         self.closed = False
+        self.order: list[str] = []
         self.previous_handler = 0x1234  # what the process had installed before us
 
     def XOpenDisplay(self, _name: Any) -> int:  # noqa: N802
@@ -386,6 +469,7 @@ class _FakeX11:
 
     def XSetErrorHandler(self, handler: Any) -> int:  # noqa: N802
         self.handlers.append(handler.value if hasattr(handler, "value") else handler)
+        self.order.append("set_handler")
         return self.previous_handler
 
     def XSync(self, _d: Any, _discard: int) -> None:  # noqa: N802
@@ -406,6 +490,7 @@ class _FakeX11:
 
     def XCloseDisplay(self, _d: Any) -> None:  # noqa: N802
         self.closed = True
+        self.order.append("close")
 
 
 def _x_layer(monkeypatch: pytest.MonkeyPatch, fake: _FakeX11) -> None:
@@ -441,6 +526,21 @@ def test_an_x_error_cannot_end_the_process_the_handler_is_non_fatal_and_restored
     assert fake.handlers == [installed, fake.previous_handler]  # ours, then the old one back
     assert banner_glow._ERROR_HANDLER(None, None) == 0  # the handler swallows the error
     assert fake.closed
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_the_display_is_closed_before_the_previous_error_handler_is_restored(
+    monkeypatch: pytest.MonkeyPatch, fail: bool
+) -> None:
+    fake = _FakeX11({42: 30}, fail=fail)  # closing may still sync: our handler must be live
+    _x_layer(monkeypatch, fake)
+    if fail:
+        with pytest.raises(RuntimeError):
+            banner_glow.find_frame(42)
+    else:
+        banner_glow.find_frame(42)
+    assert fake.order == ["set_handler", "close", "set_handler"]  # install, close, restore
+    assert fake.handlers[-1] == fake.previous_handler
 
 
 def test_no_x_display_raises(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -763,7 +763,9 @@ class _Banner:
         self._restack_glow()  # idempotent; catches a WM frame that appeared after the show
 
     def _on_map(self, *_args: Any) -> bool:
-        """The banner (re)mapped: stack the glow below it again."""
+        """The banner (re)mapped: look its frame up again and stack the glow below it."""
+        if self.glow is not None:
+            self.glow.invalidate_frame()
         self._restack_glow()
         return False
 
@@ -929,6 +931,8 @@ class _Banner:
         for slot in self.slots:
             self._pan_stop(None, None, slot)  # a hidden window must not keep pan timers
         self.shown = False
+        if self.glow is not None:
+            self.glow.forget_frame()  # unmapped: the cached frame and wrapper are stale
         self.strut_height = 0
         self.shown_slots = None
 
