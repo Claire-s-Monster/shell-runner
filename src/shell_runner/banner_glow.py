@@ -124,7 +124,6 @@ class EdgeGlow:
         self.banner_xid = banner_xid  # X id of the shown banner, or None
         self.find_frame = find_frame_fn or find_frame
         self.foreign_window = foreign_window_fn or foreign_window
-        self._frame_cache: tuple[int, int] | None = None  # (banner xid, frame xid)
         self._frame_wrapper: tuple[int, Any] | None = None  # (frame xid, GdkWindow)
         self.glib = glib
         self.gtk = gtk
@@ -232,25 +231,19 @@ class EdgeGlow:
             finally:
                 error = display.error_trap_pop()
             if error:
+                self.forget_frame()  # the wrapper may be the stale part
                 _log.debug("X error %s while restacking the glow below the banner", error)
         except Exception as exc:  # cosmetic: the strips simply stay on top
             self.forget_frame()
             _log.debug("could not restack the glow below the banner: %r", exc)
 
     def _frame_window(self, display: Any, banner_xid: int) -> Any:
-        """The banner's frame as a GdkWindow, looked up and wrapped once while it is stable.
+        """The banner's frame as a GdkWindow: looked up on every call, wrapped when it changes.
 
-        The frame xid is cached per banner xid while the banner stays mapped (no X
-        connection per render); the foreign wrapper is reused while the frame xid is
-        unchanged, so GTK's native refs to stale wrappers do not pile up.
+        The lookup is never cached (an ancestor can be reparented without any event the
+        banner sees); the foreign wrapper is reused while the frame xid is unchanged.
         """
-        cached = self._frame_cache
-        if cached is not None and cached[0] == banner_xid:
-            frame_xid = cached[1]
-        else:
-            frame_xid = self.find_frame(banner_xid)
-            # A banner that is its own frame may still be about to be reparented: re-ask.
-            self._frame_cache = (banner_xid, frame_xid) if frame_xid != banner_xid else None
+        frame_xid = self.find_frame(banner_xid)
         wrapper = self._frame_wrapper
         if wrapper is None or wrapper[0] != frame_xid:
             window = self.foreign_window(display, frame_xid)
@@ -259,13 +252,8 @@ class EdgeGlow:
             wrapper = self._frame_wrapper = (frame_xid, window)
         return wrapper[1]
 
-    def invalidate_frame(self) -> None:
-        """The banner was (re)mapped: look the frame up again (the wrapper is kept)."""
-        self._frame_cache = None
-
     def forget_frame(self) -> None:
-        """Drop the cached frame xid and the foreign wrapper reference."""
-        self._frame_cache = None
+        """Drop the foreign frame wrapper reference."""
         self._frame_wrapper = None
 
     def _strip(self, cairo: Any, edge: str, rect: glow.Rect, visual: Any) -> Any:

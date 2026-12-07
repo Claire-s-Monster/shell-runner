@@ -763,9 +763,7 @@ class _Banner:
         self._restack_glow()  # idempotent; catches a WM frame that appeared after the show
 
     def _on_map(self, *_args: Any) -> bool:
-        """The banner (re)mapped: look its frame up again and stack the glow below it."""
-        if self.glow is not None:
-            self.glow.invalidate_frame()
+        """The banner (re)mapped: stack the glow below it."""
         self._restack_glow()
         return False
 

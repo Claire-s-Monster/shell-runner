@@ -2096,7 +2096,6 @@ class GlowSpy:
         self.states: list[bool] = []
         self.rebuilds = 0
         self.restacks = 0
-        self.invalidations = 0
         self.forgets = 0
 
     def set_active(self, active: bool) -> None:
@@ -2107,9 +2106,6 @@ class GlowSpy:
 
     def restack(self) -> None:
         self.restacks += 1
-
-    def invalidate_frame(self) -> None:
-        self.invalidations += 1
 
     def forget_frame(self) -> None:
         self.forgets += 1
@@ -2155,7 +2151,6 @@ def test_the_glow_is_restacked_when_the_banner_is_shown_rendered_and_mapped(
     assert spy.restacks == before + 1
     assert handlers[0]() is False  # emit map-event: the event propagates
     assert spy.restacks == before + 2
-    assert spy.invalidations == 1  # a map looks the frame up again
 
 
 def test_hiding_the_banner_drops_the_glows_cached_frame(monkeypatch: pytest.MonkeyPatch) -> None:

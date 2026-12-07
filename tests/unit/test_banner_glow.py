@@ -278,10 +278,8 @@ def test_restack_is_idempotent_and_can_be_retried_after_the_banner_appears() -> 
     assert ("restack", FRAME, False) in events
     first = list(events)
     events.clear()
-    edge_glow.restack()  # again: same restacks (frame lookup and wrapper are cached)
-    assert events == [
-        e for e in first if not (isinstance(e, tuple) and e[0] in ("frame_of", "wrap"))
-    ]
+    edge_glow.restack()  # again: the frame is looked up again, the wrapper is reused
+    assert events == [e for e in first if not (isinstance(e, tuple) and e[0] == "wrap")]
 
 
 def _lookups(events: list[Any]) -> int:
@@ -292,74 +290,95 @@ def _wraps(events: list[Any]) -> int:
     return sum(1 for e in events if isinstance(e, tuple) and e[0] == "wrap")
 
 
-def test_the_frame_is_looked_up_and_wrapped_once_while_the_banner_stays_mapped() -> None:
+def test_the_frame_is_looked_up_on_every_restack_but_wrapped_once_while_unchanged() -> None:
     events: list[Any] = []
     edge_glow = _restacking_glow(events, lambda: 42)
     edge_glow.set_active(True)
     edge_glow.restack()
     edge_glow.restack()
-    assert _lookups(events) == 1 and _wraps(events) == 1  # no X connection per render
-    assert events.count(("restack", FRAME, False)) == 12  # but every render restacks
+    assert _lookups(events) == 3  # never cached: an ancestor can be reparented silently
+    assert _wraps(events) == 1  # the wrapper is reused while the frame xid is the same
+    assert events.count(("restack", FRAME, False)) == 12
 
 
-def test_a_map_looks_the_frame_up_again_but_reuses_an_unchanged_wrapper() -> None:
-    events: list[Any] = []
-    edge_glow = _restacking_glow(events, lambda: 42)
-    edge_glow.set_active(True)
-    edge_glow.invalidate_frame()
-    edge_glow.restack()
-    assert _lookups(events) == 2  # looked up again ...
-    assert _wraps(events) == 1  # ... same frame xid: the wrapper is reused
-
-
-def test_a_changed_frame_xid_gets_a_new_wrapper() -> None:
+def test_a_changed_frame_xid_without_a_map_event_is_picked_up_and_restacked_against() -> None:
     events: list[Any] = []
     frames = iter([30, 31])
-    edge_glow = _restacking_glow(events, lambda: 42, lambda xid: next(frames))
-    edge_glow.set_active(True)
-    edge_glow.invalidate_frame()
-    edge_glow.restack()
-    assert _wraps(events) == 2
+    wrappers: dict[int, object] = {}
+
+    def foreign(_display: Any, xid: int) -> object:
+        events.append(("wrap", xid, True))
+        return wrappers.setdefault(xid, object())
+
+    edge_glow = _restacking_glow(events, lambda: 42, lambda _xid: next(frames), foreign)
+    edge_glow.set_active(True)  # frame 30
+    events.clear()
+    edge_glow.restack()  # the frame is now 31: no map-event, nothing invalidated
+    assert ("wrap", 31, True) in events
+    restacked = [e[1] for e in events if isinstance(e, tuple) and e[0] == "restack"]
+    assert restacked == [wrappers[31]] * 4  # against the new frame, not the old one
     assert edge_glow._frame_wrapper is not None and edge_glow._frame_wrapper[0] == 31
 
 
-def test_hiding_the_banner_or_the_glow_drops_the_cached_frame_and_wrapper() -> None:
+def test_hiding_the_banner_or_the_glow_drops_the_wrapper() -> None:
     events: list[Any] = []
     xid: list[int | None] = [42]
     edge_glow = _restacking_glow(events, lambda: xid[0])
     edge_glow.set_active(True)
-    assert edge_glow._frame_cache == (42, 30) and edge_glow._frame_wrapper is not None
+    assert edge_glow._frame_wrapper is not None
     xid[0] = None  # banner unmapped
     edge_glow.restack()
-    assert edge_glow._frame_cache is None and edge_glow._frame_wrapper is None
+    assert edge_glow._frame_wrapper is None
     xid[0] = 42
     edge_glow.restack()
     assert edge_glow._frame_wrapper is not None
     edge_glow.set_active(False)  # glow hidden
-    assert edge_glow._frame_cache is None and edge_glow._frame_wrapper is None
+    assert edge_glow._frame_wrapper is None
 
 
-def test_a_banner_that_is_its_own_frame_is_looked_up_again_each_time() -> None:
-    events: list[Any] = []
-    asked: list[int] = []
-    edge_glow = _restacking_glow(
-        events,
-        lambda: 42,
-        lambda xid: asked.append(xid) or xid,  # not reparented (yet)
-    )
-    edge_glow.set_active(True)
-    edge_glow.restack()
-    assert asked == [42, 42]  # a possible later reparenting is not missed
-    assert edge_glow._frame_cache is None
-
-
-def test_a_failed_restack_drops_the_cache() -> None:
+def test_a_failed_restack_drops_the_wrapper() -> None:
     events: list[Any] = []
     edge_glow = _restacking_glow(events, lambda: 42)
     edge_glow.set_active(True)
     edge_glow.windows[0].get_window.return_value.restack.side_effect = RuntimeError("x")
     edge_glow.restack()
-    assert edge_glow._frame_cache is None and edge_glow._frame_wrapper is None
+    assert edge_glow._frame_wrapper is None
+
+
+def test_a_gtk_trapped_x_error_drops_the_wrapper() -> None:
+    events: list[Any] = []
+    edge_glow = _restacking_glow(events, lambda: 42)
+    edge_glow.gdk.Display.get_default.return_value.error_trap_pop = lambda: 8  # BadMatch
+    edge_glow.set_active(True)
+    assert edge_glow._frame_wrapper is None
+
+
+def test_the_default_foreign_window_wraps_the_frame_on_the_given_display(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gi may not be installed (CI): stand in for gi and GdkX11, record what we call
+    calls: list[tuple[Any, int]] = []
+    versions: list[tuple[str, str]] = []
+    sentinel = object()
+
+    def recorder(display: Any, xid: int) -> object:
+        calls.append((display, xid))
+        return sentinel
+
+    gdkx11 = types.SimpleNamespace(
+        X11Window=types.SimpleNamespace(foreign_new_for_display=recorder)
+    )
+    repository = types.ModuleType("gi.repository")
+    repository.GdkX11 = gdkx11  # type: ignore[attr-defined]
+    gi = types.ModuleType("gi")
+    gi.require_version = lambda name, ver: versions.append((name, ver))  # type: ignore[attr-defined]
+    gi.repository = repository  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gi", gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", repository)
+    display = object()
+    assert banner_glow.foreign_window(display, 30) is sentinel
+    assert calls == [(display, 30)]  # GTK's real display, not None
+    assert versions == [("GdkX11", "3.0")]
 
 
 def test_restack_does_nothing_while_the_glow_is_inactive() -> None:
