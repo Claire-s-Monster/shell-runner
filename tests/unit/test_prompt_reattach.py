@@ -150,13 +150,13 @@ def test_reissue_after_expiry_opens_a_fresh_prompt_for_any_agent_view(db: Persis
     assert datetime.fromisoformat(second["expires_at"]) > datetime.now(UTC)
 
 
-def test_deny_bans_the_exact_command_independent_of_agent_cwd_and_whitespace(
+def test_deny_bans_the_exact_command_independent_of_agent_and_cwd(
     db: Persistence,
 ) -> None:
-    first, _ = _open(db, raw_cmd="mytool   --flag")
+    first, _ = _open(db, raw_cmd="mytool --flag")
     assert db.get_deny_ban("mytool --flag") is None
     db.approve_prompt(prompt_id=first["id"], decision="deny", approver_agent_id="primary")
-    ban = db.get_deny_ban(" mytool --flag\n")
+    ban = db.get_deny_ban(" mytool --flag\n")  # outer whitespace only
     assert ban is not None
     assert ban["prompt_id"] == first["id"]
     assert ban["cwd"] == BASE["cwd"]

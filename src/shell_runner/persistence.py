@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import sqlite3
 import threading
 import uuid
@@ -407,7 +406,7 @@ CREATE INDEX IF NOT EXISTS idx_prompt_decisions_prompt ON prompt_decisions(promp
 CREATE INDEX IF NOT EXISTS idx_prompt_decisions_decided_at ON prompt_decisions(decided_at, id);
 
 -- issue #181: a denied T3/T4 command is banned permanently, for every agent and cwd, until a
--- human lifts the ban over HTTP. Keyed on sha256 of the whitespace-collapsed command text
+-- human lifts the ban over HTTP. Keyed on sha256 of the exact (stripped) command text
 -- (not the placeholder template, which would be far too broad); cwd is informational.
 CREATE TABLE IF NOT EXISTS deny_bans (
     command_key TEXT PRIMARY KEY,
@@ -581,32 +580,15 @@ def _now_utc() -> str:
 
 
 def command_key(command: str) -> str:
-    """Deny-ban key (issue #181): sha256 of the command's shell tokens, line by line.
+    """Deny-ban key (issue #181): sha256 of the exact command text, outer whitespace stripped.
 
-    Quoting-aware: whitespace between tokens is insignificant (``echo  a`` == ``echo a``,
-    ``a;b`` == ``a ; b``), but quotes stay raw (``echo '$HOME'`` != ``echo "$HOME"``),
-    whitespace inside a quoted argument is significant (``echo "a  b"`` != ``echo "a b"``) and
-    so is the newline / ``;`` / ``&&`` / ``||`` / ``|`` structure (``a\\nb`` != ``a b``). A command shlex cannot tokenize (e.g. an
-    unterminated quote, or a quoted string spanning lines) is keyed on its exact stripped text.
+    Nothing else is normalized (``echo a`` and ``echo  a`` are different commands to a ban):
+    a ban covers the command the user actually denied, never a look-alike.
 
     Deliberately not the placeholder-normalized template (absolute paths become
     <cwd_path>/<home_path>, so a template ban would cover far more than the denied command).
     """
-
-    def _tokens(line: str) -> list[str]:
-        # posix=False keeps quotes raw in the token ('$HOME' != "$HOME"); punctuation_chars
-        # makes ; && || | and redirections their own tokens, so spacing around them is free.
-        lexer = shlex.shlex(line, posix=False, punctuation_chars=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""  # '#' is an ordinary character: a comment is still part of the key
-        return list(lexer)
-
-    try:
-        lines = [_tokens(line) for line in command.split("\n")]
-        payload: list[Any] = ["tokens", [t for t in lines if t]]
-    except ValueError:
-        payload = ["raw", command.strip()]
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=True).encode("utf-8")).hexdigest()
+    return hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
 
 
 MAX_AUDIT_LIMIT = 1000
@@ -679,35 +661,6 @@ class Persistence:
             conn.execute("INSERT OR IGNORE INTO rule_epoch (id, epoch) VALUES (1, 0)")
             self._migrate_schema(conn)
             self._purge_sentinel_verb_rules(conn)
-            self._rekey_deny_bans(conn)
-
-    @staticmethod
-    def _rekey_deny_bans(conn: sqlite3.Connection) -> None:
-        """Recompute every ban's command_key from its stored command text (issue #181).
-
-        command_key changed (quoting-aware), so rows written under an older key would never
-        match. Idempotent: the new key is inserted with OR IGNORE (newest ban wins a merge),
-        then the old row is deleted only when its key differs.
-        """
-        rows = conn.execute("SELECT * FROM deny_bans ORDER BY denied_at DESC").fetchall()
-        for row in rows:
-            new_key = command_key(row["command"])
-            if new_key == row["command_key"]:
-                continue
-            conn.execute(
-                "INSERT OR IGNORE INTO deny_bans "
-                "(command_key, command, cwd, prompt_id, denied_at, denied_by) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    new_key,
-                    row["command"],
-                    row["cwd"],
-                    row["prompt_id"],
-                    row["denied_at"],
-                    row["denied_by"],
-                ),
-            )
-            conn.execute("DELETE FROM deny_bans WHERE command_key = ?", (row["command_key"],))
 
     @staticmethod
     def _bump_rule_epoch(conn: sqlite3.Connection) -> None:
@@ -1531,7 +1484,7 @@ class Persistence:
         )
 
     def get_deny_ban(self, command: str) -> dict | None:
-        """The ban covering *command* (whitespace-insensitive), or None."""
+        """The ban covering *command* (exact text, outer whitespace ignored), or None."""
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT * FROM deny_bans WHERE command_key = ?", (command_key(command),)

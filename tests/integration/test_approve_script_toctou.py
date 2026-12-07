@@ -321,7 +321,12 @@ def test_a_template_or_verb_rule_revoked_after_the_match_does_not_run(
     fired = _before_dispatch(monkeypatch, lambda: _deny_prompt(rule["approved_via_prompt_id"]))
     result = _exec(client, _TOOL, tmp_path)
     assert fired
-    _revoked_before_dispatch(result, marker)
+    # The deny that revoked the rule also banned the command (issue #181), so the re-decision
+    # is a ban refusal with no fresh prompt, and nothing ran.
+    assert result["decision"] == "denied", result
+    assert result["prompt"] is None
+    assert "denied by the user" in result["approval_note"]
+    assert not marker.exists(), "a revoked rule ran the command"
 
 
 def _rule_rows() -> list[dict]:

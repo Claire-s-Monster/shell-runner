@@ -78,9 +78,12 @@ def test_identical_reissue_is_denied_for_another_agent_and_cwd(
     assert _prompt_count() == before
 
 
-def test_whitespace_variant_is_still_banned(client: TestClient, tmp_path: Path) -> None:
+def test_outer_whitespace_is_ignored_but_inner_whitespace_is_not(
+    client: TestClient, tmp_path: Path
+) -> None:
     _banned_prompt(client, tmp_path)
-    assert _execute(client, tmp_path, command="  expr   40\t+  2 ")["decision"] == "denied"
+    assert _execute(client, tmp_path, command="  expr 40 + 2 \n")["decision"] == "denied"
+    assert _execute(client, tmp_path, command="expr  40 + 2")["decision"] == "prompt_required"
 
 
 def test_a_different_command_is_not_banned(client: TestClient, tmp_path: Path) -> None:
@@ -251,6 +254,160 @@ def test_ban_written_after_token_consumption_still_blocks_the_spawn(
     assert resp.status_code == 200, resp.text
     assert resp.json()["decision"] == "denied"
     assert resp.json()["stdout"] == ""  # `expr 40 + 2` would have printed 42
+    # the late ban must not burn the one-shot grant: it is restored, not consumed
+    assert srv.db.get_pending_prompt(pid)["consumed_at"] is None
+
+
+def _prompt_and_token(client: TestClient, cwd: Path, **extra: object) -> tuple[str, str]:
+    pid = client.post(
+        "/execute", json={"command": COMMAND, "cwd": str(cwd), "agent_id": AGENT, **extra}
+    ).json()["prompt"]["id"]
+    token = srv.db.approve_prompt(prompt_id=pid, decision="approve_once")
+    assert token
+    return pid, token
+
+
+def test_ban_during_pin_validation_does_not_open_a_fresh_prompt(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, token = _prompt_and_token(client, tmp_path)
+
+    def pin_changed_and_banned(*_args: object, **_kwargs: object) -> bool:
+        _ban_now(COMMAND, tmp_path)
+        return False  # validation fails -> the code would re-prompt
+
+    monkeypatch.setattr(srv, "_approved_pin_unchanged", pin_changed_and_banned)
+    before = _prompt_count()
+    resp = client.post(
+        "/execute",
+        json={
+            "command": COMMAND,
+            "cwd": str(tmp_path),
+            "agent_id": AGENT,
+            "approve_token": token,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["decision"] == "denied"
+    assert resp.json()["prompt"] is None
+    assert _prompt_count() == before
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_wait_with_an_active_ban_never_says_re_issue(
+    client: TestClient, tmp_path: Path, approve: bool
+) -> None:
+    import asyncio
+    import time
+
+    from shell_runner.models import ExecuteResponse
+
+    resp = ExecuteResponse(**_execute(client, tmp_path))
+    assert resp.prompt is not None
+    if approve:
+        srv.db.approve_prompt(prompt_id=resp.prompt.id, decision="approve_once")
+    _ban_now(COMMAND, tmp_path)
+    waited = asyncio.run(srv._wait_on_prompt(resp, resp.prompt, 0.0, time.monotonic(), AGENT))
+    assert waited.decision == "denied"
+    assert waited.prompt is not None
+    assert waited.prompt.state == "denied"
+    steps = waited.prompt.next_steps or ""
+    assert "banned" in steps
+    assert "race" in steps  # names the banning prompt, not the waited one
+    assert "Re-issue" not in steps
+
+
+def _make_everything_t0(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+
+    from shell_runner.catalog import Tier
+
+    real = srv.offload.classify_async
+
+    async def as_t0(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        cls = await real(*args, **kwargs)
+        return dataclasses.replace(cls, tier=Tier.DENY, command_tier=Tier.DENY)
+
+    monkeypatch.setattr(srv.offload, "classify_async", as_t0)
+
+
+def _full_detach(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    async def full() -> None:
+        raise HTTPException(status_code=429, detail="detach capacity reached")
+
+    monkeypatch.setattr(srv, "_refuse_if_detach_full", full)
+
+
+def test_detached_t0_token_gets_the_t0_denial_not_the_capacity_429(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, token = _prompt_and_token(client, tmp_path, detach=True)
+    _make_everything_t0(monkeypatch)
+    _full_detach(monkeypatch)
+    resp = client.post(
+        "/execute",
+        json={
+            "command": COMMAND,
+            "cwd": str(tmp_path),
+            "agent_id": AGENT,
+            "approve_token": token,
+            "detach": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["decision"] == "denied"
+
+
+def test_t0_beats_a_ban_on_the_token_path(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, token = _prompt_and_token(client, tmp_path)
+    _ban_now(COMMAND, tmp_path)
+    _make_everything_t0(monkeypatch)
+    resp = client.post(
+        "/execute",
+        json={
+            "command": COMMAND,
+            "cwd": str(tmp_path),
+            "agent_id": AGENT,
+            "approve_token": token,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["decision"] == "denied"
+    assert "denied by the user" not in body["stderr"]  # the T0 reason, not the ban note
+
+
+def test_late_ban_telemetry_records_the_blocked_outcome(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, token = _prompt_and_token(client, tmp_path)
+    real = srv._approved_pin_unchanged
+
+    def banning(*args: object, **kwargs: object) -> bool:
+        _ban_now(COMMAND, tmp_path)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(srv, "_approved_pin_unchanged", banning)
+    resp = client.post(
+        "/execute",
+        json={
+            "command": COMMAND,
+            "cwd": str(tmp_path),
+            "agent_id": AGENT,
+            "approve_token": token,
+        },
+    )
+    tid = resp.json()["telemetry_id"]
+    with srv.db._conn() as conn:
+        row = conn.execute(
+            "SELECT decision, decision_path_json FROM shell_calls WHERE id = ?", (tid,)
+        ).fetchone()
+    assert row["decision"] == "denied"
+    assert "deny_ban" in row["decision_path_json"]
 
 
 def test_ban_written_during_script_rule_pin_validation_blocks_the_spawn(
