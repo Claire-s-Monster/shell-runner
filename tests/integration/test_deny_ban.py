@@ -317,7 +317,8 @@ def test_wait_with_an_active_ban_never_says_re_issue(
     assert "Re-issue" not in steps
 
 
-def _make_everything_t0(monkeypatch: pytest.MonkeyPatch) -> None:
+def _make_everything_t0(monkeypatch: pytest.MonkeyPatch, *, effective_only: bool = False) -> None:
+    """Classify as T0; with effective_only just the effective tier is T0 (command tier kept)."""
     import dataclasses
 
     from shell_runner.catalog import Tier
@@ -326,6 +327,8 @@ def _make_everything_t0(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async def as_t0(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
         cls = await real(*args, **kwargs)
+        if effective_only:
+            return dataclasses.replace(cls, tier=Tier.DENY)
         return dataclasses.replace(cls, tier=Tier.DENY, command_tier=Tier.DENY)
 
     monkeypatch.setattr(srv.offload, "classify_async", as_t0)
@@ -360,12 +363,13 @@ def test_detached_t0_token_gets_the_t0_denial_not_the_capacity_429(
     assert resp.json()["decision"] == "denied"
 
 
+@pytest.mark.parametrize("effective_only", [False, True], ids=["both-tiers", "effective-only"])
 def test_t0_beats_a_ban_on_the_token_path(
-    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effective_only: bool
 ) -> None:
     _, token = _prompt_and_token(client, tmp_path)
     _ban_now(COMMAND, tmp_path)
-    _make_everything_t0(monkeypatch)
+    _make_everything_t0(monkeypatch, effective_only=effective_only)
     resp = client.post(
         "/execute",
         json={
@@ -408,6 +412,59 @@ def test_late_ban_telemetry_records_the_blocked_outcome(
         ).fetchone()
     assert row["decision"] == "denied"
     assert "deny_ban" in row["decision_path_json"]
+
+
+def test_ban_during_untrusted_dirs_scan_creates_no_prompt(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = srv._untrusted_dirs_for
+
+    def scan_with_a_racing_deny(*args: object, **kwargs: object) -> object:
+        _ban_now(COMMAND, tmp_path)  # the last preparation step before the prompt is made
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(srv, "_untrusted_dirs_for", scan_with_a_racing_deny)
+    before = _prompt_count()
+    data = _execute(client, tmp_path)
+    assert data["decision"] == "denied"
+    assert data["prompt"] is None
+    assert _prompt_count() == before
+
+
+@pytest.mark.parametrize("kind", ["approve_template", "approve_verb"])
+def test_late_ban_audit_row_keeps_the_durable_rule_columns(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    pid = _execute(client, tmp_path)["prompt"]["id"]
+    resp = client.post(
+        "/approve_pending",
+        json={
+            "prompt_id": pid,
+            "decision": kind,
+            "approver_agent_id": "primary",
+            "promote_to_tier": 2,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    real = srv._recheck_rule_epoch
+
+    async def recheck_with_a_racing_deny(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        _ban_now(COMMAND, tmp_path)  # lands after the rule matched, before the spawn
+        return await real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(srv, "_recheck_rule_epoch", recheck_with_a_racing_deny)
+    data = _execute(client, tmp_path)
+    assert data["decision"] == "denied"
+    with srv.db._conn() as conn:
+        row = conn.execute(
+            "SELECT decision, decision_path_json, approval_rule_kind, approval_rule_id "
+            "FROM shell_calls WHERE id = ?",
+            (data["telemetry_id"],),
+        ).fetchone()
+    assert row["decision"] == "denied"
+    assert "deny_ban" in row["decision_path_json"]
+    assert row["approval_rule_kind"] == ("template" if kind == "approve_template" else "verb")
+    assert row["approval_rule_id"] is not None
 
 
 def test_ban_written_during_script_rule_pin_validation_blocks_the_spawn(

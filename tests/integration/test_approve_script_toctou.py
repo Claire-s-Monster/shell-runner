@@ -318,9 +318,12 @@ def test_a_template_or_verb_rule_revoked_after_the_match_does_not_run(
 ) -> None:
     marker = _approved_template(client, tmp_path, decision, monkeypatch)
     (rule,) = _rule_rows()
+    epoch = server_module.db.rule_epoch()
     fired = _before_dispatch(monkeypatch, lambda: _deny_prompt(rule["approved_via_prompt_id"]))
     result = _exec(client, _TOOL, tmp_path)
-    assert fired
+    assert fired  # the pre-dispatch recheck ran (the deny landed inside it)
+    assert _rule_rows() == []  # the rule is revoked, not merely unused
+    assert server_module.db.rule_epoch() > epoch
     # The deny that revoked the rule also banned the command (issue #181), so the re-decision
     # is a ban refusal with no fresh prompt, and nothing ran.
     assert result["decision"] == "denied", result

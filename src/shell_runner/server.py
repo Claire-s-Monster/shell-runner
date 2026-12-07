@@ -1091,8 +1091,12 @@ async def _reprompt_script_changed(
     approval_sha = await asyncio.to_thread(
         _approval_pin_sha, req.command, req.cwd, _no_script_pin(req, cls)
     )
+    untrusted_dirs = await asyncio.to_thread(
+        _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
+    )
+    # the ban check is the last thing before the prompt is created: nothing awaits in between
     if (late := await _banned_response(req, cls, None, t0)) is not None:
-        return late  # a ban committed during pin validation: no replacement prompt
+        return late  # a ban committed during preparation: no replacement prompt
     prompt_id = await asyncio.to_thread(
         db.create_pending_prompt,
         agent_id=req.agent_id,
@@ -1109,9 +1113,7 @@ async def _reprompt_script_changed(
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
-        untrusted_path_dirs=await asyncio.to_thread(
-            _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
-        ),
+        untrusted_path_dirs=untrusted_dirs,
     )
     refused = cls.script_unpinnable or (
         pin is not None and pin.storage_sha == script_pin.UNPINNABLE
@@ -1877,6 +1879,7 @@ async def _denied_by_ban(
         normalizer_warnings=list(cls.normalizer_warnings),
         protected_path_match=cls.protected_path_json,
         flagged=int(cls.flagged),
+        approval_rule=cls.approval_rule,
     )
 
 
@@ -1916,14 +1919,23 @@ async def _ban_guard(
                 asyncio.to_thread(db.restore_approval, ctx.approval_id, detach_only=False)
             )
 
+    async def _give_back_keeping(original: bool) -> None:
+        """Restore the grant; a failing restore is logged and never masks *original*."""
+        try:
+            await _give_grant_back()
+        except BaseException:
+            logger.exception("could not restore approval %s after a ban check", ctx.approval_id)
+            if not original:
+                raise
+
     try:
         ban = await asyncio.to_thread(db.get_deny_ban, req.command)
     except BaseException:
-        await _give_grant_back()
-        raise
+        await _give_back_keeping(True)
+        raise  # the original exception (incl. CancelledError), never the restore's
     if ban is None:
         return None
-    await _give_grant_back()
+    await _give_back_keeping(False)
     return await _denied_by_ban_fields(
         req,
         ban,
@@ -2305,6 +2317,10 @@ async def _execute_classified(
     approval_sha = await asyncio.to_thread(
         _approval_pin_sha, req.command, req.cwd, _no_script_pin(req, cls)
     )
+    untrusted_dirs = await asyncio.to_thread(
+        _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
+    )
+    # the ban check is the last thing before the prompt is created: nothing awaits in between
     if (late := await _banned_response(req, cls, telemetry_writer, t0)) is not None:
         return late  # a ban committed during the preparation above: no fresh prompt
     prompt_row, reattached = await asyncio.to_thread(
@@ -2320,9 +2336,7 @@ async def _execute_classified(
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
-        untrusted_path_dirs=await asyncio.to_thread(
-            _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
-        ),
+        untrusted_path_dirs=untrusted_dirs,
     )
     prompt_id = prompt_row["id"]
     duration_ms = int((time.monotonic() - t0) * 1000)
