@@ -2090,12 +2090,16 @@ class GlowSpy:
         self.kwargs = kwargs
         self.states: list[bool] = []
         self.rebuilds = 0
+        self.restacks = 0
 
     def set_active(self, active: bool) -> None:
         self.states.append(active)
 
     def rebuild(self) -> None:
         self.rebuilds += 1
+
+    def restack(self) -> None:
+        self.restacks += 1
 
 
 def _glowing(
@@ -2120,6 +2124,33 @@ def test_the_glow_gets_a_provider_of_the_shown_banners_xid(
     assert provider == ban._banner_xid
     ban.shown = True
     assert provider() == 42  # _make_banner's default xid
+
+
+def test_the_glow_is_restacked_when_the_banner_is_shown_rendered_and_mapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, spies = _glowing(monkeypatch)
+    spy = spies[0]
+    ban.view = _view(True)
+    ban._render()  # shows the banner (the glow was built before it existed) and restacks
+    assert ban.shown and spy.restacks >= 2  # once in _show, once at the end of the render
+    before = spy.restacks
+    ban._render()  # a later render retries: idempotent
+    assert spy.restacks == before + 1
+    assert ban._on_map() is False  # map-event handler lets the event propagate
+    assert spy.restacks == before + 2
+
+
+def test_a_failing_glow_restack_never_breaks_a_render(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, spies = _glowing(monkeypatch)
+
+    def boom() -> None:
+        raise RuntimeError("x")
+
+    spies[0].restack = boom  # type: ignore[method-assign]
+    ban.view = _view(True)
+    ban._render()  # must not raise
+    assert ban.shown
 
 
 def test_a_hidden_or_unrealized_banner_has_no_xid(monkeypatch: pytest.MonkeyPatch) -> None:

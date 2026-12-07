@@ -364,6 +364,7 @@ class _Banner:
         window.set_keep_above(True)
         window.stick()
         window.connect("size-allocate", self._on_allocate)
+        window.connect("map-event", self._on_map)
         window.get_style_context().add_class("banner-root")
         box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=0)
         box.get_style_context().add_class("banner-root")
@@ -759,6 +760,21 @@ class _Banner:
             # Shrink as well as grow: drop the size left from the taller content.
             self.window.resize(self.geo[1], 1)
         self.shown_slots = shown
+        self._restack_glow()  # idempotent; catches a WM frame that appeared after the show
+
+    def _on_map(self, *_args: Any) -> bool:
+        """The banner (re)mapped: stack the glow below it again."""
+        self._restack_glow()
+        return False
+
+    def _restack_glow(self) -> None:
+        """Keep the glow strips just below the banner's frame (retried while the glow is on)."""
+        if self.glow is None:
+            return
+        try:
+            self.glow.restack()
+        except Exception as exc:  # cosmetic: never let the glow break a render
+            banner.log(f"edge glow restack failed: {type(exc).__name__}: {exc}")
 
     def _banner_xid(self) -> int | None:
         """X id of the shown banner, so the glow can stack its strips below the banner's frame."""
@@ -870,6 +886,7 @@ class _Banner:
         self.window.show_all()
         self.xid = self._fetch_xid()
         self.shown = True
+        self._restack_glow()  # the glow was built before the banner existed on screen
         # The strut follows the ALLOCATED height (rows may be taller than ROW_H);
         # _on_allocate corrects it whenever the size settles or changes.
         self._apply_strut(self.window.get_allocated_height())
