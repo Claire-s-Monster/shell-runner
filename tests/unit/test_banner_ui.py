@@ -443,10 +443,6 @@ class FakeWidget:
 class FakeGdkWindow:
     def __init__(self, xid: int | Exception) -> None:
         self.xid = xid
-        self.raised = 0
-
-    def raise_(self) -> None:
-        self.raised += 1
 
     def get_xid(self) -> int:
         if isinstance(self.xid, Exception):
@@ -459,6 +455,7 @@ class FakeWindow:
         self.gdk_window = FakeGdkWindow(xid)
         self.allocated = allocated
         self.calls: list[str] = []
+        self.connected: list[tuple[str, Callable[..., Any]]] = []
         self.placed: list[tuple[str, int, int]] = []  # (set_size_request|resize|move, a, b)
         self.context = FakeWidget()
 
@@ -473,6 +470,10 @@ class FakeWindow:
 
     def get_style_context(self) -> FakeWidget:
         return self.context
+
+    def connect(self, name: str, callback: Callable[..., Any], *_args: Any) -> int:
+        self.connected.append((name, callback))
+        return len(self.connected)
 
     def get_window(self) -> FakeGdkWindow:
         return self.gdk_window
@@ -2094,12 +2095,20 @@ class GlowSpy:
         self.kwargs = kwargs
         self.states: list[bool] = []
         self.rebuilds = 0
+        self.restacks = 0
+        self.forgets = 0
 
     def set_active(self, active: bool) -> None:
         self.states.append(active)
 
     def rebuild(self) -> None:
         self.rebuilds += 1
+
+    def restack(self) -> None:
+        self.restacks += 1
+
+    def forget_frame(self) -> None:
+        self.forgets += 1
 
 
 def _glowing(
@@ -2112,34 +2121,70 @@ def _glowing(
         return spies[-1]
 
     monkeypatch.setattr(banner_glow, "EdgeGlow", make)
+    monkeypatch.delenv("SHELL_RUNNER_BANNER_GLOW", raising=False)  # an inherited =0 must not win
     ban, _window, _calls = _make_banner(monkeypatch, glow_flags=flags or [])
     return ban, spies
 
 
-def test_the_glow_gets_a_callback_that_raises_the_shown_banner(
+def test_the_glow_gets_a_provider_of_the_shown_banners_xid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ban, spies = _glowing(monkeypatch)
-    callback = spies[0].kwargs["raise_banner"]
-    assert callback == ban._raise_banner
-    gdk_window = ban.window.get_window()
+    provider = spies[0].kwargs["banner_xid"]
+    assert provider == ban._banner_xid
     ban.shown = True
-    callback()
-    assert gdk_window.raised == 1
+    assert provider() == 42  # _make_banner's default xid
 
 
-def test_raising_a_hidden_or_unrealized_banner_does_nothing(
+def test_the_glow_is_restacked_when_the_banner_is_shown_rendered_and_mapped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    ban, spies = _glowing(monkeypatch)
+    spy = spies[0]
+    window = ban.window
+    handlers = [cb for name, cb in window.connected if name == "map-event"]
+    assert handlers == [ban._on_map]  # the real signal is connected, to the real handler
+    ban.view = _view(True)
+    ban._render()  # shows the banner (the glow was built before it existed) and restacks
+    assert ban.shown
+    assert spy.restacks >= 2  # once in _show, once at the end of the render
+    before = spy.restacks
+    ban._render()  # a later render retries: idempotent
+    assert spy.restacks == before + 1
+    assert handlers[0]() is False  # emit map-event: the event propagates
+    assert spy.restacks == before + 2
+
+
+def test_hiding_the_banner_drops_the_glows_cached_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, spies = _glowing(monkeypatch)
+    ban.view = _view(True)
+    ban._render()
+    forgets = spies[0].forgets
+    ban.view = _view(False)
+    ban._render()
+    assert not ban.shown
+    assert spies[0].forgets == forgets + 1
+
+
+def test_a_failing_glow_restack_never_breaks_a_render(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, spies = _glowing(monkeypatch)
+
+    def boom() -> None:
+        raise RuntimeError("x")
+
+    spies[0].restack = boom  # type: ignore[method-assign]
+    ban.view = _view(True)
+    ban._render()  # must not raise
+    assert ban.shown
+
+
+def test_a_hidden_or_unrealized_banner_has_no_xid(monkeypatch: pytest.MonkeyPatch) -> None:
     ban, _spies = _glowing(monkeypatch)
-    gdk_window = ban.window.get_window()
     ban.shown = False  # hidden
-    ban._raise_banner()
-    assert gdk_window.raised == 0
+    assert ban._banner_xid() is None
     ban.shown = True  # shown but no gdk window yet (withdrawn / not realized)
     ban.window.get_window = lambda: None
-    ban._raise_banner()
-    assert gdk_window.raised == 0
+    assert ban._banner_xid() is None
 
 
 def test_no_glow_flag_parses() -> None:

@@ -10,11 +10,126 @@ functions; the decisions live in shell_runner.glow.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
 
 from shell_runner import banner, glow
+
+_log = logging.getLogger(__name__)
+
+_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _ignore_x_error(_display: Any, _event: Any) -> int:
+    return 0  # the default handler would exit the process on BadWindow/BadMatch
+
+
+# Module level: the CFUNCTYPE object must outlive every call that installed it.
+_ERROR_HANDLER = _ERROR_HANDLER_TYPE(_ignore_x_error)
+
+
+_X11_CACHE: list[Any] = []  # [bound library] or [the failure message (a str)]
+_X11_SONAME = "libX11.so.6"
+
+
+def _x11() -> Any:
+    """libX11 with its bindings, loaded once per process (a failure is cached too).
+
+    find_library can spawn ldconfig, which must not happen on the GTK thread per render.
+    Only the failure MESSAGE is cached: a fresh exception is raised on every call, so no
+    traceback (and the frame locals it keeps alive) accumulates on a shared object.
+    """
+    if not _X11_CACHE:
+        try:
+            _X11_CACHE.append(_load_x11())
+        except Exception as exc:
+            _X11_CACHE.append(f"libX11 unavailable: {type(exc).__name__}: {exc}")
+    cached = _X11_CACHE[0]
+    if isinstance(cached, str):
+        raise OSError(cached)
+    return cached
+
+
+def _load_x11() -> Any:
+    try:
+        found = ctypes.util.find_library("X11")
+    except Exception:  # find_library shells out (ldconfig/gcc) and can fail in odd ways
+        found = None
+    # the soname is the fallback when the lookup fails or finds nothing
+    lib = ctypes.CDLL(found or _X11_SONAME)
+    ulong, void_p = ctypes.c_ulong, ctypes.c_void_p
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XOpenDisplay.restype = void_p
+    lib.XCloseDisplay.argtypes = [void_p]
+    lib.XSync.argtypes = [void_p, ctypes.c_int]
+    lib.XFree.argtypes = [void_p]
+    lib.XSetErrorHandler.argtypes = [void_p]
+    lib.XSetErrorHandler.restype = void_p
+    lib.XQueryTree.restype = ctypes.c_int
+    lib.XQueryTree.argtypes = [
+        void_p,
+        ulong,
+        ctypes.POINTER(ulong),
+        ctypes.POINTER(ulong),
+        ctypes.POINTER(void_p),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    return lib
+
+
+def find_frame(banner_xid: int) -> int:
+    """The root's child that contains `banner_xid`: the WM frame, or the banner itself.
+
+    Walks XQueryTree parents from the banner up to the root. This is the only use of a
+    separate X connection (read-only; the restack itself goes through GTK's own). A
+    non-fatal error handler is installed for the duration and the previous one restored,
+    so no X error can end the process. Raises on failure.
+    """
+    lib = _x11()
+    display = lib.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("cannot open the X display")
+    previous = lib.XSetErrorHandler(ctypes.cast(_ERROR_HANDLER, ctypes.c_void_p))
+    try:
+        lib.XSync(display, 0)
+        frame = banner_xid
+        for _ in range(64):  # a window tree is shallow; the bound guards a bad answer
+            root, parent = ctypes.c_ulong(), ctypes.c_ulong()
+            children, count = ctypes.c_void_p(), ctypes.c_uint()
+            if not lib.XQueryTree(
+                display,
+                frame,
+                ctypes.byref(root),
+                ctypes.byref(parent),
+                ctypes.byref(children),
+                ctypes.byref(count),
+            ):
+                raise RuntimeError(f"XQueryTree failed for window {frame:#x}")
+            if children:
+                lib.XFree(children)
+            if parent.value in (0, root.value):
+                return frame
+            frame = parent.value
+        raise RuntimeError("banner window tree too deep")
+    finally:
+        try:
+            lib.XCloseDisplay(display)  # may still sync and send: keep our handler installed
+        finally:
+            lib.XSetErrorHandler(previous)
+
+
+def foreign_window(gdk_display: Any, xid: int) -> Any:
+    """Wrap a foreign X window (the WM frame) as a GdkWindow on GTK's own display."""
+    import gi
+
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import GdkX11
+
+    return GdkX11.X11Window.foreign_new_for_display(gdk_display, xid)
 
 
 class EdgeGlow:
@@ -29,9 +144,14 @@ class EdgeGlow:
         width: int = glow.THICKNESS_PX,
         pulse_hz: float = glow.DEFAULT_PULSE_HZ,
         clock: Callable[[], float] = time.monotonic,
-        raise_banner: Callable[[], None] | None = None,
+        banner_xid: Callable[[], int | None] | None = None,
+        find_frame_fn: Callable[[int], int] | None = None,
+        foreign_window_fn: Callable[[Any, int], Any] | None = None,
     ) -> None:
-        self.raise_banner = raise_banner  # restacks the banner above the strips
+        self.banner_xid = banner_xid  # X id of the shown banner, or None
+        self.find_frame = find_frame_fn or find_frame
+        self.foreign_window = foreign_window_fn or foreign_window
+        self._frame_wrapper: tuple[int, Any] | None = None  # (frame xid, GdkWindow)
         self.glib = glib
         self.gtk = gtk
         self.gdk = gdk
@@ -106,21 +226,62 @@ class EdgeGlow:
                 self._strip(cairo, edge, rect, visual)  # registers itself in self.windows
         for window in self.windows:
             window.show()
-        if self.windows:
-            self._restack()
+        self.restack()
 
-    def _restack(self) -> None:
-        """Put the banner above the strips, whatever the window manager does with frames.
+    def restack(self) -> None:
+        """Stack the strips just below the banner's top-level frame (failure: they stay on top).
 
-        Strips are override-redirect root children, so lowering them works even when a
-        reparenting WM (i3) keeps the banner inside a frame; the banner is lifted as well.
+        Newly mapped override-redirect strips sit above everything, hiding the banner's
+        controls at narrow widths. The banner is a child of a WM frame on a reparenting WM
+        (i3), so only the frame, a direct child of the root, can be a sibling. Idempotent:
+        the banner calls it again whenever it is shown or re-rendered while the glow is
+        active, because the banner may not be mapped yet when the strips are built.
+        The restack goes through GTK's own X connection (flushed first, X errors trapped).
         """
-        for window in self.windows:
-            gdk_window = window.get_window()
-            if gdk_window is not None:
-                gdk_window.lower()
-        if self.raise_banner is not None:
-            self.raise_banner()
+        if not self.active or not self.windows or self.banner_xid is None:
+            return
+        try:
+            banner_xid = self.banner_xid()
+            if banner_xid is None:  # hidden or not realized: nothing to stack under
+                self.forget_frame()
+                return
+            display = self.gdk.Display.get_default()
+            display.flush()  # the strips' create/map requests must reach the server first
+            frame = self._frame_window(display, banner_xid)
+            display.error_trap_push()
+            try:
+                for window in self.windows:
+                    gdk_window = window.get_window()
+                    if gdk_window is not None:  # an unrealized strip must not stop the others
+                        gdk_window.restack(frame, False)
+                display.flush()
+            finally:
+                error = display.error_trap_pop()
+            if error:
+                self.forget_frame()  # the wrapper may be the stale part
+                _log.debug("X error %s while restacking the glow below the banner", error)
+        except Exception as exc:  # cosmetic: the strips simply stay on top
+            self.forget_frame()
+            _log.debug("could not restack the glow below the banner: %r", exc)
+
+    def _frame_window(self, display: Any, banner_xid: int) -> Any:
+        """The banner's frame as a GdkWindow: looked up on every call, wrapped when it changes.
+
+        The lookup is never cached (an ancestor can be reparented without any event the
+        banner sees); the foreign wrapper is reused while the frame xid is unchanged.
+        """
+        frame_xid = self.find_frame(banner_xid)
+        wrapper = self._frame_wrapper
+        if wrapper is None or wrapper[0] != frame_xid:
+            window = self.foreign_window(display, frame_xid)
+            if window is None:
+                raise RuntimeError("could not wrap the banner frame")
+            wrapper = self._frame_wrapper = (frame_xid, window)
+        return wrapper[1]
+
+    def forget_frame(self) -> None:
+        """Drop the foreign frame wrapper reference."""
+        self._frame_wrapper = None
 
     def _strip(self, cairo: Any, edge: str, rect: glow.Rect, visual: Any) -> Any:
         gtk = self.gtk
@@ -172,6 +333,7 @@ class EdgeGlow:
         return True
 
     def _teardown(self) -> None:
+        self.forget_frame()
         if self.timer is not None:
             self.glib.source_remove(self.timer)
             self.timer = None
