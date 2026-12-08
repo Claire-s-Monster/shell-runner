@@ -369,7 +369,7 @@ class BannerView:
         return f"+{self.more} more" if self.more > 0 else None
 
 
-NOTE_SECONDS = 10.0  # how long a decided row lingers in its slot showing its outcome note
+NOTE_SECONDS = 5.0  # how long a decided row lingers in its slot showing its outcome note
 DROPPED_MAX = 16  # rows remembered after a poll dropped them, for a late approve response
 
 

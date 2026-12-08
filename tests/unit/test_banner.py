@@ -449,7 +449,7 @@ def test_the_label_is_the_session_name_and_is_truncated(
 
 
 def test_notes_linger_for_ten_seconds() -> None:
-    assert banner.NOTE_SECONDS == 10.0
+    assert banner.NOTE_SECONDS == 5.0
 
 
 def test_session_label_is_bounded_as_a_whole() -> None:
