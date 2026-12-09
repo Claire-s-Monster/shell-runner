@@ -19,5 +19,7 @@ st.markdown(
 )
 st.info(
     "Live health, recent calls, and pending T3/T4 prompts. "
-    "All actions hit the running daemon at `127.0.0.1:4111`."
+    "Health and reads hit the running daemon at `127.0.0.1:4111`; decisions go over the "
+    "human-only decision socket and are accepted only while this UI runs as "
+    "`shell-runner-ui.service`."
 )
