@@ -375,6 +375,50 @@ def test_verify_server_peer_accepts_the_server_child_of_a_wrapper(
     peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
 
 
+LIVE_DEV = "/home/memento/ClaudeCode/Servers/shell-runner/development"
+LIVE_PIXI_ARGV = "\0".join(
+    [
+        "/home/memento/.pixi/bin/pixi",
+        "run",
+        "--manifest-path",
+        f"{LIVE_DEV}/pyproject.toml",
+        "--environment",
+        "ci",
+        "uvicorn",
+        "shell_runner.server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "4111",
+    ]
+)
+LIVE_UVICORN_ARGV = "\0".join(
+    [
+        f"{LIVE_DEV}/.pixi/envs/ci/bin/python3.14",
+        f"{LIVE_DEV}/.pixi/envs/ci/bin/uvicorn",
+        "shell_runner.server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "4111",
+    ]
+)
+
+
+def test_the_live_pixi_main_pid_is_not_the_server_and_its_uvicorn_child_is(
+    pair: socket.socket, tmp_path: Path
+) -> None:
+    """The exact argvs of the running daemon (MainPID 2870770 = pixi, child 2870823)."""
+    me = os.getpid()
+    root = _procs(
+        tmp_path,
+        **{f"uvicorn_{me}": (2870770, LIVE_UVICORN_ARGV), "pixi_2870770": (1, LIVE_PIXI_ARGV)},
+    )
+    assert not peer_auth._is_server(root, 2870770)
+    assert peer_auth._is_server(root, me)
+    peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 2870770)
+
+
 def test_a_wrapper_carrying_the_marker_is_not_the_server(
     pair: socket.socket, tmp_path: Path
 ) -> None:
