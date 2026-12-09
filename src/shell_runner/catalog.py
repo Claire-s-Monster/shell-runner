@@ -52,6 +52,10 @@ class Rule:
 
 # Human decision surfaces (#183) -------------------------------------------------------
 _HUMAN_UNITS = r"shell-runner-(?:banner|ui)\b"
+# A command word: at the start, or after ; & | ( and common wrappers.
+_CMD_POS = r"(?:^|[;&|(])\s*(?:(?:sudo|env|exec|time|nohup|nice)\s+)*"
+# A path inside a user-manager unit directory (the allowlist is configurable, so any unit name).
+_UNIT_DIR_PATH = r"\S*systemd/(?:user(?:\.control)?|transient)\b\S*"
 # A loopback host as an HTTP client would write it (incl. 127.1, decimal/hex IPv4).
 _LOCAL_HOST = (
     r"(?:127(?:\.\d+){1,3}|localhost|0\.0\.0\.0|0|\[::1?\]|\[::ffff:127(?:\.\d+){3}\]"
@@ -180,23 +184,53 @@ T0_DENY: list[Rule] = [
     # The user manager is the other way to run something as an allowlisted unit: any write into
     # a user-unit directory (not just the default unit names, the allowlist is configurable),
     # the manager's environment (read by the next daemon start) and its D-Bus API.
+    # Anchored to command position and to the write destination, so reading, copying out of a
+    # unit dir, `systemctl status set-environment.service` or grepping for these words stay legal.
     Rule(
-        r"(?:>|\btee\b|\bcp\b|\bmv\b|\bln\b|\binstall\b|\bsed\s+-i|\brm\b|\bchmod\b|\btouch\b|"
-        r"\bmkdir\b|\btruncate\b)[^\n]*systemd/(?:user(?:\.control)?|transient)\b",
+        r">\s*" + _UNIT_DIR_PATH,
         Tier.DENY,
         "human-only",
         match_target="raw",
         reason="user-manager unit directories may not be changed by an agent (#183)",
     ),
     Rule(
-        r"\bsystemctl\b[^;&|\n]*\s(?:set-environment|unset-environment|import-environment)\b",
+        _CMD_POS + r"tee\b[^;&|\n]*" + _UNIT_DIR_PATH,
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="user-manager unit directories may not be changed by an agent (#183)",
+    ),
+    Rule(
+        _CMD_POS
+        + r"(?:cp|mv|ln|install)\b[^;&|\n]*(?:\s-t\s*[\"']?"
+        + _UNIT_DIR_PATH
+        + r"|--target-directory[=\s][\"']?"
+        + _UNIT_DIR_PATH
+        + r"|\s"
+        + _UNIT_DIR_PATH
+        + r"\s*(?:$|[;&|)]))",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="user-manager unit directories may not be changed by an agent (#183)",
+    ),
+    Rule(
+        _CMD_POS + r"(?:rm|chmod|touch|mkdir|truncate|sed\s+-i\S*)\b[^;&|\n]*" + _UNIT_DIR_PATH,
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="user-manager unit directories may not be changed by an agent (#183)",
+    ),
+    Rule(
+        _CMD_POS + r"systemctl(?:\s+-{1,2}[\w.=@/-]+)*\s+(?:set-environment|unset-environment|"
+        r"import-environment)(?=[\s;&|)\"']|$)",
         Tier.DENY,
         "human-only",
         match_target="raw",
         reason="the user manager's environment may not be changed by an agent (#183)",
     ),
     Rule(
-        r"\b(?:busctl|gdbus|dbus-send|qdbus[0-9-]*)\b[^\n]*systemd1\b",
+        _CMD_POS + r"(?:busctl|gdbus|dbus-send|qdbus[0-9-]*)\b[^;&|\n]*systemd1\b",
         Tier.DENY,
         "human-only",
         match_target="raw",

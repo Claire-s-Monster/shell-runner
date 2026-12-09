@@ -259,19 +259,29 @@ Other residual or deferred points:
   `cgroup.procs`, and other D-Bus clients can evade them. The enforcing layers are the
   peer check (TCP gets 403 whatever the client; a process moved into a unit's cgroup is not
   its MainPID) and the unit allowlist.
-- The banner checks the socket's server before sending a decision (same uid, and the
-  `shell-runner.service` MainPID or its direct child; `SHELL_RUNNER_SERVER_UNIT`
-  overrides the unit). This stops a listener an agent job started, not a same-uid process
-  that can act as the daemon itself (see 1 above).
-- `shell_wait` prompt mode and token execution identify the executor by its
-  self-asserted `agent_id` (#29). `/pending` shows the prompt id and executor id, so
-  another local caller that knows them can read or spend an `approve_token` the human
-  granted. A per-prompt capability is not part of #183; it is tracked with the other
-  follow-ups.
+- The banner checks the socket's server before sending a decision, within the call's own
+  time budget (nothing is sent after it). The listener is pinned by its pidfd and must be
+  the `shell-runner.service` MainPID (`SHELL_RUNNER_SERVER_UNIT` overrides the unit) or,
+  only when that MainPID is a wrapper that is not itself the server (`pixi run`), the
+  `uvicorn shell_runner.server:app` process that is its direct child. When uvicorn is the
+  MainPID, its children (agent jobs) are not accepted. This stops a listener an agent job
+  started, not a same-uid process that can act as the daemon itself (see 1 above).
+- The socket path lock (`<socket>.lock`) serializes startup, inode capture and cleanup
+  among cooperating shell-runner instances. A same-uid process that ignores the lock and
+  swaps the path is the accepted same-user boundary.
+- **Prompt capability (`wait_secret`).** `agent_id` is self-asserted (#29), and `/pending`
+  shows the prompt id and executor id. So `shell_wait(prompt_id)` and the `approve_token`
+  run also require the `wait_secret` that only the `shell_execute` call that *created* the
+  prompt gets back (`prompt.wait_secret`; a re-attached call gets none; only its sha256 is
+  stored). Another agent that knows the prompt id, agent_id, command and cwd cannot read or
+  spend the token. Not covered: the token-less re-issue of the identical command by
+  `(command, cwd, agent_id)` after `approve_once`, which is the documented flow.
 - Pre-#183 reusable rules (`approve_template`, `approve_verb`, `approve_script`) recorded a
   self-asserted approver and stay in force; review them in the audit (`shell_audit
-  mode=decisions`) and revoke what you do not recognise. Unspent `approve_token`s from
-  before the upgrade are expired when the database moves to schema version 2.
+  mode=decisions`) and revoke what you do not recognise. Unspent one-run approvals
+  (`approve_once`, `approve_script`: token and token-less) from before the upgrade are
+  expired once per database (rows kept as history, marker table `legacy_grants_expired`),
+  including databases at `user_version` 0.
 - Older servers sharing the same database still accept self-asserted decisions on TCP.
   Drain or upgrade every instance before relying on human-only decisions.
 - The web UI has no unit file yet (`shell-runner-ui.service` comes in PR2), so

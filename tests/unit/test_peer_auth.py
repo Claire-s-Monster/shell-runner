@@ -7,6 +7,7 @@ import errno
 import os
 import socket
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -187,7 +188,7 @@ def test_identify_keeps_the_pidfd_when_accepted_until_released(
     monkeypatch.setattr(peer_auth, "_pidfd_alive", lambda _fd: True)
     v = peer_auth.identify(pair, proc_root=_proc(tmp_path, BANNER_CG))
     assert v.accepted
-    assert v.pidfd == fd
+    assert v.pidfd is not None
     os.fstat(fd)  # still open: pinned for the whole connection
     peer_auth.release(v)
     with pytest.raises(OSError, match="Bad file descriptor"):
@@ -289,8 +290,25 @@ ACCEPTED = PeerVerdict(
     unit="shell-runner-banner.service",
     pid=1234,
     reason=None,
-    pidfd=3,  # never touched: tests patch _pidfd_alive
+    pidfd=peer_auth.PinnedPid(3),  # never polled for real: tests patch _pidfd_alive
 )
+
+
+async def test_confirm_main_pid_rejects_a_connection_closed_during_the_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """connection_lost() closes the pidfd while the lookup is suspended: the fd number may be
+    reused, so the closed pin must report dead even if polling any fd would say alive."""
+    monkeypatch.setattr(peer_auth, "_pidfd_alive", lambda _fd: True)
+    verdict = replace(ACCEPTED, pidfd=peer_auth.PinnedPid(os.open("/dev/null", os.O_RDONLY)))
+
+    async def show(_unit: str) -> int:
+        peer_auth.release(verdict)  # the disconnect lands while the lookup is awaiting
+        return 1234
+
+    v = await peer_auth.confirm_main_pid(verdict, show=show)
+    assert not v.accepted
+    assert v.reason == "the peer process exited or cannot be pinned"
 
 
 async def test_confirm_main_pid_rejects_when_the_peer_exited_during_the_lookup(
@@ -316,29 +334,74 @@ async def test_confirm_main_pid_rejects_without_a_pidfd() -> None:
 # --- the client's check of the server -----------------------------------------------------
 
 
-def _status(tmp_path: Path, pid: int, ppid: int) -> Path:
-    d = tmp_path / str(pid)
-    d.mkdir(exist_ok=True)
-    (d / "status").write_text(f"Name:\tx\nPPid:\t{ppid}\n")
+SERVER_ARGV = "uvicorn\0shell_runner.server:app\0--port\04111\0"
+
+
+def _procs(tmp_path: Path, **procs: tuple[int, str]) -> Path:
+    """A fake /proc: name -> (ppid, argv); the pid is the number after the name's last '_'."""
+    for name, (ppid, argv) in procs.items():
+        d = tmp_path / name.rsplit("_", 1)[1]
+        d.mkdir(exist_ok=True)
+        (d / "status").write_text(f"Name:\tx\nPPid:\t{ppid}\n")
+        (d / "cmdline").write_bytes(argv.encode())
     return tmp_path
 
 
-def test_verify_server_peer_accepts_the_unit_main_process_and_its_child(
+def test_verify_server_peer_accepts_the_server_as_the_units_main_process(
     pair: socket.socket, tmp_path: Path
 ) -> None:
     me = os.getpid()
-    peer_auth.verify_server_peer(pair, proc_root=_status(tmp_path, me, 1), main_pid=lambda _u: me)
-    peer_auth.verify_server_peer(
-        pair, proc_root=_status(tmp_path, me, 4242), main_pid=lambda _u: 4242
+    root = _procs(tmp_path, **{f"server_{me}": (1, SERVER_ARGV)})
+    peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: me)
+
+
+def test_verify_server_peer_accepts_the_server_child_of_a_wrapper(
+    pair: socket.socket, tmp_path: Path
+) -> None:
+    me = os.getpid()
+    root = _procs(
+        tmp_path, **{f"server_{me}": (4242, SERVER_ARGV), "pixi_4242": (1, "pixi\0run\0uvicorn\0")}
     )
+    peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
+
+
+def test_verify_server_peer_rejects_a_child_of_a_main_process_that_is_the_server(
+    pair: socket.socket, tmp_path: Path
+) -> None:
+    """When the MainPID is itself uvicorn, its children are jobs, not the server."""
+    me = os.getpid()
+    root = _procs(tmp_path, **{f"job_{me}": (4242, SERVER_ARGV), "server_4242": (1, SERVER_ARGV)})
+    with pytest.raises(OSError, match="is not shell-runner.service"):
+        peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
+
+
+def test_verify_server_peer_rejects_a_child_that_is_not_the_server(
+    pair: socket.socket, tmp_path: Path
+) -> None:
+    me = os.getpid()
+    root = _procs(
+        tmp_path, **{f"fake_{me}": (4242, "python3\0evil.py\0"), "pixi_4242": (1, "pixi\0")}
+    )
+    with pytest.raises(OSError, match="is not shell-runner.service"):
+        peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
 
 
 def test_verify_server_peer_rejects_a_listener_that_is_not_the_daemon(
     pair: socket.socket, tmp_path: Path
 ) -> None:
-    root = _status(tmp_path, os.getpid(), 999)
+    root = _procs(tmp_path, **{f"x_{os.getpid()}": (999, SERVER_ARGV)})
     with pytest.raises(OSError, match="is not shell-runner.service"):
         peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
+
+
+def test_verify_server_peer_rejects_a_listener_that_exited(
+    pair: socket.socket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    me = os.getpid()
+    root = _procs(tmp_path, **{f"server_{me}": (1, SERVER_ARGV)})
+    monkeypatch.setattr(peer_auth, "_pidfd_alive", lambda _fd: False)
+    with pytest.raises(OSError, match="exited"):
+        peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: me)
 
 
 def test_verify_server_peer_fails_closed(pair: socket.socket, tmp_path: Path) -> None:
@@ -349,6 +412,8 @@ def test_verify_server_peer_fails_closed(pair: socket.socket, tmp_path: Path) ->
         peer_auth.verify_server_peer(pair, proc_root=tmp_path, main_pid=boom)
     with pytest.raises(OSError):
         peer_auth.verify_server_peer(pair, proc_root=tmp_path, main_pid=lambda _u: 0)
+    with pytest.raises(OSError, match="SO_PEERPIDFD"):
+        peer_auth.verify_server_peer(_NoPidfdSock(pair), proc_root=tmp_path, main_pid=lambda _u: 5)
 
 
 async def test_confirm_main_pid_match(monkeypatch: pytest.MonkeyPatch) -> None:

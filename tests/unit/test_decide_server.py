@@ -143,11 +143,16 @@ def test_bind_socket_refuses_live_socket(tmp_path: Path) -> None:
 # --- decision_app ---------------------------------------------------------------------------
 
 
-async def _call(app: Any, scope: dict) -> tuple[int, bytes]:
-    sent: list[dict] = []
+async def _body() -> dict:
+    return {"type": "http.request", "body": b"", "more_body": False}
 
-    async def receive() -> dict:
-        return {"type": "http.request", "body": b"", "more_body": False}
+
+async def _no_body() -> dict:
+    raise AssertionError("the request body must not be read for an unauthorized request")
+
+
+async def _call(app: Any, scope: dict, receive: Any = _body) -> tuple[int, bytes]:
+    sent: list[dict] = []
 
     async def send(message: dict) -> None:
         sent.append(message)
@@ -171,6 +176,7 @@ async def test_decision_app_404s_non_decision_routes(method: str, path: str) -> 
     assert status == 404
 
 
+@pytest.mark.real_peer_auth
 async def test_decision_app_confirms_main_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[PeerVerdict] = []
 
@@ -210,9 +216,31 @@ async def test_decision_app_passes_rejections_without_lookup(
     async def main(_s: Any, _r: Any, _send: Any) -> None:
         raise AssertionError("a rejected peer must not reach the main app (no body parsing)")
 
-    status, body = await _call(decide_server.decision_app(main), scope)
+    status, body = await _call(decide_server.decision_app(main), scope, _no_body)
     assert status == 403
     assert json.loads(body)["detail"] == "human-only: peer uid mismatch"
+
+
+@pytest.mark.real_peer_auth
+async def test_decision_app_403s_a_peer_that_fails_the_main_pid_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def confirm(v: PeerVerdict, **_kw: Any) -> PeerVerdict:
+        return PeerVerdict(None, None, v.pid, "peer is not the main process of x.service")
+
+    monkeypatch.setattr(peer_auth, "confirm_main_pid", confirm)
+
+    async def main(_s: Any, _r: Any, _send: Any) -> None:
+        raise AssertionError("must not reach the main app")
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/approve_pending",
+        "extensions": {peer_auth.PEER_SCOPE_KEY: ACCEPTED},
+    }
+    status, _ = await _call(decide_server.decision_app(main), scope, _no_body)
+    assert status == 403
 
 
 @pytest.mark.real_peer_auth
@@ -221,7 +249,7 @@ async def test_decision_app_403s_a_connection_without_a_verdict() -> None:
         raise AssertionError("must not reach the main app")
 
     scope = {"type": "http", "method": "POST", "path": "/approve_pending", "extensions": {}}
-    status, body = await _call(decide_server.decision_app(main), scope)
+    status, body = await _call(decide_server.decision_app(main), scope, _no_body)
     assert status == 403
     assert json.loads(body)["detail"] == peer_auth.HUMAN_ONLY_DETAIL
 
@@ -271,6 +299,7 @@ def fake_peer(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return calls
 
 
+@pytest.mark.real_peer_auth
 async def test_real_uvicorn_uds_roundtrip(tmp_path: Path, fake_peer: list[int]) -> None:
     path = tmp_path / "run" / "decide.sock"
     before = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
@@ -296,6 +325,7 @@ async def test_real_uvicorn_uds_roundtrip(tmp_path: Path, fake_peer: list[int]) 
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
 
 
+@pytest.mark.real_peer_auth
 async def test_identify_runs_once_per_connection(tmp_path: Path, fake_peer: list[int]) -> None:
     path = tmp_path / "run" / "decide.sock"
     handle = await decide_server.start(_echo_app, path)

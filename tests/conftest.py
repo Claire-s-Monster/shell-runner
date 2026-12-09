@@ -51,6 +51,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "real_peer_auth: use the real peer_auth.human_approver instead of the test seam (#183)",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_wait_secret: keep the production wait_secret check for every prompt row (#183)",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -98,6 +102,27 @@ def _human_peer(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
 
     approver = getattr(request, "param", TEST_APPROVER)
     monkeypatch.setattr(peer_auth, "human_approver", lambda _scope: approver)
+
+
+@pytest.fixture(autouse=True)
+def _wait_secret_seam(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The test seam for the per-prompt capability (#183).
+
+    The token flows of existing tests predate it: a test that supplies NO wait_secret passes
+    the check. A test that supplies one is checked for real. Tests marked
+    ``real_wait_secret`` keep the production check unconditionally
+    (tests/integration/test_wait_secret.py). Production has no such switch.
+    """
+    if request.node.get_closest_marker("real_wait_secret"):
+        return
+    from shell_runner.persistence import Persistence
+
+    real = Persistence.wait_secret_matches
+
+    def check(self: Persistence, prompt_id: str, secret: str | None) -> bool:
+        return True if secret is None else real(self, prompt_id, secret)
+
+    monkeypatch.setattr(Persistence, "wait_secret_matches", check)
 
 
 @pytest.fixture(autouse=True)

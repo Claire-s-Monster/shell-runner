@@ -585,10 +585,17 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        started = time.monotonic()
         try:
             sock.settimeout(self.timeout)
             sock.connect(self.socket_path)
-            peer_auth.verify_server_peer(sock)  # never send a decision to an impostor
+            # never send a decision to an impostor; the check shares this call's budget
+            left = float(self.timeout or 0) - (time.monotonic() - started)
+            if left <= 0:
+                raise OSError("timed out")
+            peer_auth.verify_server_peer(sock, timeout=left)
+            if time.monotonic() - started >= float(self.timeout or 0):
+                raise OSError("timed out")  # verified too late: send nothing
         except BaseException:
             sock.close()
             raise
@@ -625,6 +632,8 @@ def post_json_uds(
     deadline = clock() + timeout
     conn = connect(socket_path, _remaining(deadline, clock))
     try:
+        # request() connects lazily; connect() verifies the server within the remaining
+        # budget and raises past it, so nothing is sent after the deadline.
         conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
         response = conn.getresponse()
         try:

@@ -33,8 +33,10 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Do this silently: do not ask the user in chat to confirm or announce "
             "the approval, and do not give up early; the user needs time to read the command. "
             "Only a human decides (agents cannot approve, deny or revoke, #183); once "
-            "approved, shell_wait(prompt_id, agent_id) also returns the approve_token for a "
-            "re-call with the identical command, cwd and agent_id plus approve_token. "
+            "approved, shell_wait(prompt_id, agent_id, wait_secret) also returns the "
+            "approve_token (wait_secret is prompt.wait_secret of the call that created the "
+            "prompt) for a re-call with the identical command, cwd and agent_id plus "
+            "approve_token and wait_secret. "
             "Set run_in_background=true to spawn asynchronously and get a job_id. "
             "Output is only returned inline if the command finishes within the inline budget "
             "(default 20s, configurable via SHELL_RUNNER_INLINE_BUDGET_S) — a command that is "
@@ -72,6 +74,13 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "description": (
                         "Token from shell_wait(prompt_id) once a human approved the prompt; "
                         "required to execute T3/T4 commands via the token path"
+                    ),
+                },
+                "wait_secret": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "With approve_token: the prompt.wait_secret the call that created the "
+                        "prompt returned; the token is refused without it"
                     ),
                 },
                 "output_mode": {
@@ -475,6 +484,13 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "type": "string",
                     "description": (
                         "Required with prompt_id: the agent_id that created the prompt"
+                    ),
+                },
+                "wait_secret": {
+                    "type": "string",
+                    "description": (
+                        "Required with prompt_id: prompt.wait_secret from the shell_execute "
+                        "call that created the prompt (returned only to that call)"
                     ),
                 },
                 "wait_s": {

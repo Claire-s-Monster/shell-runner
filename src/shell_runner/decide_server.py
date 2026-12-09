@@ -172,20 +172,32 @@ def bind_socket(path: Path) -> socket.socket:
     with no group/other access. A stale socket is replaced; a live one (another server
     accepts on it) or a non-socket at the path raises DecideSocketError.
     """
-    directory = path.parent
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _check_private_dir(directory)
-    # Serialize concurrent startups: the stale-probe + unlink + bind below must not interleave
-    # with another starting server's.
+    return _bind(path)[0]
+
+
+@contextlib.contextmanager
+def _path_lock(path: Path) -> Iterator[None]:
+    """Serialize everything that creates or removes ``path`` among cooperating instances
+    (startup probe/unlink/bind, inode capture and cleanup). A same-uid process that ignores
+    the lock is outside what this protects (README, residual risk)."""
     lock_fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        return _bind_locked(path)
+        yield
     finally:
         os.close(lock_fd)  # closing releases the flock
 
 
-def _bind_locked(path: Path) -> socket.socket:
+def _bind(path: Path) -> tuple[socket.socket, tuple[int, int]]:
+    """bind_socket plus the inode of the socket file it created, captured under the lock."""
+    directory = path.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_private_dir(directory)
+    with _path_lock(path):
+        return _bind_locked(path)
+
+
+def _bind_locked(path: Path) -> tuple[socket.socket, tuple[int, int]]:
     try:
         existing = os.lstat(path)
     except FileNotFoundError:
@@ -208,9 +220,10 @@ def _bind_locked(path: Path) -> socket.socket:
     except BaseException:
         sock.close()
         if inode is not None:  # only remove what this attempt itself bound
-            _unlink_if_ours(path, inode)
+            _unlink_if_ours(path, inode, locked=True)
         raise
-    return sock
+    assert inode is not None  # noqa: S101 - bind() succeeded, so the inode was captured
+    return sock, inode
 
 
 class DecisionServer(uvicorn.Server):
@@ -229,21 +242,22 @@ class DecisionHandle:
     inode: tuple[int, int]
 
 
-def _unlink_if_ours(path: Path, inode: tuple[int, int]) -> None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if (st.st_dev, st.st_ino) == inode:
-        with contextlib.suppress(FileNotFoundError):
-            path.unlink()
+def _unlink_if_ours(path: Path, inode: tuple[int, int], *, locked: bool = False) -> None:
+    """Remove ``path`` if it is still the inode we bound; under the path lock (the caller
+    already holds it when ``locked``)."""
+    with contextlib.nullcontext() if locked else _path_lock(path):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if (st.st_dev, st.st_ino) == inode:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
 
 
 async def start(main_app: ASGIApp, path: Path) -> DecisionHandle:
     """Bind ``path`` and serve the decision routes of ``main_app`` on it."""
-    sock = bind_socket(path)
-    st = os.lstat(path)
-    inode = (st.st_dev, st.st_ino)
+    sock, inode = _bind(path)
     config = uvicorn.Config(
         decision_app(main_app),
         http=PeerH11Protocol,

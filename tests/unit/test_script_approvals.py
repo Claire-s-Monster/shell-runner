@@ -823,34 +823,52 @@ def test_user_version_is_the_schema_version_and_init_is_idempotent(tmp_path: Pat
     assert _version() == SCHEMA_VERSION
 
 
-def test_upgrade_from_schema_1_expires_unspent_approve_tokens(tmp_path: Path) -> None:
-    """Tokens minted before human-only decisions (#183) carry a self-asserted approver."""
-    path = tmp_path / "legacy.sqlite3"
-    db = Persistence(db_path=path)
+def _approved_prompt(db: Persistence, cmd: str) -> tuple[str, str]:
     pid = db.create_pending_prompt(
         agent_id="a",
         cwd="/tmp",
-        raw_cmd="pip install x",
+        raw_cmd=cmd,
         normalized_template="pip install <pkg>",
         command_tier=4,
         matched_rule_category="package",
         decision_path=["T4 match"],
     )
-    with sqlite3.connect(path) as conn:
-        conn.execute(
-            "UPDATE pending_prompts SET approve_token = 'legacy-token' WHERE id = ?", (pid,)
-        )
-        conn.execute("PRAGMA user_version = 1")
+    token = db.approve_prompt(prompt_id=pid, decision="approve_once", approver_agent_id="primary")
+    assert token
+    return pid, token
+
+
+@pytest.mark.parametrize("user_version", [0, 1])
+def test_upgrade_expires_really_approved_legacy_grants_on_both_paths(
+    tmp_path: Path, user_version: int
+) -> None:
+    """A one-run approval from before #183 (self-asserted approver) can be spent neither by
+    its token nor token-lessly by command, in databases at user_version 0 and 1; the row is
+    kept as history; a grant made after the migration survives a restart."""
+    path = tmp_path / "legacy.sqlite3"
+    db = Persistence(db_path=path)
+    pid, token = _approved_prompt(db, "pip install x")
+    _pid2, token2 = _approved_prompt(db, "pip install y")
+    with sqlite3.connect(path) as conn:  # make it look like a database from before the change
+        conn.execute("DELETE FROM legacy_grants_expired")
+        conn.execute(f"PRAGMA user_version = {user_version}")
     db.close()
 
     db = Persistence(db_path=path)
-    assert db.peek_approve_token(token="legacy-token") is None
+    assert db.consume_approve_token(token=token) is None
+    assert db.consume_approval_by_command(raw_cmd="pip install y", cwd="/tmp", agent_id="a") is None
+    assert db.consume_approve_token(token=token2) is None
+    kept = db.get_pending_prompt(pid)
+    assert kept is not None
+    assert kept["approve_decision"] == "approve_once"  # audit history is preserved
+    assert kept["approved_at"] is not None
 
-    # a token minted by the current version survives a restart
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE pending_prompts SET approve_token = 'new-token' WHERE id = ?", (pid,))
+    # a grant made after the migration survives a restart (the migration runs once)
+    _pid3, token3 = _approved_prompt(db, "pip install z")
     db.close()
-    assert Persistence(db_path=path).peek_approve_token(token="new-token") is not None
+    db = Persistence(db_path=path)
+    assert db.peek_approve_token(token=token3) is not None
+    assert db.consume_approval_by_command(raw_cmd="pip install z", cwd="/tmp", agent_id="a")
 
 
 def test_an_erroring_epoch_guard_stops_a_script_run(

@@ -12,6 +12,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -1140,7 +1141,7 @@ class _UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
 @pytest.fixture
 def uds_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     # the test server is not the daemon unit: its identity check has its own tests
-    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", lambda _sock: None)
+    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", lambda _sock, **_kw: None)
     path = tmp_path / "decide.sock"
     server = _UnixHTTPServer(str(path), _Recorder)
     _Recorder.seen = []
@@ -1576,13 +1577,30 @@ def test_trust_notes_and_dialog_text() -> None:
 def test_banner_refuses_a_socket_server_that_is_not_the_daemon(
     uds_server: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def impostor(_sock: Any) -> None:
+    def impostor(_sock: Any, **_kw: Any) -> None:
         raise OSError("decision socket server is not shell-runner.service")
 
     monkeypatch.setattr(banner.peer_auth, "verify_server_peer", impostor)
     with pytest.raises(OSError, match="not shell-runner.service"):
         banner.post_json_uds(str(uds_server), "/approve_pending", b"{}", 2.0)
     assert _Recorder.seen == []  # nothing was sent
+
+
+def test_peer_verification_shares_the_call_deadline_and_sends_nothing_after_it(
+    uds_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budgets: list[float] = []
+
+    def slow(_sock: Any, *, timeout: float) -> None:
+        budgets.append(timeout)
+        time.sleep(0.3)  # verification outlasts the whole 0.2s budget
+
+    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", slow)
+    with pytest.raises(OSError, match="timed out"):
+        banner.post_json_uds(str(uds_server), "/approve_pending", b"{}", 0.2)
+    assert budgets
+    assert budgets[0] <= 0.2  # the lookup got the remaining budget, not its own 5 s
+    assert _Recorder.seen == []
 
 
 # --- module guards ---------------------------------------------------------------------

@@ -32,6 +32,7 @@ import logging
 import math
 import os
 import random
+import secrets
 import signal
 import time
 import uuid
@@ -137,6 +138,9 @@ from .persistence import (
     TelemetryWriter,
     command_key,
     parse_time_bound,
+)
+from .persistence import (
+    secret_sha as _secret_sha,
 )
 from .sandbox_config import SandboxState, sandbox_canary
 from .seeds import DEFAULT_SEED_APPROVALS
@@ -1142,6 +1146,7 @@ async def _reprompt_script_changed(
     # the ban check is the last thing before the prompt is created: nothing awaits in between
     if (late := await _banned_response(req, cls, None, t0)) is not None:
         return late  # a ban committed during preparation: no replacement prompt
+    wait_secret = secrets.token_urlsafe(24)
     prompt_id = await asyncio.to_thread(
         db.create_pending_prompt,
         agent_id=req.agent_id,
@@ -1150,6 +1155,7 @@ async def _reprompt_script_changed(
         normalized_template=cls.template,
         command_tier=int(cls.command_tier),
         matched_rule_category=cls.matched_rule.category if cls.matched_rule else None,
+        wait_secret_sha=_secret_sha(wait_secret),
         # Stored unmarked (the audit row below carries the marker): an ordinary retry of
         # the identical command re-attaches to this open prompt (issue #119) instead of
         # inserting a duplicate, since re-attach matches on decision_path.
@@ -1199,6 +1205,7 @@ async def _reprompt_script_changed(
         telemetry_id=telemetry_id,
         prompt=ExecutePromptInfo(
             id=prompt_id,
+            wait_secret=wait_secret,
             raw_cmd=req.command,
             template=cls.template,
             category=cls.matched_rule.category if cls.matched_rule else None,
@@ -2072,6 +2079,10 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
         # corrected cwd had already burned the approval (issue #36,
         # secondary observation 1).
         peek = db.peek_approve_token(token=req.approve_token)
+        # #183: the token is bound to the prompt's creator by its wait_secret, not by the
+        # self-asserted agent_id; same refusal as an unknown token.
+        if peek is not None and not db.wait_secret_matches(peek["id"], req.wait_secret):
+            peek = None
         if peek is None:
             raise HTTPException(
                 status_code=403,
@@ -2364,6 +2375,7 @@ async def _execute_classified(
     # the ban check is the last thing before the prompt is created: nothing awaits in between
     if (late := await _banned_response(req, cls, telemetry_writer, t0)) is not None:
         return late  # a ban committed during the preparation above: no fresh prompt
+    wait_secret = secrets.token_urlsafe(24)
     prompt_row, reattached = await asyncio.to_thread(
         db.create_or_reattach_prompt,
         agent_id=req.agent_id,
@@ -2378,6 +2390,7 @@ async def _execute_classified(
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
         untrusted_path_dirs=untrusted_dirs,
+        wait_secret_sha=_secret_sha(wait_secret),
     )
     prompt_id = prompt_row["id"]
     duration_ms = int((time.monotonic() - t0) * 1000)
@@ -2461,6 +2474,7 @@ async def _execute_classified(
         next_steps=_prompt_next_steps(prompt_id, detach_rerun),
         detach=req.detach,
         reattached=reattached,
+        wait_secret=None if reattached else wait_secret,
     )
     resp = ExecuteResponse(
         decision="prompt_required",
@@ -3449,9 +3463,10 @@ def _prompt_next_steps(
         "identical call (no approve_token) to open a fresh prompt. If slots_busy is true, "
         "wait retry_after_s seconds before re-issuing. "
         f"{_SILENT_WAIT} Only a human can decide (agents cannot approve, #183). Once it is "
-        f"approved, shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') also "
-        "returns the approve_token for a re-run with the identical command, cwd and "
-        "agent_id." + detach_rerun
+        f"approved, shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>', "
+        "wait_secret=<prompt.wait_secret of the call that created this prompt>) also "
+        "returns the approve_token for a re-run with the identical command, cwd, "
+        "agent_id and that wait_secret." + detach_rerun
     )
 
 
@@ -3538,7 +3553,11 @@ async def _wait_on_prompt(
 
 
 async def _wait_for_prompt(
-    prompt_id: str, agent_id: str | None, wait_s: float, started: float
+    prompt_id: str,
+    agent_id: str | None,
+    wait_s: float,
+    started: float,
+    wait_secret: str | None = None,
 ) -> ShellWaitResponse:
     """shell_wait prompt mode: report the approval state of *prompt_id* to the
     agent that created it. The approve_token is only ever returned here, and
@@ -3549,7 +3568,11 @@ async def _wait_for_prompt(
             None, "agent_id is required with prompt_id", started, prompt_id=prompt_id
         )
     row = await asyncio.to_thread(db.get_pending_prompt, prompt_id)
-    if row is None or row["agent_id"] != agent_id:
+    if (
+        row is None
+        or row["agent_id"] != agent_id
+        or not await asyncio.to_thread(db.wait_secret_matches, prompt_id, wait_secret)
+    ):  # #183: agent_id is self-asserted; the capability is what binds the prompt to its creator
         return _wait_error(None, not_yours, started, prompt_id=prompt_id)
 
     retry_after = _busy_check(agent_id, prompt_id)
@@ -3636,7 +3659,9 @@ async def shell_wait_route(body: ShellWaitRequest) -> ShellWaitResponse:
     max_lines = min(max(body.max_result_lines, 1), MAX_RESULT_LINES_CAP)
 
     if body.job_id is None and body.prompt_id is not None:
-        return await _wait_for_prompt(body.prompt_id, body.agent_id, wait_s, started)
+        return await _wait_for_prompt(
+            body.prompt_id, body.agent_id, wait_s, started, body.wait_secret
+        )
     if body.job_id is None or body.prompt_id is not None:
         return _wait_error(
             body.job_id,
