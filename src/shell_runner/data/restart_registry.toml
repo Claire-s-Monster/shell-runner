@@ -46,4 +46,6 @@ smoke = ["pixi", "run", "--environment", "ci", "uvicorn", "shell_runner.server:a
 SHELL_RUNNER_DB = "{tmpdir}/smoke.sqlite3"
 SHELL_RUNNER_JOB_DIR = "{tmpdir}/jobs"
 SHELL_RUNNER_PORT = "{port}"
+# never the live server's human-only decision socket (#183)
+SHELL_RUNNER_DECIDE_SOCKET = "{tmpdir}/decide.sock"
 PYTHONPATH = "{repo}/src"

@@ -41,7 +41,18 @@ from typing import Any, Literal, cast
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import executor, monitor, offload, path_guard, restart, script_pin, script_store
+from . import (
+    decide_path,
+    decide_server,
+    executor,
+    monitor,
+    offload,
+    path_guard,
+    peer_auth,
+    restart,
+    script_pin,
+    script_store,
+)
 from .catalog import Tier, all_rules
 from .classifier import (
     PERMISSIVENESS,
@@ -807,6 +818,32 @@ def _on_sighup() -> None:
     logger.info("reloaded cwd-roots: %s", [str(r) for r in roots])
 
 
+_NO_DECISIONS = "nobody can approve, deny or revoke until it is fixed (#183)"
+
+
+async def _start_decision_socket(application: FastAPI) -> decide_server.DecisionHandle | None:
+    """Serve the human-only decision routes on the unix socket (#183). Never fatal: without
+    the socket the server still runs, but decisions fail closed (TCP answers 403)."""
+    try:
+        path = decide_path.socket_path()
+        peer_auth.allowed_units()  # a bad allowlist refuses the socket
+    except ValueError as exc:
+        logger.error("decision socket not started: %s; %s", exc, _NO_DECISIONS)
+        return None
+    if path is None:
+        logger.warning(
+            "decision socket disabled (%s=off); %s", decide_path.SOCKET_ENV, _NO_DECISIONS
+        )
+        return None
+    try:
+        handle = await decide_server.start(cast(decide_server.ASGIApp, application), path)
+    except (decide_server.DecideSocketError, OSError) as exc:
+        logger.error("decision socket %s not started: %s; %s", path, exc, _NO_DECISIONS)
+        return None
+    application.state.decide_server = handle
+    return handle
+
+
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     global _cleanup_task, _sandbox_state
@@ -854,9 +891,12 @@ async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
                 "install scripts/shell-runner.service.d/sandbox.conf (issue #82)"
             )
 
+        decide_handle = await _start_decision_socket(application)
         try:
             yield
         finally:
+            if decide_handle is not None:
+                await decide_server.stop(decide_handle)
             await monitor.shutdown()
             await telemetry_writer.stop()
             await catalog_writer.stop()
