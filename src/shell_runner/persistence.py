@@ -648,6 +648,10 @@ def parse_time_bound(value: str, now: datetime | None = None) -> str:
     return parsed.astimezone(UTC).isoformat()
 
 
+class WaitSecretError(Exception):
+    """An approved prompt exists but the caller did not present its wait_secret (#183)."""
+
+
 def secret_sha(secret: str) -> str:
     """Digest under which a prompt's wait_secret capability is stored (#183)."""
     return hashlib.sha256(secret.encode()).hexdigest()
@@ -776,7 +780,12 @@ class Persistence:
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in existing:
                 # table/column/type come from the constant above, never user input.
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")  # noqa: S608
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")  # noqa: S608
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc):
+                        raise
+                    continue  # another initialiser added it between our check and the ALTER
                 if (table, column) == ("jobs", "kind"):
                     # Only on the migration that adds the column: before it, a
                     # pid-less job was necessarily a shell_monitor task.
@@ -1229,15 +1238,18 @@ class Persistence:
 
     def wait_secret_matches(self, prompt_id: str, secret: str | None) -> bool:
         """Whether ``secret`` is the capability issued with prompt ``prompt_id`` (#183)."""
-        if not secret:
-            return False
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT wait_secret_sha FROM pending_prompts WHERE id = ?", (prompt_id,)
             ).fetchone()
-        if row is None or not row["wait_secret_sha"]:
-            return False  # legacy / reattached-only rows have none: never matches
-        return hmac.compare_digest(row["wait_secret_sha"], secret_sha(secret))
+        return row is not None and self._secret_ok(row["wait_secret_sha"], secret)
+
+    @staticmethod
+    def _secret_ok(stored_sha: str | None, secret: str | None) -> bool:
+        """The one place a presented wait_secret is compared with the stored digest."""
+        if not secret or not stored_sha:
+            return False  # rows without a stored secret (legacy) never match
+        return hmac.compare_digest(stored_sha, secret_sha(secret))
 
     def create_or_reattach_prompt(
         self,
@@ -2072,7 +2084,13 @@ class Persistence:
         }
 
     def consume_approval_by_command(
-        self, *, raw_cmd: str, cwd: str, agent_id: str, detach: bool = False
+        self,
+        *,
+        raw_cmd: str,
+        cwd: str,
+        agent_id: str,
+        detach: bool = False,
+        wait_secret: str | None = None,
     ) -> dict | None:
         """Atomically find and consume a durable approve_once approval by command.
 
@@ -2098,7 +2116,8 @@ class Persistence:
                 """
                 SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                        command_tier, matched_rule_category, expires_at, consumed_at,
-                       approve_decision, script_sha256, script_approval_sha256
+                       approve_decision, script_sha256, script_approval_sha256,
+                       wait_secret_sha
                 FROM pending_prompts
                 WHERE raw_cmd = ? AND cwd = ? AND agent_id = ? AND detach = ?
                   AND approved_at IS NOT NULL AND consumed_at IS NULL
@@ -2114,6 +2133,11 @@ class Persistence:
             if row["expires_at"] < now:
                 conn.execute("ROLLBACK")
                 return None
+            # #183: the grant belongs to the call that created the prompt (its wait_secret);
+            # a missing or wrong secret leaves it unspent.
+            if not self._secret_ok(row["wait_secret_sha"], wait_secret):
+                conn.execute("ROLLBACK")
+                raise WaitSecretError("wait_secret does not match the approved prompt")
             conn.execute(
                 "UPDATE pending_prompts SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
                 (now, row["id"]),

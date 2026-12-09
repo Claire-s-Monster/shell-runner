@@ -273,17 +273,20 @@ async def start(main_app: ASGIApp, path: Path) -> DecisionHandle:
     task = asyncio.create_task(server.serve(sockets=[sock]), name="decision-socket")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + START_TIMEOUT_S
-    while not server.started:
-        if task.done() or loop.time() > deadline:
-            server.should_exit = True
-            if not task.done():
-                task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-            sock.close()
-            _unlink_if_ours(path, inode)
-            raise DecideSocketError("the decision socket server failed to start")
-        await asyncio.sleep(0.01)
+    try:
+        while not server.started:
+            if task.done() or loop.time() > deadline:
+                raise DecideSocketError("the decision socket server failed to start")
+            await asyncio.sleep(0.01)
+    except BaseException:  # startup failure or cancellation: leave no listener or socket behind
+        server.should_exit = True
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+        sock.close()
+        _unlink_if_ours(path, inode)
+        raise
     logger.info("decision socket listening on %s (human-only decisions, #183)", path)
     return DecisionHandle(server=server, task=task, path=path, inode=inode)
 

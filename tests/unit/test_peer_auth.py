@@ -359,10 +359,38 @@ def test_verify_server_peer_accepts_the_server_child_of_a_wrapper(
     pair: socket.socket, tmp_path: Path
 ) -> None:
     me = os.getpid()
+    # the real shape: pixi's own argv carries the app marker, uvicorn is a python console script
+    pixi_argv = "pixi\0run\0--environment\0ci\0uvicorn\0shell_runner.server:app\0--port\04111\0"
+    py_argv = "/env/bin/python3.14\0/env/bin/uvicorn\0shell_runner.server:app\0--port\04111\0"
+    root = _procs(tmp_path, **{f"server_{me}": (4242, py_argv), "pixi_4242": (1, pixi_argv)})
+    peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
+    # python -m uvicorn is the same server
     root = _procs(
-        tmp_path, **{f"server_{me}": (4242, SERVER_ARGV), "pixi_4242": (1, "pixi\0run\0uvicorn\0")}
+        tmp_path,
+        **{
+            f"server_{me}": (4242, "python\0-m\0uvicorn\0shell_runner.server:app\0"),
+            "pixi_4242": (1, pixi_argv),
+        },
     )
     peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
+
+
+def test_a_wrapper_carrying_the_marker_is_not_the_server(
+    pair: socket.socket, tmp_path: Path
+) -> None:
+    """MainPID = pixi (marker in its argv) must not count as 'the server'; an unrelated
+    child that merely has the marker as an argument is not the server either."""
+    me = os.getpid()
+    pixi_argv = "pixi\0run\0uvicorn\0shell_runner.server:app\0"
+    root = _procs(
+        tmp_path,
+        **{
+            f"rogue_{me}": (4242, "python3\0evil.py\0shell_runner.server:app\0"),
+            "pixi_4242": (1, pixi_argv),
+        },
+    )
+    with pytest.raises(OSError, match="is not shell-runner.service"):
+        peer_auth.verify_server_peer(pair, proc_root=root, main_pid=lambda _u: 4242)
 
 
 def test_verify_server_peer_rejects_a_child_of_a_main_process_that_is_the_server(

@@ -136,18 +136,23 @@ from .persistence import (
     RuleMatch,
     ScriptApprovalRule,
     TelemetryWriter,
+    WaitSecretError,
     command_key,
     parse_time_bound,
 )
-from .persistence import (
-    secret_sha as _secret_sha,
-)
+from .persistence import secret_sha as _secret_sha
 from .sandbox_config import SandboxState, sandbox_canary
 from .seeds import DEFAULT_SEED_APPROVALS
 from .shellprep import template_has_sentinel
 from .unit_runner import resolve_max_detached
 
 logger = logging.getLogger(__name__)
+
+_BAD_TOKEN_DETAIL = (
+    "invalid or expired approve_token (tokens are single-use, are bound "
+    "to the exact command/cwd/agent of the original prompt, and expire; "
+    "request a fresh prompt)"
+)
 
 _db_path = os.environ.get("SHELL_RUNNER_DB", str(DEFAULT_DB_PATH))
 db = Persistence(db_path=_db_path)
@@ -2084,14 +2089,7 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
         if peek is not None and not db.wait_secret_matches(peek["id"], req.wait_secret):
             peek = None
         if peek is None:
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "invalid or expired approve_token (tokens are single-use, are bound "
-                    "to the exact command/cwd/agent of the original prompt, and expire; "
-                    "request a fresh prompt)"
-                ),
-            )
+            raise HTTPException(status_code=403, detail=_BAD_TOKEN_DETAIL)
         mismatches: list[str] = []
         if peek["raw_cmd"] != req.command:
             mismatches.append(
@@ -2274,13 +2272,17 @@ async def _execute_classified(
     # boundary as consuming an approve_token, just without requiring the token.
     if req.detach:
         await _refuse_if_detach_full()  # before consume: a refusal must not burn the approval
-    consumed = await asyncio.to_thread(
-        db.consume_approval_by_command,
-        raw_cmd=req.command,
-        cwd=req.cwd,
-        agent_id=req.agent_id,
-        detach=req.detach,
-    )
+    try:
+        consumed = await asyncio.to_thread(
+            db.consume_approval_by_command,
+            raw_cmd=req.command,
+            cwd=req.cwd,
+            agent_id=req.agent_id,
+            detach=req.detach,
+            wait_secret=req.wait_secret,
+        )
+    except WaitSecretError:  # the grant stays unspent; same refusal as an unknown token
+        raise HTTPException(status_code=403, detail=_BAD_TOKEN_DETAIL) from None
     if consumed is not None:
         return await _execute_approved_command(
             req,
@@ -3418,7 +3420,8 @@ _SILENT_WAIT = (
 _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
     "approved": (
         "Prompt {id} was approved. Re-issue the identical shell_execute call (same command, "
-        "cwd, agent_id, detach and approval_wait_s) once to run it."
+        "cwd, agent_id, detach and approval_wait_s, plus wait_secret = the prompt.wait_secret "
+        "of the call that created the prompt) once to run it."
     ),
     "denied": ("Prompt {id} was denied and the command is now banned. Stop: do not re-issue it."),
     "expired": (
@@ -3458,7 +3461,8 @@ def _prompt_next_steps(
         f"{token_note}"
         "Re-issue the identical shell_execute call (same command, cwd, agent_id, detach) "
         f"with approval_wait_s=15; it re-attaches to prompt {prompt_id}. Keep re-issuing it "
-        "until state is 'approved' (then re-issue once more to run it), 'denied' or "
+        "until state is 'approved' (then re-issue once more to run it, passing "
+        "wait_secret=<prompt.wait_secret of the call that created this prompt>), 'denied' or "
         "'expired'; stop on 'denied' (the command is banned); on 'expired' re-issue the "
         "identical call (no approve_token) to open a fresh prompt. If slots_busy is true, "
         "wait retry_after_s seconds before re-issuing. "

@@ -54,6 +54,8 @@ class Rule:
 _HUMAN_UNITS = r"shell-runner-(?:banner|ui)\b"
 # A command word: at the start, or after ; & | ( and common wrappers.
 _CMD_POS = r"(?:^|[;&|(])\s*(?:(?:sudo|env|exec|time|nohup|nice)\s+)*"
+# Arguments of one simple command: no unquoted ; & | or newline; quoted strings are whole tokens.
+_ARGS = r"(?:[^;&|\n'\"]|'[^']*'|\"[^\"]*\")*"
 # A path inside a user-manager unit directory (the allowlist is configurable, so any unit name).
 _UNIT_DIR_PATH = r"\S*systemd/(?:user(?:\.control)?|transient)\b\S*"
 # A loopback host as an HTTP client would write it (incl. 127.1, decimal/hex IPv4).
@@ -187,7 +189,8 @@ T0_DENY: list[Rule] = [
     # Anchored to command position and to the write destination, so reading, copying out of a
     # unit dir, `systemctl status set-environment.service` or grepping for these words stay legal.
     Rule(
-        r">\s*" + _UNIT_DIR_PATH,
+        # an unquoted `>`: quoted text (a grep pattern) is skipped as whole tokens
+        r"^(?:[^'\"]|'[^']*'|\"(?:[^\"\\]|\\.)*\")*?>\s*" + _UNIT_DIR_PATH,
         Tier.DENY,
         "human-only",
         match_target="raw",
@@ -202,11 +205,12 @@ T0_DENY: list[Rule] = [
     ),
     Rule(
         _CMD_POS
-        + r"(?:cp|mv|ln|install)\b[^;&|\n]*(?:\s-t\s*[\"']?"
+        + r"(?:cp|mv|ln|install)\b(?:[^;&|\n]*(?:\s-[A-Za-z]*t\s*[\"']?"
         + _UNIT_DIR_PATH
-        + r"|--target-directory[=\s][\"']?"
+        + r"|\s--target-directory[=\s][\"']?"
         + _UNIT_DIR_PATH
-        + r"|\s"
+        # no -t/--target-directory anywhere: the destination is the last operand
+        + r")|(?![^;&|\n]*(?:\s-[A-Za-z]*t\b|\s--target-directory))[^;&|\n]*(?<!\S)"
         + _UNIT_DIR_PATH
         + r"\s*(?:$|[;&|)]))",
         Tier.DENY,
@@ -229,8 +233,36 @@ T0_DENY: list[Rule] = [
         match_target="raw",
         reason="the user manager's environment may not be changed by an agent (#183)",
     ),
+    # Only mutating verbs: busctl introspect/get-property/status/list/tree and the like stay legal.
+    # Quoted text is skipped as whole tokens, so a quoted `;` does not end the command.
     Rule(
-        _CMD_POS + r"(?:busctl|gdbus|dbus-send|qdbus[0-9-]*)\b[^;&|\n]*systemd1\b",
+        _CMD_POS + r"busctl\b" + _ARGS + r"\s(?:call|set-property|emit)\s" + _ARGS + r"systemd1\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="direct D-Bus calls to the user manager are refused (#183)",
+    ),
+    Rule(
+        _CMD_POS + r"gdbus\b" + _ARGS + r"\s(?:call|emit)\s" + _ARGS + r"systemd1\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="direct D-Bus calls to the user manager are refused (#183)",
+    ),
+    Rule(
+        _CMD_POS
+        + r"dbus-send\b(?!"
+        + _ARGS
+        + r"(?:Introspect|Properties\.Get))"
+        + _ARGS
+        + r"systemd1\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="direct D-Bus calls to the user manager are refused (#183)",
+    ),
+    Rule(
+        _CMD_POS + r"qdbus[0-9-]*\b" + _ARGS + r"systemd1\b",
         Tier.DENY,
         "human-only",
         match_target="raw",

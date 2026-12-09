@@ -325,6 +325,21 @@ async def test_real_uvicorn_uds_roundtrip(tmp_path: Path, fake_peer: list[int]) 
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
 
 
+async def test_cancellation_during_startup_leaves_no_listener_or_socket(tmp_path: Path) -> None:
+    path = tmp_path / "run" / "decide.sock"
+    starting = asyncio.create_task(decide_server.start(_echo_app, path))
+    await asyncio.sleep(0)  # bound, serving task created, polling for `started`
+    assert path.exists()
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    assert not path.exists()
+    leftovers = [
+        t for t in asyncio.all_tasks() if t.get_name() == "decision-socket" and not t.done()
+    ]
+    assert leftovers == []
+
+
 @pytest.mark.real_peer_auth
 async def test_identify_runs_once_per_connection(tmp_path: Path, fake_peer: list[int]) -> None:
     path = tmp_path / "run" / "decide.sock"

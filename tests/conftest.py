@@ -117,12 +117,12 @@ def _wait_secret_seam(request: pytest.FixtureRequest, monkeypatch: pytest.Monkey
         return
     from shell_runner.persistence import Persistence
 
-    real = Persistence.wait_secret_matches
+    real = Persistence._secret_ok
 
-    def check(self: Persistence, prompt_id: str, secret: str | None) -> bool:
-        return True if secret is None else real(self, prompt_id, secret)
+    def check(stored_sha: str | None, secret: str | None) -> bool:
+        return True if secret is None else real(stored_sha, secret)
 
-    monkeypatch.setattr(Persistence, "wait_secret_matches", check)
+    monkeypatch.setattr(Persistence, "_secret_ok", staticmethod(check))
 
 
 @pytest.fixture(autouse=True)

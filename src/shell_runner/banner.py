@@ -582,20 +582,25 @@ class UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, socket_path: str, timeout: float) -> None:
         super().__init__(decide_path.DECIDE_HOST, timeout=timeout)
         self.socket_path = socket_path
+        # The call's absolute deadline on `clock`; post_json_uds replaces both with its own.
+        # Lazy connect must not restart the budget from a stale relative timeout.
+        self.clock: Clock = time.monotonic
+        self.deadline = self.clock() + timeout
+
+    def _left(self) -> float:
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise OSError("timed out")
+        return left
 
     def connect(self) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        started = time.monotonic()
         try:
-            sock.settimeout(self.timeout)
+            sock.settimeout(self._left())
             sock.connect(self.socket_path)
-            # never send a decision to an impostor; the check shares this call's budget
-            left = float(self.timeout or 0) - (time.monotonic() - started)
-            if left <= 0:
-                raise OSError("timed out")
-            peer_auth.verify_server_peer(sock, timeout=left)
-            if time.monotonic() - started >= float(self.timeout or 0):
-                raise OSError("timed out")  # verified too late: send nothing
+            # never send a decision to an impostor; the check shares this call's deadline
+            peer_auth.verify_server_peer(sock, timeout=self._left())
+            sock.settimeout(self._left())  # what remains bounds the send and the reads
         except BaseException:
             sock.close()
             raise
@@ -631,9 +636,11 @@ def post_json_uds(
         raise ValueError("request too large")
     deadline = clock() + timeout
     conn = connect(socket_path, _remaining(deadline, clock))
+    if isinstance(conn, UnixHTTPConnection):
+        conn.clock, conn.deadline = clock, deadline
     try:
-        # request() connects lazily; connect() verifies the server within the remaining
-        # budget and raises past it, so nothing is sent after the deadline.
+        # request() connects lazily; connect() checks the absolute deadline before each
+        # blocking step and raises past it, so nothing is sent after the deadline.
         conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
         response = conn.getresponse()
         try:

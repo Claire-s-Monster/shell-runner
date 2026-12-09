@@ -273,9 +273,12 @@ Other residual or deferred points:
   shows the prompt id and executor id. So `shell_wait(prompt_id)` and the `approve_token`
   run also require the `wait_secret` that only the `shell_execute` call that *created* the
   prompt gets back (`prompt.wait_secret`; a re-attached call gets none; only its sha256 is
-  stored). Another agent that knows the prompt id, agent_id, command and cwd cannot read or
-  spend the token. Not covered: the token-less re-issue of the identical command by
-  `(command, cwd, agent_id)` after `approve_once`, which is the documented flow.
+  stored). The token-less re-issue of the identical command after `approve_once` must carry
+  it too (`wait_secret` on `shell_execute`). Another agent that knows the prompt id,
+  agent_id, command and cwd can neither read nor spend the token or the grant; a missing or
+  wrong secret is refused like an unknown token and leaves the grant unspent. The flow: the
+  creating call keeps `prompt.wait_secret` and passes it on every re-issue that should run
+  the approved command.
 - Pre-#183 reusable rules (`approve_template`, `approve_verb`, `approve_script`) recorded a
   self-asserted approver and stay in force; review them in the audit (`shell_audit
   mode=decisions`) and revoke what you do not recognise. Unspent one-run approvals

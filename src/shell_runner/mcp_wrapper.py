@@ -22,7 +22,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "For T3/T4 commands, returns prompt_required with a prompt (id, next_steps): a "
             "human reviews the command in the desktop banner. Pass approval_wait_s=15 and keep "
             "re-issuing the identical call (it re-attaches to the same prompt) until "
-            "prompt.state is 'approved' (then re-issue once more to run it), 'denied' or "
+            "prompt.state is 'approved' (then re-issue once more, with wait_secret set to the "
+            "prompt.wait_secret the call that created the prompt returned, to run it), "
+            "'denied' or "
             "'expired'. Stop on 'denied' (the exact command is then banned for every agent "
             "until the user lifts it); on 'expired' re-issue the identical call (same command, "
             "cwd, agent_id and detach, no approve_token) to open a fresh prompt. "
@@ -79,8 +81,9 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "wait_secret": {
                     "type": ["string", "null"],
                     "description": (
-                        "With approve_token: the prompt.wait_secret the call that created the "
-                        "prompt returned; the token is refused without it"
+                        "The prompt.wait_secret the call that created the prompt returned; "
+                        "required with approve_token and on the token-less re-issue that runs "
+                        "an approved prompt (an approval is refused without it)"
                     ),
                 },
                 "output_mode": {

@@ -35,8 +35,9 @@ class ExecuteRequest(BaseModel):
     wait_secret: str | None = Field(
         default=None,
         description=(
-            "With approve_token: the prompt.wait_secret the shell_execute call that created "
-            "the prompt returned. Required; a token is useless without it (#183)."
+            "The prompt.wait_secret the shell_execute call that created the prompt returned. "
+            "Required with approve_token, and on the token-less re-issue that runs an approved "
+            "prompt: an approval is useless without it (#183)."
         ),
     )
     output_mode: Literal["inline", "file", "summarize"] = "inline"

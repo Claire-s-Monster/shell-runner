@@ -7,12 +7,13 @@ creating shell_execute call received. Marked real_wait_secret: no test seam.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 import shell_runner.server as srv
-from shell_runner.models import ShellWaitRequest
+from shell_runner.models import ExecuteResponse, ShellWaitRequest
 from shell_runner.persistence import Persistence, secret_sha
 from shell_runner.server import app, shell_wait_route
 
@@ -26,11 +27,13 @@ def _fresh_db(fresh_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("shell_runner.server.db", Persistence(db_path=fresh_db))
 
 
-def _approved_prompt(cwd: str, *, secret: str | None = SECRET) -> tuple[str, str]:
+def _approved_prompt(
+    cwd: str, *, secret: str | None = SECRET, command: str = "echo approved"
+) -> tuple[str, str]:
     pid = srv.db.create_pending_prompt(
         agent_id="victim",
         cwd=cwd,
-        raw_cmd="echo approved",
+        raw_cmd=command,
         normalized_template="echo <word>",
         command_tier=4,
         matched_rule_category=None,
@@ -82,6 +85,44 @@ def test_the_token_run_needs_the_secret_and_a_wrong_one_does_not_burn_it(tmp_pat
     good = client.post("/execute", json={**body, "wait_secret": SECRET})
     assert good.status_code == 200
     assert good.json()["decision"] == "executed"
+
+
+def test_the_tokenless_reissue_needs_the_secret_and_a_wrong_one_leaves_the_grant_unspent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[str] = []
+
+    async def fake_run(req: Any, *_a: Any, **_kw: Any) -> ExecuteResponse:
+        ran.append(req.command)
+        return ExecuteResponse(
+            decision="executed",
+            tier=4,
+            matched_rule=None,
+            exit_code=0,
+            stdout="",
+            stderr="",
+            stdout_full_path=None,
+            stderr_full_path=None,
+            duration_ms=0,
+            telemetry_id="t",
+        )
+
+    monkeypatch.setattr(srv, "_execute_approved_command", fake_run)
+    client = TestClient(app)
+    pid, _token = _approved_prompt(str(tmp_path), command="pip install requests")
+    body = {"command": "pip install requests", "cwd": str(tmp_path), "agent_id": "victim"}
+    for extra in ({}, {"wait_secret": ""}, {"wait_secret": "guess"}):
+        resp = client.post("/execute", json={**body, **extra})
+        assert resp.status_code == 403  # same refusal as an unknown token
+    row = srv.db.get_pending_prompt(pid)
+    assert row is not None
+    assert row["consumed_at"] is None  # the grant was not burned
+    good = client.post("/execute", json={**body, "wait_secret": SECRET})
+    assert good.status_code == 200
+    assert good.json()["decision"] == "executed"
+    assert ran == ["pip install requests"]  # only the creator's re-issue ran it, once
+    again = client.post("/execute", json={**body, "wait_secret": SECRET})
+    assert again.json()["decision"] == "prompt_required"  # single use
 
 
 def test_execute_hands_the_secret_only_to_the_creating_call(tmp_path: Path) -> None:

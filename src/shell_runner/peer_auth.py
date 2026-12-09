@@ -338,8 +338,24 @@ _SERVER_MARKER = "shell_runner.server:app"
 
 def _is_server(proc_root: Path, pid: int) -> bool:
     """Whether ``pid`` runs the shell-runner ASGI server (uvicorn shell_runner.server:app)."""
-    argv = (proc_root / str(pid) / "cmdline").read_bytes().split(b"\0")
-    return _SERVER_MARKER.encode() in argv
+    argv = [
+        a.decode(errors="replace")
+        for a in (proc_root / str(pid) / "cmdline").read_bytes().split(b"\0")
+        if a
+    ]
+    # `uvicorn APP ...`, `python uvicorn APP ...` (console-script shebang) or
+    # `python -m uvicorn APP ...`: the app is the first non-option argument after uvicorn.
+    # A wrapper such as `pixi run ... uvicorn APP` has another program in argv[0].
+    names = [Path(a).name for a in argv[:3]]
+    if names[:1] == ["uvicorn"]:
+        rest = argv[1:]
+    elif names[:1] and names[0].startswith("python") and names[1:2] == ["uvicorn"]:
+        rest = argv[2:]
+    elif names[:1] and names[0].startswith("python") and argv[1:3] == ["-m", "uvicorn"]:
+        rest = argv[3:]
+    else:
+        return False
+    return next((a for a in rest if not a.startswith("-")), None) == _SERVER_MARKER
 
 
 def verify_server_peer(
