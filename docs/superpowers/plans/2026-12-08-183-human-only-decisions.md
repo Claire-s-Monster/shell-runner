@@ -17,6 +17,17 @@
 
 The original questions follow for the record.
 
+## Implementation notes (deviations, 2026-12-08)
+
+- The pidfd liveness check polls the pidfd for exit (`select.poll`). The pinned conda Python 3.14 has neither `signal.pidfd_send_signal` nor `os.pidfd_open`.
+- `PeerVerdict.main_pid_confirmed`: `human_approver` refuses an accepted verdict that `confirm_main_pid` has not confirmed, so the MainPID check cannot be skipped.
+- Lifespan tests call `_start_decision_socket` directly. `TestClient`'s lifespan thread cannot install the SIGHUP handler, and no existing test enters it.
+- The banner's urllib TCP approve client (`post_json`, `approve_url`, `extra_path_dirs_url`) was removed, not kept unused. `banner.approve`/`trust_dirs` take a request path, and `send` defaults to the configured socket.
+- The UI page shows the server's 403 detail (`decision_error_detail`).
+- The README edits (planned under Task 18 step 1) were made with Task 17. Task 18 is now only the manual live smoke test.
+- Task 16 (`ProtectControlGroups=yes`) was skipped. The MainPID check already closes the cgroup-migration hole. A read-only cgroupfs for the server and every job unit could break rootless container/build tooling that agents run. It is also untestable here and needs a live check of the user manager under `PrivateUsers=yes`.
+- The T0 rule set also covers `systemctl edit`/drop-in writes, `ln`/`cp`/`mv` of the socket, short IPv4 forms (`127.1`, decimal/hex), `lwp-request`/`POST` and `Upgrade: websocket` to 8511.
+
 ## Open questions (resolved above)
 
 1. **Revokes have no human client in PR1.** After this PR, `/deny_bans/revoke`, `/script_approvals/revoke` and `/extra_path_dirs/revoke` work only from the banner or UI units, and neither has a revoke screen. Until PR2 adds UI pages, the only way to lift a ban is for a human to run `systemd-run --user --unit=shell-runner-ui.service --wait curl --unix-socket …` while the UI unit is stopped. That is exactly the path the T0 rule blocks for agents. Accept this as the documented PR1 admin path, or add a `Revoke` page to the UI in PR1?

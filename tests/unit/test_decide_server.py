@@ -277,7 +277,8 @@ async def test_real_identify_rejects_this_test_process(tmp_path: Path) -> None:
         assert status == 200
         data = json.loads(body)
         assert data["approver"] is None
-        assert data["reason"]
+        # the real SO_PEERCRED / SO_PEERPIDFD / cgroup path ran through the transport socket
+        assert "not a decision surface" in data["reason"]
     finally:
         await decide_server.stop(handle)
 
