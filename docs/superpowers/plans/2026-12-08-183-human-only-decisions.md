@@ -8,7 +8,16 @@
 
 ---
 
-## Open questions (decide before Task 4)
+## Decisions (user, 2026-12-08)
+
+1. **Revoke gap: accepted.** PR1 ships with no human revoke screen, and PR2 follows right after it. The README documents the interim gap and its manual workaround: stop `shell-runner-ui.service`, then from a human terminal run `systemd-run --user --unit=shell-runner-ui.service --wait --pipe curl --unix-socket "$XDG_RUNTIME_DIR/shell-runner/decide.sock" -X POST http://decide/<route> -H 'Content-Type: application/json' -d '<json>'`. The curl process is that transient unit's MainPID, so it passes the check.
+2. **MainPID check: kept.** Only the MainPID of an allowlisted unit may decide.
+3. **T0 scope:** POSTs (and other writes) to `127.0.0.1`/`localhost` port 4111 made with curl, wget, httpie or similar tools; websocket clients (websocat, wscat and similar) aimed at the Streamlit port 8511. Read-only GETs to 4111 stay allowed (T3 through `<unsafe_url>`, as today).
+4. **The `development/` checkout being agent-editable is an accepted residual risk**, documented in the README.
+
+The original questions follow for the record.
+
+## Open questions (resolved above)
 
 1. **Revokes have no human client in PR1.** After this PR, `/deny_bans/revoke`, `/script_approvals/revoke` and `/extra_path_dirs/revoke` work only from the banner or UI units, and neither has a revoke screen. Until PR2 adds UI pages, the only way to lift a ban is for a human to run `systemd-run --user --unit=shell-runner-ui.service --wait curl --unix-socket …` while the UI unit is stopped. That is exactly the path the T0 rule blocks for agents. Accept this as the documented PR1 admin path, or add a `Revoke` page to the UI in PR1?
 2. **MainPID check (addition to the approved design).** A cgroup-unit check alone can be bypassed: a same-uid process can write its PID into `…/shell-runner-banner.service/cgroup.procs`, because the user owns the delegated `user@<uid>.service` subtree. Children of the banner, such as `xdg-open` and a browser it launches, also sit in that cgroup. The plan therefore also requires `peer pid == MainPID` of the matched unit, read with `systemctl --user show -p MainPID --value <unit>`. This needs the UI's `ExecStart` in PR2 to `exec` Streamlit directly, not through a `pixi run` parent. Agree?
