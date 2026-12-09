@@ -2066,9 +2066,11 @@ class Persistence:
         Used when a detach cap recheck refuses after the approval was consumed (default:
         only a consumed detach prompt is touched), and, with ``detach_only=False``, when
         the execution-time classify recheck times out, or when the pre-spawn deny-ban guard
-        refuses the command or its ban lookup fails (issue #181: a ban never burns a one-shot
-        grant, which stays usable if the ban is later lifted). Returns whether a row changed.
-        Expiry still applies, so this never extends an approval's lifetime.
+        refuses the command or its ban lookup fails (issue #181: a ban does not burn a one-shot
+        grant, which stays usable if the ban is later lifted). Best effort: if this UPDATE
+        itself fails, the caller logs it and the grant stays consumed (burned) (#184).
+        Returns whether a row changed. Expiry still applies, so this never extends an
+        approval's lifetime.
         """
         with self._write_conn() as conn:
             cur = conn.execute(
