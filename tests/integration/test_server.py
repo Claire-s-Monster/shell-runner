@@ -247,12 +247,16 @@ def test_approve_pending_deny_returns_no_token(client: TestClient, fresh_db: Pat
 
 
 # ---------------------------------------------------------------------------
-# /approve_pending approver-identity guard (issue #29, Layer-1)
+# /approve_pending approver identity (issue #29; human-only since #183)
 # ---------------------------------------------------------------------------
 
 
-def test_approve_pending_self_approval_rejected(client: TestClient, fresh_db: Path) -> None:
-    """approver_agent_id equal to the prompt's executing agent_id -> 403."""
+@pytest.mark.real_peer_auth
+@pytest.mark.parametrize("claim", ["test-agent", "focused-shell-runner", "primary", None])
+def test_approve_pending_over_tcp_refuses_every_claim(
+    client: TestClient, fresh_db: Path, claim: str | None
+) -> None:
+    """Without the decision socket's peer verdict no self-asserted identity decides."""
     import shell_runner.server as srv
 
     db_inst: Persistence = srv.db
@@ -268,42 +272,10 @@ def test_approve_pending_self_approval_rejected(client: TestClient, fresh_db: Pa
 
     resp = client.post(
         "/approve_pending",
-        json={
-            "prompt_id": pid,
-            "decision": "approve_once",
-            "approver_agent_id": "test-agent",
-        },
+        json={"prompt_id": pid, "decision": "approve_once", "approver_agent_id": claim},
     )
     assert resp.status_code == 403
-    assert "self-approval" in resp.json()["detail"]
-
-
-def test_approve_pending_non_deny_approver_rejected(client: TestClient, fresh_db: Path) -> None:
-    """approver_agent_id without DENY capability -> 403."""
-    import shell_runner.server as srv
-
-    db_inst: Persistence = srv.db
-    pid = db_inst.create_pending_prompt(
-        agent_id="test-agent",
-        cwd="/tmp",
-        raw_cmd="pip install x",
-        normalized_template="pip install <pkg>",
-        command_tier=4,
-        matched_rule_category="package",
-        decision_path=["T4 match"],
-    )
-
-    resp = client.post(
-        "/approve_pending",
-        json={
-            "prompt_id": pid,
-            "decision": "approve_once",
-            # Distinct from the executor, but not a DENY-cap identity.
-            "approver_agent_id": "focused-shell-runner",
-        },
-    )
-    assert resp.status_code == 403
-    assert "approval capability" in resp.json()["detail"]
+    assert resp.json()["detail"].startswith("human-only")
 
 
 def test_approve_pending_primary_approver_succeeds(client: TestClient, fresh_db: Path) -> None:
@@ -335,14 +307,8 @@ def test_approve_pending_primary_approver_succeeds(client: TestClient, fresh_db:
     assert data["approve_token"] is not None
 
 
-def test_approve_pending_omitted_approver_is_rejected(client: TestClient, fresh_db: Path) -> None:
-    """approver_agent_id omitted -> 403 (issue #36).
-
-    This test previously asserted the omitted path SUCCEEDED; #36 made that
-    path 403 because it skipped the self-approval and capability checks
-    entirely, making omission strictly more permissive than supplying an
-    identity.
-    """
+def test_approve_pending_omitted_approver_is_fine(client: TestClient, fresh_db: Path) -> None:
+    """approver_agent_id omitted -> decided as the authenticated surface (#183)."""
     import shell_runner.server as srv
 
     db_inst: Persistence = srv.db
@@ -360,9 +326,7 @@ def test_approve_pending_omitted_approver_is_rejected(client: TestClient, fresh_
         "/approve_pending",
         json={"prompt_id": pid, "decision": "approve_once"},
     )
-    assert resp.status_code == 403
-    assert "approver_agent_id" in resp.json()["detail"]
-    assert "required" in resp.json()["detail"]
+    assert resp.status_code == 200, resp.text
 
 
 # ---------------------------------------------------------------------------

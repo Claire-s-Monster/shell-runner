@@ -170,11 +170,14 @@ def test_a_symlink_into_the_cwd_is_judged_by_its_realpath(
     assert _add(client, str(link), prompt_id=prompt["id"]).status_code == 400
 
 
-@pytest.mark.parametrize("approver", [None, "", "focused-code-modifier"])
-def test_a_non_primary_approver_is_rejected(
+@pytest.mark.real_peer_auth
+@pytest.mark.parametrize("approver", [None, "", "focused-code-modifier", PRIMARY])
+def test_no_claim_trusts_a_dir_without_a_human_peer(
     client: TestClient, helpers: Path, approver: str | None
 ) -> None:
-    assert _add(client, str(helpers), approver=approver).status_code == 403
+    resp = _add(client, str(helpers), approver=approver)
+    assert resp.status_code == 403
+    assert resp.json()["detail"].startswith("human-only")
     assert srv.db.list_extra_path_dirs() == []
 
 
@@ -347,7 +350,7 @@ def test_add_list_revoke_roundtrip(client: TestClient, helpers: Path) -> None:
     body = resp.json()
     assert body["added"] is True
     assert body["dir"]["path"] == os.path.realpath(helpers)
-    assert (body["dir"]["added_by"], body["dir"]["reason"]) == (PRIMARY, "my tools")
+    assert (body["dir"]["added_by"], body["dir"]["reason"]) == ("banner", "my tools")
     dir_id = body["dir"]["id"]
 
     listed = client.get("/extra_path_dirs").json()["dirs"]
@@ -358,7 +361,7 @@ def test_add_list_revoke_roundtrip(client: TestClient, helpers: Path) -> None:
         "/extra_path_dirs/revoke", json={"id": dir_id, "approver_agent_id": PRIMARY}
     )
     assert revoked.status_code == 200
-    assert revoked.json()["dir"]["revoked_by"] == PRIMARY
+    assert revoked.json()["dir"]["revoked_by"] == "banner"
     assert srv.db.rule_epoch() == epoch + 1
     assert client.get("/extra_path_dirs").json()["dirs"] == []
     everything = client.get("/extra_path_dirs", params={"include_revoked": True}).json()["dirs"]
@@ -370,11 +373,12 @@ def test_add_list_revoke_roundtrip(client: TestClient, helpers: Path) -> None:
     assert again.status_code == 404
 
 
-def test_revoke_needs_a_primary_approver(client: TestClient, helpers: Path) -> None:
-    dir_id = _add(client, str(helpers)).json()["dir"]["id"]
-    for approver in (None, AGENT):
+@pytest.mark.real_peer_auth
+def test_revoke_needs_a_human_peer(client: TestClient, helpers: Path) -> None:
+    row, _ = srv.db.add_extra_path_dir(os.path.realpath(helpers), added_by="banner")
+    for approver in (None, AGENT, PRIMARY):
         resp = client.post(
-            "/extra_path_dirs/revoke", json={"id": dir_id, "approver_agent_id": approver}
+            "/extra_path_dirs/revoke", json={"id": row["id"], "approver_agent_id": approver}
         )
         assert resp.status_code == 403
     assert len(srv.db.list_extra_path_dirs()) == 1
@@ -595,14 +599,14 @@ def test_there_is_no_mcp_tool_to_add_a_trusted_dir(client: TestClient, helpers: 
     assert srv.db.list_extra_path_dirs() == []
 
 
-def test_the_mcp_tools_list_and_revoke(client: TestClient, helpers: Path) -> None:
+def test_the_mcp_tools_list_but_revoke_refuses(client: TestClient, helpers: Path) -> None:
     added = _add(client, str(helpers)).json()
     listed = _tool(client, "shell_list_extra_path_dirs", {})
     assert [d["path"] for d in listed["dirs"]] == [os.path.realpath(helpers)]
-    revoked = _tool(
+    refused = _tool(
         client,
         "shell_revoke_extra_path_dir",
         {"id": added["dir"]["id"], "approver_agent_id": PRIMARY},
     )
-    assert revoked["revoked"] is True
-    assert _tool(client, "shell_list_extra_path_dirs", {})["dirs"] == []
+    assert refused["human_only"] is True  # agents cannot revoke (#183)
+    assert len(_tool(client, "shell_list_extra_path_dirs", {})["dirs"]) == 1

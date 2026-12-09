@@ -4,19 +4,22 @@ Routes:
     POST /execute         — classify + execute or create pending prompt
     POST /classify        — dry-run classification only
     POST /observe         — record an externally-executed command for T3 promotion review
-    POST /approve_pending — approve or deny a pending prompt
+    POST /approve_pending — approve or deny a pending prompt (human-only*)
     POST /pending         — read-only inspection of pending prompts
     POST /audit           — read-only audit query over shell_calls (rows or per-agent summary)
     POST /script_approvals        — list approve_script rules (issue #153)
-    POST /script_approvals/revoke — revoke one approve_script rule (issue #153)
+    POST /script_approvals/revoke — revoke one approve_script rule (issue #153; human-only*)
     POST /deny_bans               — list permanent deny bans (issue #181; HTTP only)
-    POST /deny_bans/revoke        — lift one deny ban (issue #181; HTTP only)
-    POST /extra_path_dirs         — trust a PATH dir for approve_script pinning (issue #157)
+    POST /deny_bans/revoke        — lift one deny ban (issue #181; human-only*)
+    POST /extra_path_dirs         — trust a PATH dir for approve_script pinning (#157; human-only*)
     GET  /extra_path_dirs         — list the trusted PATH dirs
-    POST /extra_path_dirs/revoke  — revoke a trusted PATH dir
+    POST /extra_path_dirs/revoke  — revoke a trusted PATH dir (human-only*)
     GET  /health          — service health stats
     POST /mcp             — MCP JSON-RPC 2.0 endpoint (Claude Code "type": "http" transport)
     GET  /mcp             — SSE keepalive stream for MCP server-push notifications
+
+* human-only (#183): decided only over the decision unix socket by the banner/ui units
+  (peer_auth, decide_server); on TCP these routes answer 403.
 """
 
 from __future__ import annotations
@@ -60,7 +63,7 @@ from .classifier import (
     ClassificationResult,
     _cap_permissiveness,
     denial_reason,
-    is_primary_identity,
+    is_reserved_primary_id,
 )
 from .executor import (
     OUTPUT_TAIL_BYTES,
@@ -692,7 +695,9 @@ def _gc_script_store() -> None:
 script_store.set_idle_hook(_gc_script_store)
 
 
-async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> ScriptApprovalRule:
+async def _script_approval_rule(
+    req: ApproveRequest, prompt: dict | None, approver: str
+) -> ScriptApprovalRule:
     """Validate an approve_script decision and build its rule (issue #153).
 
     Never downgrades: anything that cannot be script-approved is refused (400) with the
@@ -750,7 +755,7 @@ async def _script_approval_rule(req: ApproveRequest, prompt: dict | None) -> Scr
     return ScriptApprovalRule(
         pin.sha256,
         pin.paths_json,
-        req.approver_agent_id,
+        approver,
         prior_decision=prompt.get("approve_decision"),
         check_prior=True,
     )
@@ -1204,7 +1209,8 @@ async def _reprompt_script_changed(
                 else (
                     "the script this command runs changed (or is missing/unreadable) since it "
                     "was approved; the earlier approval is consumed and the command was NOT "
-                    "executed. Review the script and approve again via shell_approve_pending"
+                    "executed. A human must review the script and approve again in the "
+                    "desktop banner or web UI"
                 )
             ),
             next_steps=_prompt_next_steps(
@@ -2426,8 +2432,8 @@ async def _execute_classified(
         )
     why = (
         f"command tier={cls.command_tier.name} after agent_cap={cls.agent_cap.name}"
-        f" → {cls.tier.name}; requires approval via shell_approve_pending from a primary"
-        " session (approver identity is self-reported, not a human check — see issue #29)"
+        f" → {cls.tier.name}; requires a human decision in the desktop banner or web UI"
+        " (agents cannot approve, #183)"
     )
     if prompt_row.get("script_sha256") == script_pin.UNPINNABLE:
         why += _UNPINNABLE_ONCE_WHY
@@ -2652,70 +2658,49 @@ def _stored_dirs(raw: str | None) -> list[str] | None:
     return None
 
 
+def _human_approver_or_403(request: Request) -> str:
+    """The authenticated human decision surface behind *request* (#183), else a 403.
+
+    Only the decision socket injects a peer verdict (decide_server); TCP callers have none.
+    The body's approver_agent_id is never consulted.
+    """
+    try:
+        return peer_auth.human_approver(request.scope)
+    except peer_auth.HumanOnlyError as exc:
+        raise HTTPException(status_code=403, detail=exc.detail) from None
+
+
+def _refuse_self_approval(approver: str, executor_agent_id: str | None) -> None:
+    """Defense in depth: a prompt raised under the approver's own id, or under any reserved
+    (primary or human-surface) id, is never decided. Reserved ids cannot execute, so this
+    is unreachable unless that invariant breaks."""
+    if executor_agent_id is None:
+        return
+    if executor_agent_id == approver or is_reserved_primary_id(executor_agent_id):
+        raise HTTPException(
+            status_code=403,
+            detail="self-approval not allowed: the prompt's agent is a reserved approver id",
+        )
+
+
 @app.post(
     "/approve_pending",
     response_model=ApproveResponse,
     responses={
-        403: {"description": "Approver identity rejected (e.g. approving own command)"},
+        403: {"description": "Not an authenticated human decision surface (#183)"},
         404: {"description": "Prompt not found"},
         409: {"description": "Prompt already consumed or expired; only deny is accepted"},
     },
 )
-async def approve_route(req: ApproveRequest) -> ApproveResponse:
-    # Fetch the pending prompt (if any) before applying the decision, so the
-    # approver-identity guard below can inspect the executing agent's id.
+async def approve_route(request: Request, req: ApproveRequest) -> ApproveResponse:
+    # Human-only (#183): the approver is the decision surface the kernel vouched for on the
+    # decision socket (banner/ui); the body's approver_agent_id is ignored. On TCP (and for
+    # MCP, which never reaches here) this is a 403 before anything is read or written.
+    approver = _human_approver_or_403(request)
     prompt_for_guard = db.get_pending_prompt(req.prompt_id)
     if prompt_for_guard is None and req.decision != "deny":
         raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
-
-    # --- Layer-1 defense-in-depth approver guard (issue #29) ---------------
-    # NOTE: agent_id / approver_agent_id are self-asserted by the caller, not
-    # cryptographically authenticated. This is a MITIGATION, not a hard
-    # security boundary — it raises the bar against accidental or careless
-    # self-approval, but a malicious caller can still lie about its identity.
-    # Full authenticated-identity enforcement is tracked in issue #29.
-    #
-    # approver_agent_id is now REQUIRED (issue #36): omitting it used to only
-    # log a warning and skip the self-approval and capability checks below
-    # entirely, making the omitted path strictly more permissive than
-    # supplying one.
-    if not req.approver_agent_id:
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "approver_agent_id is required: supply the primary session's identity "
-                "(e.g. 'primary' or 'primary-session-<id>'). Approving without an "
-                "approver identity is no longer permitted — the omitted path previously "
-                "skipped the self-approval and capability checks entirely, making it "
-                "strictly more permissive than supplying one (issue #36)."
-            ),
-        )
-
-    executor_agent_id = prompt_for_guard["agent_id"] if prompt_for_guard else None
-    if req.approver_agent_id == executor_agent_id:
-        raise HTTPException(
-            status_code=403,
-            detail="self-approval not allowed: approver must differ from the executing agent",
-        )
-    # Defense in depth: unreachable in normal operation because primary
-    # identities now carry a DENY execute cap and cannot create prompts at
-    # all — it exists so the guard does not depend on that invariant holding.
-    if is_primary_identity(req.approver_agent_id) and is_primary_identity(executor_agent_id):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "self-approval not allowed: a primary identity may not approve a prompt "
-                "created by another primary identity"
-            ),
-        )
-    if not is_primary_identity(req.approver_agent_id):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "approver lacks approval capability "
-                "(a DENY-capability/primary identity is required)"
-            ),
-        )
+    _refuse_self_approval(approver, prompt_for_guard["agent_id"] if prompt_for_guard else None)
 
     # issue #95: a script whose content cannot be bound gets no reusable or script approval.
     # approve_once (and deny) never depends on pinnability (issue #177): the one run it
@@ -2729,7 +2714,7 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
 
     # issue #153: approve_script is validated up front and never downgraded.
     script_rule = (
-        await _script_approval_rule(req, prompt_for_guard)
+        await _script_approval_rule(req, prompt_for_guard, approver)
         if req.decision == "approve_script"
         else None
     )
@@ -2804,7 +2789,7 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
             key=prompt["normalized_template"],
             agent_id=agent_scope,
             approved_tier=promoted_tier,
-            approved_by=req.approver_agent_id,
+            approved_by=approver,
         )
         promoted_tier_out = promoted_tier
 
@@ -2827,13 +2812,13 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
             key=verb,
             agent_id=prompt["agent_id"],
             approved_tier=promoted_tier,
-            approved_by=req.approver_agent_id,
+            approved_by=approver,
             cwd_prefix=cwd_prefix,
         )
         promoted_tier_out = promoted_tier
 
     # One transaction: decision + rule creation (approve) or rule revocation
-    # (deny) -- issue #94. approver_agent_id is self-asserted (issue #29).
+    # (deny) -- issue #94. The approver is the authenticated human surface (#183).
     # A downgrade stores the decision that was actually granted (issue #96).
     effective_decision = "approve_once" if guarded_note is not None else req.decision
     try:
@@ -2842,7 +2827,7 @@ async def approve_route(req: ApproveRequest) -> ApproveResponse:
                 db.decide_prompt,
                 prompt_id=req.prompt_id,
                 decision=effective_decision,
-                approver_agent_id=req.approver_agent_id,
+                approver_agent_id=approver,
                 rule=rule,
                 reason=req.reason,
                 requested_decision=req.decision,
@@ -2984,30 +2969,23 @@ async def list_script_approvals_route(body: ScriptApprovalsRequest) -> ScriptApp
     "/script_approvals/revoke",
     response_model=RevokeScriptApprovalResponse,
     responses={
-        403: {"description": "Approver identity rejected"},
+        403: {"description": "Not an authenticated human decision surface (#183)"},
         404: {"description": "No active script approval with this id"},
     },
 )
 async def revoke_script_approval_route(
+    request: Request,
     req: RevokeScriptApprovalRequest,
 ) -> RevokeScriptApprovalResponse:
     """Revoke one approve_script rule (issue #153); recorded in rule_revocations.
 
-    Same approver requirement as shell_approve_pending: a (self-asserted, issue #29)
-    primary identity.
+    Human-only (#183): decision socket, banner/ui peer; the body's approver is ignored.
     """
-    if not req.approver_agent_id or not is_primary_identity(req.approver_agent_id):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "approver_agent_id is required and must be a primary identity "
-                "(e.g. 'primary' or 'primary-session-<id>')"
-            ),
-        )
+    approver = _human_approver_or_403(request)
     row = await asyncio.to_thread(
         db.revoke_script_approval,
         req.id,
-        approver_agent_id=req.approver_agent_id,
+        approver_agent_id=approver,
         reason=req.reason,
     )
     if row is None:
@@ -3028,21 +3006,16 @@ async def list_deny_bans_route(body: DenyBansRequest) -> DenyBansResponse:
     response_model=RevokeDenyBanResponse,
     responses={
         400: {"description": "Neither command_key nor command given"},
-        403: {"description": "Approver identity rejected"},
+        403: {"description": "Not an authenticated human decision surface (#183)"},
         404: {"description": "No ban for this command"},
     },
 )
-async def revoke_deny_ban_route(req: RevokeDenyBanRequest) -> RevokeDenyBanResponse:
-    """Lift one deny ban (issue #181). HTTP only: deliberately not an MCP tool, so an agent
-    cannot lift its own ban. Same approver requirement as /script_approvals/revoke."""
-    if not req.approver_agent_id or not is_primary_identity(req.approver_agent_id):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "approver_agent_id is required and must be a primary identity "
-                "(e.g. 'primary' or 'primary-session-<id>')"
-            ),
-        )
+async def revoke_deny_ban_route(
+    request: Request, req: RevokeDenyBanRequest
+) -> RevokeDenyBanResponse:
+    """Lift one deny ban (issue #181). Human-only (#183): decision socket only, never an MCP
+    tool, so an agent cannot lift its own ban."""
+    approver = _human_approver_or_403(request)
     if req.command_key:
         key = req.command_key
     elif req.command:
@@ -3052,23 +3025,11 @@ async def revoke_deny_ban_route(req: RevokeDenyBanRequest) -> RevokeDenyBanRespo
     row = await asyncio.to_thread(db.revoke_deny_ban, key)
     if row is None:
         raise HTTPException(status_code=404, detail=f"no deny ban with command_key {key}")
-    logger.info("deny ban %s lifted by %s", key, req.approver_agent_id)
+    logger.info("deny ban %s lifted by %s", key, approver)
     return RevokeDenyBanResponse(revoked=True, ban=DenyBanInfo(**row))
 
 
 # --- trusted PATH dirs (issue #157) -----------------------------------------------------
-
-
-def _require_primary_approver(approver_agent_id: str | None) -> str:
-    if not approver_agent_id or not is_primary_identity(approver_agent_id):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "approver_agent_id is required and must be a primary identity "
-                "(e.g. 'primary' or 'primary-session-<id>')"
-            ),
-        )
-    return approver_agent_id
 
 
 def _dir_stat(path: Path) -> os.stat_result:
@@ -3157,29 +3118,25 @@ async def _refresh_prompt_path_state(prompt: dict) -> None:
     response_model=AddExtraPathDirResponse,
     responses={
         400: {"description": "The dir cannot be trusted"},
-        403: {"description": "Approver identity rejected"},
+        403: {"description": "Not an authenticated human decision surface (#183)"},
         404: {"description": "Prompt not found"},
     },
 )
-async def add_extra_path_dir_route(req: AddExtraPathDirRequest) -> AddExtraPathDirResponse:
+async def add_extra_path_dir_route(
+    request: Request, req: AddExtraPathDirRequest
+) -> AddExtraPathDirResponse:
     """Trust a PATH dir: executables found there are pinned for approve_script (issue #157).
 
-    Primary session only (self-asserted identity, issue #29); with prompt_id the prompt's
-    pin and untrusted_path_dirs are refreshed so the Script action can be offered.
+    Human-only (#183): decision socket, banner/ui peer. With prompt_id the prompt's pin and
+    untrusted_path_dirs are refreshed so the Script action can be offered.
     """
-    approver = _require_primary_approver(req.approver_agent_id)
+    approver = _human_approver_or_403(request)
     prompt = None
     if req.prompt_id is not None:
         prompt = await asyncio.to_thread(db.get_pending_prompt, req.prompt_id)
         if prompt is None:
             raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
-        if approver == prompt["agent_id"] or is_primary_identity(prompt["agent_id"]):
-            # the same checks as /approve_pending: a different primary alias (`primary` vs
-            # `primary-session-1`) of the prompt's own agent is still self-approval
-            raise HTTPException(
-                status_code=403,
-                detail="self-approval not allowed: approver must differ from the executing agent",
-            )
+        _refuse_self_approval(approver, prompt["agent_id"])  # the /approve_pending checks
     real = await asyncio.to_thread(_validate_extra_dir, req.path, prompt["cwd"] if prompt else None)
     row: dict | None = None
     note: str | None = None
@@ -3226,13 +3183,16 @@ async def list_extra_path_dirs_route(include_revoked: bool = False) -> ExtraPath
     "/extra_path_dirs/revoke",
     response_model=RevokeExtraPathDirResponse,
     responses={
-        403: {"description": "Approver identity rejected"},
+        403: {"description": "Not an authenticated human decision surface (#183)"},
         404: {"description": "No active trusted PATH dir with this id"},
     },
 )
-async def revoke_extra_path_dir_route(req: RevokeExtraPathDirRequest) -> RevokeExtraPathDirResponse:
-    """Revoke a trusted PATH dir (issue #157): a PATH holding it is refused again."""
-    approver = _require_primary_approver(req.approver_agent_id)
+async def revoke_extra_path_dir_route(
+    request: Request, req: RevokeExtraPathDirRequest
+) -> RevokeExtraPathDirResponse:
+    """Revoke a trusted PATH dir (issue #157): a PATH holding it is refused again.
+    Human-only (#183)."""
+    approver = _human_approver_or_403(request)
     row = await asyncio.to_thread(
         db.revoke_extra_path_dir, req.id, revoked_by=approver, reason=req.reason
     )
@@ -3460,9 +3420,7 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
         "Re-issue the identical call (same command, cwd, agent_id, detach) with "
         "approval_wait_s=15 to keep waiting; it re-attaches to prompt {id}. Keep re-issuing "
         "it until state is 'approved' (then re-issue once more to run it), 'denied' or "
-        "'expired'; stop on 'denied'; on 'expired' re-issue to open a fresh prompt. "
-        + _SILENT_WAIT
-        + " A primary session may instead approve it via shell_approve_pending."
+        "'expired'; stop on 'denied'; on 'expired' re-issue to open a fresh prompt. " + _SILENT_WAIT
     ),
 }
 _DENIED_NO_BAN_STEPS = (
@@ -3490,10 +3448,10 @@ def _prompt_next_steps(
         "'expired'; stop on 'denied' (the command is banned); on 'expired' re-issue the "
         "identical call (no approve_token) to open a fresh prompt. If slots_busy is true, "
         "wait retry_after_s seconds before re-issuing. "
-        f"{_SILENT_WAIT} A primary session may instead approve prompt "
-        f"{prompt_id} via shell_approve_pending; then shell_wait(prompt_id='{prompt_id}', "
-        "agent_id='<your agent_id>') returns the approve_token for a re-run with the "
-        "identical command, cwd and agent_id." + detach_rerun
+        f"{_SILENT_WAIT} Only a human can decide (agents cannot approve, #183). Once it is "
+        f"approved, shell_wait(prompt_id='{prompt_id}', agent_id='<your agent_id>') also "
+        "returns the approve_token for a re-run with the identical command, cwd and "
+        "agent_id." + detach_rerun
     )
 
 
@@ -4044,10 +4002,23 @@ async def _mcp_restart_tool(arguments: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+_HUMAN_ONLY_TOOLS = frozenset(
+    {"shell_approve_pending", "shell_revoke_script_approval", "shell_revoke_extra_path_dir"}
+)
+
+
 async def _dispatch_tool_call(request: Request, params: dict[str, Any]) -> dict[str, Any]:
     """Dispatch a tools/call request to the appropriate internal handler."""
     tool_name = params.get("name")
     arguments = params.get("arguments", {})
+
+    if tool_name in _HUMAN_ONLY_TOOLS:
+        # #183: decisions and revokes are made by a human in the banner or web UI. The tools
+        # stay listed (cached tool lists keep working) and always refuse, before any
+        # argument is parsed or anything is read.
+        agent = arguments.get("approver_agent_id") if isinstance(arguments, dict) else None
+        logger.info("refused human-only tool %s (claimed approver %r)", tool_name, agent)
+        return {"error": peer_auth.HUMAN_ONLY_DETAIL, "human_only": True}
 
     if tool_name == "shell_execute":
         try:
@@ -4070,14 +4041,6 @@ async def _dispatch_tool_call(request: Request, params: dict[str, Any]) -> dict[
             logger.exception("Invalid arguments for shell_classify")
             return {"error": "invalid arguments"}
         return (await classify_route(cls_req)).model_dump()
-
-    if tool_name == "shell_approve_pending":
-        try:
-            approve_req = ApproveRequest(**arguments)
-        except Exception:
-            logger.exception("Invalid arguments for shell_approve_pending")
-            return {"error": "invalid arguments"}
-        return (await approve_route(approve_req)).model_dump()
 
     if tool_name == "shell_get_pending":
         try:
@@ -4103,14 +4066,6 @@ async def _dispatch_tool_call(request: Request, params: dict[str, Any]) -> dict[
             return {"error": "invalid arguments"}
         return (await list_script_approvals_route(list_req)).model_dump()
 
-    if tool_name == "shell_revoke_script_approval":
-        try:
-            revoke_req = RevokeScriptApprovalRequest(**arguments)
-        except Exception:
-            logger.exception("Invalid arguments for shell_revoke_script_approval")
-            return {"error": "invalid arguments"}
-        return (await revoke_script_approval_route(revoke_req)).model_dump()
-
     if tool_name == "shell_list_extra_path_dirs":
         try:
             list_dirs_req = ExtraPathDirsRequest(**arguments)
@@ -4118,14 +4073,6 @@ async def _dispatch_tool_call(request: Request, params: dict[str, Any]) -> dict[
             logger.exception("Invalid arguments for shell_list_extra_path_dirs")
             return {"error": "invalid arguments"}
         return (await _list_extra_path_dirs(list_dirs_req.include_revoked)).model_dump()
-
-    if tool_name == "shell_revoke_extra_path_dir":
-        try:
-            revoke_dir_req = RevokeExtraPathDirRequest(**arguments)
-        except Exception:
-            logger.exception("Invalid arguments for shell_revoke_extra_path_dir")
-            return {"error": "invalid arguments"}
-        return (await revoke_extra_path_dir_route(revoke_dir_req)).model_dump()
 
     if tool_name == "shell_health":
         return (await health_route()).model_dump()

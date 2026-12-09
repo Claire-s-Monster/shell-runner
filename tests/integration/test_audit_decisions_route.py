@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import shell_runner.server as srv
+from shell_runner import peer_auth
 from shell_runner.persistence import Persistence
 from shell_runner.server import app
 
@@ -35,15 +36,11 @@ def _prompt(agent_id: str = "agent-a") -> str:
     )
 
 
-def _decide(client: TestClient, pid: str, decision: str, approver: str = "primary") -> Any:
+def _decide(client: TestClient, pid: str, decision: str) -> Any:
+    # the approver is the human surface the _human_peer seam reports (#183)
     return client.post(
         "/approve_pending",
-        json={
-            "prompt_id": pid,
-            "decision": decision,
-            "approver_agent_id": approver,
-            "reason": f"because {decision}",
-        },
+        json={"prompt_id": pid, "decision": decision, "reason": f"because {decision}"},
     )
 
 
@@ -53,10 +50,11 @@ def _audit(client: TestClient, **body: Any) -> dict[str, Any]:
     return resp.json()
 
 
-def test_decisions_mode_via_route(client: TestClient) -> None:
+def test_decisions_mode_via_route(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     pid = _prompt()
-    assert _decide(client, pid, "approve_template").status_code == 200
-    assert _decide(client, pid, "deny", approver="primary-session-bob").status_code == 200
+    assert _decide(client, pid, "approve_template").status_code == 200  # as "banner"
+    monkeypatch.setattr(peer_auth, "human_approver", lambda _scope: "ui")
+    assert _decide(client, pid, "deny").status_code == 200
 
     data = _audit(client, mode="decisions", since="1h", prompt_id=pid)
 
@@ -64,10 +62,10 @@ def test_decisions_mode_via_route(client: TestClient) -> None:
     assert data["count"] == 2
     assert data["truncated"] is False
     assert [r["effective_decision"] for r in data["rows"]] == ["deny", "approve_template"]
-    assert data["rows"][0]["approver_agent_id"] == "primary-session-bob"
+    assert data["rows"][0]["approver_agent_id"] == "ui"
     assert data["rows"][0]["reason"] == "because deny"
     assert data["rows"][0]["previous_decision"] == "approve_template"
-    assert _audit(client, mode="decisions", approver_agent_id="primary")["count"] == 1
+    assert _audit(client, mode="decisions", approver_agent_id="banner")["count"] == 1
     assert _audit(client, mode="decisions", effective_decision="deny")["count"] == 1
     assert _audit(client, mode="decisions", limit=1)["truncated"] is True
     assert _audit(client, mode="summary")["decisions"] == 2

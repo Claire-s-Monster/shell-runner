@@ -19,7 +19,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from shell_runner import executor, rules, script_pin, script_store
+from shell_runner import executor, peer_auth, rules, script_pin, script_store
 from shell_runner import server as srv
 from shell_runner.classifier import ApprovalRuleMatch, classify
 from shell_runner.models import ExecuteRequest, ExecuteResponse
@@ -164,7 +164,7 @@ def test_approve_script_stores_a_global_row_and_runs_once(
     assert json.loads(row["script_paths"]) == {
         str(script.resolve()): script_pin.compute_pin(SCRIPT_CMD, str(tmp_path)).sha256
     }
-    assert row["approved_by"] == "primary"
+    assert row["approved_by"] == "banner"  # the authenticated surface (#183)
     assert row["source_prompt_id"] == prompt["id"]
     assert row["revoked_at"] is None
     assert _rows(db, "template_approvals") == []
@@ -556,7 +556,7 @@ def test_list_shows_the_rows(client: TestClient, calls: list, script: Path, tmp_
     assert info["template"] == approved["approved"]["normalized_template"]
     assert info["paths"] == [str(script.resolve())]
     assert info["sha256"] == pin.sha256[:12]
-    assert info["approved_by"] == "primary"
+    assert info["approved_by"] == "banner"  # the authenticated surface (#183)
     assert info["created_at"]
 
 
@@ -582,7 +582,7 @@ def test_revoke_makes_the_next_run_prompt_and_is_audited(
     [entry] = audit["rows"]
     assert (entry["rule_id"], entry["approver_agent_id"], entry["reason"]) == (
         approval_id,
-        "primary",
+        "banner",
         "done",
     )
     again = client.post(
@@ -591,11 +591,21 @@ def test_revoke_makes_the_next_run_prompt_and_is_audited(
     assert again.status_code == 404
 
 
-@pytest.mark.parametrize("approver", [None, AGENT])
-def test_revoke_needs_a_primary_approver(
-    client: TestClient, db: Persistence, script: Path, tmp_path: Path, approver: str | None
+@pytest.mark.parametrize("approver", [None, AGENT, "primary"])
+def test_revoke_needs_a_human_peer(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    approver: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     approved = _approve_script(client, SCRIPT_CMD, tmp_path)
+
+    def no_peer(_scope: object) -> str:  # TCP: no authenticated peer (#183)
+        raise peer_auth.HumanOnlyError(peer_auth.HUMAN_ONLY_DETAIL)
+
+    monkeypatch.setattr(peer_auth, "human_approver", no_peer)
     resp = client.post(
         "/script_approvals/revoke",
         json={"id": approved["script_approval_id"], "approver_agent_id": approver},
@@ -604,7 +614,7 @@ def test_revoke_needs_a_primary_approver(
     assert len(_active(db)) == 1
 
 
-def test_mcp_tools_list_and_revoke(
+def test_mcp_tools_list_but_revoke_refuses(
     client: TestClient, db: Persistence, script: Path, tmp_path: Path
 ) -> None:
     approved = _approve_script(client, SCRIPT_CMD, tmp_path)
@@ -621,12 +631,12 @@ def test_mcp_tools_list_and_revoke(
 
     listed = _call("shell_list_script_approvals", {})
     assert [a["id"] for a in listed["approvals"]] == [approved["script_approval_id"]]
-    revoked = _call(
+    refused = _call(
         "shell_revoke_script_approval",
         {"id": approved["script_approval_id"], "approver_agent_id": "primary"},
     )
-    assert revoked["revoked"] is True
-    assert _active(db) == []
+    assert refused["human_only"] is True  # agents cannot revoke (#183)
+    assert len(_active(db)) == 1
 
 
 def test_deny_of_the_source_prompt_revokes_its_script_approval(

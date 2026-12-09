@@ -123,7 +123,7 @@ def test_deny_records_a_ban_and_blocks_rule_auto_execution(
     ban = db.get_deny_ban(CMD_A)
     assert ban is not None
     assert ban["prompt_id"] == prompt_a["id"]
-    assert ban["denied_by"] == "primary"
+    assert ban["denied_by"] == "banner"  # the authenticated surface (#183)
     assert _post(client, CMD_B, tmp_path).json()["decision"] == "executed"
     calls.clear()
     assert _post(client, CMD_A, tmp_path).json()["decision"] == "denied"

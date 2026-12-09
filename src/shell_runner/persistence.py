@@ -1255,8 +1255,8 @@ class Persistence:
     ) -> str | None:
         """Record a decision on a prompt (approve or deny) and who made it.
 
-        approver_agent_id is self-asserted by the caller (issue #29): it records
-        the claim, not a verified identity. Thin wrapper over decide_prompt
+        approver_agent_id is whatever the caller passes; the server passes the
+        kernel-authenticated human surface (#183). Thin wrapper over decide_prompt
         (no rule creation); a deny revokes the prompt's rules (issue #94).
         """
         return self.decide_prompt(
@@ -2209,7 +2209,7 @@ class Persistence:
     ) -> int:
         """Persist a template approval. Replaces any prior approval for the
         same (template, agent_id) pair. agent_id=None means global approval.
-        approved_by is the (self-asserted) approver identity. Returns the row id.
+        approved_by is the approver identity (the human surface since #183). Returns the row id.
         Delete+insert run in one transaction. Prompt-driven approvals should use
         decide_prompt so the decision and rule are atomic (issue #94).
         """

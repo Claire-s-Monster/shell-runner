@@ -248,7 +248,7 @@ def test_downgrade_stores_approve_once_and_history(
     assert last["effective_decision"] == "approve_once"
     assert last["previous_decision"] is None
     assert (last["prompt_state"], last["prompt_updated"]) == ("live", 1)
-    assert last["approver_agent_id"] == "primary"
+    assert last["approver_agent_id"] == "banner"  # the authenticated surface (#183)
 
 
 def test_history_is_append_only_across_redecisions(db: Persistence) -> None:

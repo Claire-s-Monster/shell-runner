@@ -124,7 +124,7 @@ def test_deny_through_route_records_reason(
     assert resp.status_code == 200, resp.text
     (row,) = _revocations(db)
     assert row["reason"] == "changed my mind"
-    assert row["approver_agent_id"] == "primary"
+    assert row["approver_agent_id"] == "banner"  # the authenticated surface (#183)
     assert row["rule_kind"] == "template"
     assert row["prompt_id"] == prompt["id"]
 

@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import shell_runner.server as srv
+from shell_runner import peer_auth
 from shell_runner.persistence import Persistence
 from shell_runner.server import app
 
@@ -53,16 +54,14 @@ def _scalar(sql: str, *params: Any) -> Any:
     ["approve_once", "approve_template", "approve_template_global", "approve_verb", "deny"],
 )
 def test_approver_recorded_on_prompt_for_every_decision(client: TestClient, decision: str) -> None:
+    """The recorded approver is the authenticated surface, never the body's claim (#183)."""
     pid = _prompt()
     resp = client.post(
         "/approve_pending",
         json={"prompt_id": pid, "decision": decision, "approver_agent_id": "primary-session-x"},
     )
     assert resp.status_code == 200, resp.text
-    assert (
-        _scalar("SELECT approver_agent_id FROM pending_prompts WHERE id = ?", pid)
-        == "primary-session-x"
-    )
+    assert _scalar("SELECT approver_agent_id FROM pending_prompts WHERE id = ?", pid) == "banner"
 
 
 @pytest.mark.parametrize("decision", ["approve_template", "approve_template_global"])
@@ -75,20 +74,20 @@ def test_approver_recorded_on_template_approval(client: TestClient, decision: st
     assert resp.status_code == 200, resp.text
     assert (
         _scalar("SELECT approved_by FROM template_approvals WHERE approved_via_prompt_id = ?", pid)
-        == "primary"
+        == "banner"
     )
 
 
-def test_approver_recorded_on_verb_approval_and_upsert_updates_it(client: TestClient) -> None:
-    for approver in ("primary", "primary-session-2"):
+def test_approver_recorded_on_verb_approval_and_upsert_updates_it(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for approver in ("banner", "ui"):
+        monkeypatch.setattr(peer_auth, "human_approver", lambda _scope, a=approver: a)
         pid = _prompt()
-        resp = client.post(
-            "/approve_pending",
-            json={"prompt_id": pid, "decision": "approve_verb", "approver_agent_id": approver},
-        )
+        resp = client.post("/approve_pending", json={"prompt_id": pid, "decision": "approve_verb"})
         assert resp.status_code == 200, resp.text
     assert _scalar("SELECT COUNT(*) FROM verb_approvals") == 1  # replaced, not duplicated
-    assert _scalar("SELECT approved_by FROM verb_approvals") == "primary-session-2"
+    assert _scalar("SELECT approved_by FROM verb_approvals") == "ui"
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +258,7 @@ def test_rows_include_approver_from_matching_prompt(client: TestClient) -> None:
 
     rows = {r["raw_cmd"]: r for r in _audit(client)["rows"]}
 
-    assert rows["pip install requests"]["approver_agent_id"] == "primary"
+    assert rows["pip install requests"]["approver_agent_id"] == "banner"
     assert rows["pip install requests"]["approve_decision"] == "approve_once"
     assert rows["ls"]["approver_agent_id"] is None
 
@@ -285,12 +284,12 @@ def test_revocations_mode_via_route(client: TestClient) -> None:
     assert data["truncated"] is False
     (row,) = data["rows"]
     assert row["prompt_id"] == pid
-    assert row["approver_agent_id"] == "primary"
+    assert row["approver_agent_id"] == "banner"
     assert row["rule_agent_id"] == "agent-a"
     assert row["reason"] == "no longer wanted"
     assert row["rule_text"] == "pip install <pkg>"
     assert _audit(client, mode="revocations", rule_kind="verb")["count"] == 0
-    assert _audit(client, mode="revocations", agent_id="primary")["count"] == 1
+    assert _audit(client, mode="revocations", agent_id="banner")["count"] == 1
     assert _audit(client, mode="summary")["revocations"] == 1
     assert client.post("/audit", json={"mode": "revocations", "since": "x"}).status_code == 400
     assert (

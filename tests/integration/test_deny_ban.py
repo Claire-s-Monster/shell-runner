@@ -58,7 +58,7 @@ def test_deny_writes_a_ban_row(client: TestClient, tmp_path: Path) -> None:
     assert row["command"] == COMMAND
     assert row["cwd"] == str(tmp_path)
     assert row["prompt_id"] == pid
-    assert row["denied_by"] == "primary"
+    assert row["denied_by"] == "banner"  # the authenticated surface (#183)
     assert row["denied_at"]
 
 
@@ -152,14 +152,21 @@ def test_revoke_by_command_key(client: TestClient, tmp_path: Path) -> None:
     assert _execute(client, tmp_path)["decision"] == "prompt_required"
 
 
-def test_revoke_requires_a_primary_identity_and_an_existing_ban(
-    client: TestClient, tmp_path: Path
+def test_revoke_requires_a_human_peer_and_an_existing_ban(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _banned_prompt(client, tmp_path)
-    body = {"command": COMMAND}
-    assert client.post("/deny_bans/revoke", json=body).status_code == 403
-    agent_body = {**body, "approver_agent_id": AGENT}
-    assert client.post("/deny_bans/revoke", json=agent_body).status_code == 403
+    from shell_runner import peer_auth
+
+    def no_peer(_scope: object) -> str:
+        raise peer_auth.HumanOnlyError(peer_auth.HUMAN_ONLY_DETAIL)
+
+    with monkeypatch.context() as m:  # TCP: no authenticated peer (#183)
+        m.setattr(peer_auth, "human_approver", no_peer)
+        body = {"command": COMMAND}
+        assert client.post("/deny_bans/revoke", json=body).status_code == 403
+        agent_body = {**body, "approver_agent_id": "primary"}
+        assert client.post("/deny_bans/revoke", json=agent_body).status_code == 403
     assert _execute(client, tmp_path)["decision"] == "denied"  # still banned
     unknown = {"command": "never denied", "approver_agent_id": "primary"}
     assert client.post("/deny_bans/revoke", json=unknown).status_code == 404
