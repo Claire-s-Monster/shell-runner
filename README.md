@@ -87,11 +87,12 @@ into an issue.
 | `SHELL_RUNNER_GH_TOKEN` | falls back to `GITHUB_TOKEN` | Token with `issues:write`; if unset, filing is disabled |
 | `SHELL_RUNNER_REPO_DIR` | UI repo root | Directory the read-only Claude session runs in |
 
-Approvals from this UI POST to the server's `/approve_pending` endpoint with
-`approver_agent_id="primary"`, which engages the Layer-1 approver-identity guard
-(see [#29](https://github.com/Claire-s-Monster/shell-runner/issues/29)):
-`"primary"` resolves to DENY capability and self-approval is rejected. The UI
-reads the telemetry DB read-only and talks to the server at
+Decisions from this UI POST `/approve_pending` over the human-only decision
+socket (see [Human-only decisions](#human-only-decisions-183)); they carry no
+approver id. The server accepts them only while the UI runs as
+`shell-runner-ui.service` (a unit file for it comes in PR2); until then every
+decision from the UI gets a 403 `human-only: peer is not a decision surface ...`,
+which the page shows. The UI reads the telemetry DB read-only and reads health from
 `$SHELL_RUNNER_API_URL` (default `http://127.0.0.1:4111`).
 
 ## Desktop approval tray
@@ -168,13 +169,79 @@ This means an `AUTO_CAPPED`-capped agent can still only receive
 its cap — promotion raises the *command's* tier, but the agent's own trust
 ceiling is never bypassed.
 
-`/approve_pending` (`shell_approve_pending`) accepts an optional
-`approver_agent_id`. When supplied, the server checks it as defense-in-depth:
-self-approval (approver == the prompt's executing agent) and non-primary
-(non-`DENY`-cap) approvers are rejected with 403. This is a mitigation only —
-`approver_agent_id` is self-asserted, not cryptographically authenticated.
-Full authenticated-identity enforcement of "primary session only" is a known
-limitation tracked in [#29](https://github.com/Claire-s-Monster/shell-runner/issues/29).
+Who may decide is covered in the next section: only a human, through the desktop
+banner or the web UI. A self-asserted `approver_agent_id` no longer counts.
+
+## Human-only decisions (#183)
+
+Agents raise prompts and wait; a human decides. Every prompt decision
+(`approve_once`, `approve_template`, `approve_template_global`, `approve_verb`,
+`approve_script`, `deny`) and every revoke or trust change is accepted **only** on a
+unix socket, from a peer the kernel vouches for:
+
+- **Routes.** `POST /approve_pending`, `/deny_bans/revoke`, `/script_approvals/revoke`,
+  `/extra_path_dirs` and `/extra_path_dirs/revoke` are served on the decision socket.
+  On TCP `127.0.0.1:4111` (and so to any HTTP client an agent can run) they answer
+  `403 human-only: decide in the desktop banner or web UI ...` before reading or
+  writing anything. The socket serves nothing else (404).
+- **Socket.** `$SHELL_RUNNER_DECIDE_SOCKET`, default
+  `$XDG_RUNTIME_DIR/shell-runner/decide.sock` (`off` disables it: then nobody can
+  decide). The server starts it from its lifespan as a second uvicorn listener in the
+  same process; the dir must be owned by the server's uid with mode `0700`, the socket
+  is `0600`, a stale socket is replaced and a live one (another server) is never
+  stolen. The units set `RuntimeDirectory=shell-runner` (`0700`).
+- **Peer check, per connection and request.** SO_PEERCRED uid must equal the server's
+  uid; `/proc/<pid>/cgroup` (cgroup v2) must place the peer exactly in an allowlisted
+  unit of that uid's user manager; a SO_PEERPIDFD pin (Linux >= 6.5) makes sure the pid
+  was not recycled while it was read; and the peer must be that unit's **MainPID**
+  (`systemctl --user show -p MainPID`), so a process that moved itself into the unit's
+  cgroup, or a child of the banner (such as a browser opened by `xdg-open`), is
+  refused. Allowlist: `SHELL_RUNNER_DECIDE_UNITS` (`unit[=approver],...`), default
+  `shell-runner-banner.service=banner,shell-runner-ui.service=ui`.
+- **Recorded approver.** The unit's approver id (`banner` or `ui`) goes into
+  `approver_agent_id` / `approved_by` / `denied_by` / `added_by` / `revoked_by`; the
+  body's `approver_agent_id` is ignored. These ids are reserved: an agent cannot
+  execute under them, and a prompt raised under a reserved id is never decided.
+- **MCP.** `shell_approve_pending`, `shell_revoke_script_approval` and
+  `shell_revoke_extra_path_dir` stay listed (cached tool lists keep working) and always
+  return `{"error": "human-only: ...", "human_only": true}`. `shell_wait`,
+  `approval_wait_s` and the `approve_token` execution flow are unchanged.
+- **Classifier T0 (defense in depth, category `human-only`).** Clients touching the
+  decision socket, mutating `systemctl` / `systemd-run` or unit-file writes for
+  `shell-runner-banner` / `shell-runner-ui`, writes to `cgroup.procs`, POST-like writes
+  to `127.0.0.1` / `localhost:4111` with curl, wget, httpie/xh and similar (read-only
+  GETs stay allowed, T3) and websocket clients aimed at the UI port `8511`.
+
+**Revoking in PR1 (interim gap).** Neither the banner nor the UI has a revoke screen
+yet (PR2). To lift a deny ban or revoke a script rule or trusted PATH dir by hand, run
+from your own terminal (not through an agent). It works while no
+`shell-runner-ui.service` unit is installed or loaded, which is the case in PR1 (systemd
+refuses a transient unit whose name is taken):
+
+```bash
+systemd-run --user --unit=shell-runner-ui.service --wait --pipe \
+  curl -s --unix-socket "$XDG_RUNTIME_DIR/shell-runner/decide.sock" \
+  -H 'Content-Type: application/json' -X POST http://decide/deny_bans/revoke \
+  -d '{"command": "the exact banned command"}'
+```
+
+The transient unit's main process is `curl`, so it passes the peer check and is recorded
+as `ui`. Other bodies: `/script_approvals/revoke` `{"id": N}`, `/extra_path_dirs/revoke`
+`{"id": N}`. Agents get T0 for this command.
+
+**Accepted residual risk.**
+
+- Browser automation or synthetic input (`xdotool` clicks on the banner, scripted
+  Streamlit sessions) acts as the human; only the websocket-client forms are T0.
+- An agent that can control systemd user units outside shell-runner (e.g. a raw shell
+  that bypasses the classifier) can run its own process as one of the decision units
+  while that unit is stopped, or add a drop-in to it. Through shell-runner these
+  commands are T3/T4-gated and the named-unit forms are T0.
+- The banner (and later the UI) run code from the `development/` checkout, which agents
+  can edit. An edited `banner.py` takes effect on the next banner restart (by a human, a
+  reboot or a logout). PR2 should run them from a read-only install.
+- Without the sandbox drop-in the server's children can write cgroupfs; a migrated
+  process is still refused by the MainPID check.
 
 ## Waiting for approval inside `shell_execute` (`approval_wait_s`, #119)
 
@@ -215,8 +282,7 @@ desktop banner, so the tool description and every `prompt_required`/`waiting`
 `next_steps` tell agents to pass `approval_wait_s=15` and keep re-issuing the
 identical call until the state is `approved` (then re-issue once to run),
 `denied` or `expired` — silently (no asking the user in chat to confirm or
-announce the approval) and without giving up early. A primary session may still
-approve via `shell_approve_pending` instead.
+announce the approval) and without giving up early. Only a human decides (#183).
 
 `approve_once` (and every `detach=true` approval, since template/verb approvals
 are downgraded for detached runs) is single-use: one re-call runs, the next
@@ -455,7 +521,7 @@ For a reusable approval bound to the script's content, see `approve_script` belo
   sandbox. Anything it cannot resolve to a literal file (variables, globs, `~user`,
   command substitution, `eval`, `xargs`, an unknown stdin producer, unparseable wrapper
   chains, unknown launchers that name an interpreter such as `ssh host bash`) is
-  *unpinnable*: `shell_approve_pending` refuses `approve_template`, `approve_template_global`,
+  *unpinnable*: `/approve_pending` refuses `approve_template`, `approve_template_global`,
   `approve_verb` and `approve_script` for it, but `approve_once` still runs it once,
   unbound (no content binding; issue #177). The refusal reads ("script or executable path can't be pinned; rerun with a literal script path or
   executable path"). Deny still works. Directly executed ELF files are pinned by their
@@ -627,7 +693,8 @@ For a reusable approval bound to the script's content, see `approve_script` belo
 
 `approve_once` binds one run to the script's sha256 (except for an unpinnable prompt, whose
 single run is unbound). `approve_script` makes that binding
-reusable: `shell_approve_pending(decision="approve_script")` runs the prompt once (exactly
+reusable: the banner's Script action (`POST /approve_pending` with
+`decision="approve_script"` on the decision socket) runs the prompt once (exactly
 like `approve_once`, so the waiting agent proceeds) **and** stores a rule in
 `script_approvals`. A later run auto-executes (as `AUTO_CAPPED`, tier 2) when both parts of
 its key match:
@@ -672,14 +739,14 @@ its key match:
   the configured `SHELL_RUNNER_EXTRA_PATH` dirs (even if missing), the server's own env bin
   (derived from the running interpreter: `dirname(realpath(sys.executable))` and
   `<sys.prefix>/bin`) and a revocable DB list (compared by realpath; an entry reached through a
-  symlink the server uid could repoint is untrusted). Adding to the DB list is HTTP/banner
-  only, deliberately not an MCP tool: `POST /extra_path_dirs` (`path`, `approver_agent_id`,
-  `reason?`, `prompt_id?`) needs a primary approver; the dir must be absolute, existing, not under
+  symlink the server uid could repoint is untrusted). Adding to the DB list is human-only
+  (#183), deliberately not an MCP tool: `POST /extra_path_dirs` (`path`, `reason?`,
+  `prompt_id?`) on the decision socket (the banner's "Trust PATH dir"); the dir must be absolute, existing, not under
   the prompt's cwd, and neither it nor any parent may be world-writable, group-writable (except
   by the owner's private group) or owned by anyone but root or the server user;
   `prompt_id` re-pins that pending prompt. `shell_list_extra_path_dirs` (`GET /extra_path_dirs`)
-  and `shell_revoke_extra_path_dir(id, approver_agent_id)` (`POST /extra_path_dirs/revoke`)
-  list and revoke (revoking bumps the rule epoch). The DB is read on every check, so another
+  lists; revoking is human-only, `POST /extra_path_dirs/revoke` on the decision socket
+  (`shell_revoke_extra_path_dir` refuses; revoking bumps the rule epoch). The DB is read on every check, so another
   server on the same DB sees changes without a restart; a read failure treats the DB dirs as
   untrusted. `shell_get_pending` shows `untrusted_path_dirs`; the banner offers "Trust PATH
   dir" for such prompts. Executables in a trusted dir are pinned like the configured ones,
@@ -689,10 +756,9 @@ its key match:
   entry is walked component by component, symlink targets included: any symlink in a dir the
   server uid can write, or a `..` in the entry, makes it untrusted. A symlink repointed after
   the check but before the spawn is a TOCTOU window that the stored script copy (below) does not cover (#158).
-  *Trust boundary:* the approver identity is self-asserted across the whole server, exactly as
-  for `/approve_pending` (issue #29): a local caller that can reach the HTTP API and claim a
-  primary identity can trust a dir. This is a known, accepted boundary shared with the other
-  approver-gated routes, not specific to PATH trust.
+  *Trust boundary:* like every decision, trusting or revoking a dir is human-only and
+  peer-authenticated (see [Human-only decisions](#human-only-decisions-183)); an HTTP caller
+  on TCP gets a 403 whatever identity it claims.
   *Rolling deploys:* servers between #154 and #157 do not implement the PATH rule. Upgrade or
   drain every instance sharing the DB before relying on #157.
 - **Refused, never downgraded** (HTTP 400, nothing recorded): a command with nothing to pin,
@@ -711,9 +777,9 @@ its key match:
   `include_revoked` optional) returns `id`, `template`, `paths`, a short `sha256`,
   `created_at`, `approved_by`, `source_prompt_id`, `revoked_at`. Like `POST /pending`,
   the list endpoint is **unauthenticated** (keep the server bound to `127.0.0.1`).
-  `shell_revoke_script_approval(id, approver_agent_id)` (HTTP
-  `POST /script_approvals/revoke`) needs a primary approver like `shell_approve_pending`;
-  the revocation is recorded in `rule_revocations` (`rule_kind = script`,
+  Revoking is human-only: `POST /script_approvals/revoke` (`id`, `reason?`) on the decision
+  socket (`shell_revoke_script_approval` refuses; see the interim revoke path in
+  [Human-only decisions](#human-only-decisions-183)); the revocation is recorded in `rule_revocations` (`rule_kind = script`,
   `cause = revoked`) and shows in `shell_audit mode=revocations`. **Denying or
   re-deciding the source prompt** (any later decision on it) **revokes its rule**; a
   re-approval of the same key replaces the older row (`cause = replaced`). Revoked rows
@@ -755,7 +821,7 @@ its key match:
   so sibling imports keep working. Sibling modules
   are *not* in the store: they are read from disk, covered by the pin guard only
   (detect-only). *Garbage collection:* entries no unrevoked script rule pins are deleted when a
-  rule is revoked (by `shell_revoke_script_approval`, a deny or re-decision, or the pin guard)
+  rule is revoked (by `POST /script_approvals/revoke`, a deny or re-decision, or the pin guard)
   and at server start; rules with the same digest share one entry. *Everything else* stays
   detect-only as before (pre-spawn, post-spawn and exit re-checks); nothing loses
   approvability. *Auto-revoke:* the original is still hashed on every run: when the pin guard
@@ -792,13 +858,14 @@ its key match:
 
 ## Audit trail: approver columns, retention, `shell_audit`
 
-**Approver columns.** Every approve *and* deny decision stores the supplied
-`approver_agent_id` on the `pending_prompts` row (`approver_agent_id`), and on
-the `template_approvals` / `verb_approvals` row it creates or replaces
-(`approved_by`). Older databases gain these nullable columns automatically at
-startup. Because `approver_agent_id` is self-asserted
-([#29](https://github.com/Claire-s-Monster/shell-runner/issues/29)), these
-columns record the claim, not a verified identity.
+**Approver columns.** Every approve *and* deny decision stores the approver on
+the `pending_prompts` row (`approver_agent_id`), and on the `template_approvals` /
+`verb_approvals` row it creates or replaces (`approved_by`). Older databases gain
+these nullable columns automatically at startup. Since #183 the approver is the
+kernel-authenticated decision surface (`banner` or `ui`, see
+[Human-only decisions](#human-only-decisions-183)); rows written before that hold
+the self-asserted id of the time
+([#29](https://github.com/Claire-s-Monster/shell-runner/issues/29)).
 
 **Retention.** `SHELL_RUNNER_RETENTION_DAYS` (integer, default `14`) sets how
 long passive `observed_externally` rows in `shell_calls` are kept (these are
@@ -870,7 +937,7 @@ is recorded too, with `cause=replaced`. `mode=revocations` returns rows newest
 first by commit order: `ts`, `prompt_id`, `cause`, `rule_prompt_id` (the prompt
 that originally created the rule; differs from `prompt_id` for `replaced`),
 `approver_agent_id`, `rule_kind`, `rule_id`, `rule_text`, `rule_agent_id`,
-`cwd_prefix`, `reason` (the `reason` given to `shell_approve_pending`). There,
+`cwd_prefix`, `reason` (the `reason` given with the decision). There,
 `agent_id` / `agent_id_prefix` match the approver or the rule's agent. These
 rows are never purged by retention.
 
