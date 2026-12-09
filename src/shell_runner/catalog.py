@@ -50,6 +50,26 @@ class Rule:
 # T0 DENY — match against RAW command
 # ---------------------------------------------------------------------------
 
+# Human decision surfaces (#183) -------------------------------------------------------
+_HUMAN_UNITS = r"shell-runner-(?:banner|ui)\b"
+# A loopback host as an HTTP client would write it (incl. 127.1, decimal/hex IPv4).
+_LOCAL_HOST = (
+    r"(?:127(?:\.\d+){1,3}|localhost|0\.0\.0\.0|0|\[::1?\]|\[::ffff:127(?:\.\d+){3}\]"
+    r"|2130706433|0x7f0*1)"
+)
+# host:4111, or httpie's bare ":4111" shorthand after whitespace.
+_LOCAL_4111 = r"(?:" + _LOCAL_HOST + r"|(?<=\s)):4111\b"
+# curl flags that send a body or a non-GET method (-X GET / HEAD stay allowed).
+_CURL_WRITE = (
+    r"(?:\s-[a-zA-Z]*X\s*(?!GET\b|HEAD\b)[A-Za-z]|\s--request[=\s]+(?!GET\b|HEAD\b)[A-Za-z]"
+    r"|\s-[a-zA-Z]*[dFT](?:\s|\S)|\s--(?:data[\w-]*|json|form[\w-]*|upload-file)\b)"
+)
+# httpie/xh: an explicit write method, a data item (key=value, key:=json, key@file) or a form.
+_HTTPIE_WRITE = (
+    r"(?:\s(?i:post|put|patch|delete)\s|\s[\w.-]+(?::=|=|@)\S|\s--(?:form|raw|multipart)\b"
+    r"|\s-f\b)"
+)
+
 T0_DENY: list[Rule] = [
     # Destructive recursive deletes
     Rule(
@@ -114,6 +134,111 @@ T0_DENY: list[Rule] = [
         "destructive",
         match_target="raw",
         reason="host power-state change",
+    ),
+    # Human decision surfaces (#183): defense in depth around the peer-checked decision
+    # socket. Verb-gated so reading/grepping these names stays legal.
+    Rule(
+        r"\b(?:curl|wget|socat|nc|ncat|netcat|websocat|wscat|python[0-9.]*|perl|ruby|node|"
+        r"deno|ln|cp|mv|http|https|xh|xhs)\b[^\n]*decide\.sock",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="the decision socket is human-only (#183)",
+    ),
+    Rule(
+        r"--(?:abstract-)?unix-socket\b[^\n]*shell-runner",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="the decision socket is human-only (#183)",
+    ),
+    Rule(
+        r"\bsystemctl\b[^;&|\n]*\s(?:start|stop|restart|try-restart|reload|reload-or-restart|"
+        r"try-reload-or-restart|condrestart|force-reload|kill|enable|reenable|disable|mask|"
+        r"unmask|link|edit|revert|set-property|freeze|thaw|clean|preset|bind|mount-image)\b"
+        r"[^;&|\n]*\b" + _HUMAN_UNITS,
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="the human decision units may not be changed by an agent (#183)",
+    ),
+    Rule(
+        r"\bsystemd-run\b[^\n]*\b" + _HUMAN_UNITS,
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="the human decision units may not be impersonated (#183)",
+    ),
+    Rule(
+        r"(?:>|\btee\b|\bcp\b|\bmv\b|\bln\b|\binstall\b|\bsed\s+-i|\brm\b|\bchmod\b|\btouch\b|"
+        r"\bmkdir\b|\btruncate\b)[^\n]*systemd/user/" + _HUMAN_UNITS,
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="the human decision units' files may not be changed by an agent (#183)",
+    ),
+    Rule(
+        r"(?:>\s*|\btee\b[^\n]*)\S*cgroup\.(?:procs|threads)\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="cgroup migration could impersonate a decision surface (#183)",
+    ),
+    Rule(
+        r"\bcurl\b(?=[^\n]*" + _LOCAL_4111 + r")(?=[^\n]*" + _CURL_WRITE + r")",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="writes to the shell-runner API are refused (#183)",
+    ),
+    Rule(
+        r"\bwget\b(?=[^\n]*" + _LOCAL_4111 + r")"
+        r"(?=[^\n]*\s--(?:post-(?:data|file)|body-(?:data|file)|method)\b)",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="writes to the shell-runner API are refused (#183)",
+    ),
+    Rule(
+        r"\b(?:http|https|httpie|xh|xhs)\b(?=[^\n]*"
+        + _LOCAL_4111
+        + r")(?=[^\n]*"
+        + _HTTPIE_WRITE
+        + r")",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="writes to the shell-runner API are refused (#183)",
+    ),
+    Rule(
+        r"(?:(?:^|[\s;&|(])(?:POST|PUT|PATCH|DELETE)\s+(?=[^\n]*" + _LOCAL_4111 + r")"
+        r"|\b(?:lwp-request|aria2c|httpx|curlie|wcurl)\b(?=[^\n]*" + _LOCAL_4111 + r")"
+        r"(?=[^\n]*(?:\b(?:POST|PUT|PATCH|DELETE)\b|--data|--json|\s-d\b)))",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="writes to the shell-runner API are refused (#183)",
+    ),
+    Rule(
+        r"\b(?:websocat|wscat|wsta|wsdump(?:\.py)?|uwsc)\b[^\n]*" + _LOCAL_HOST + r":8511\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="websocket clients may not drive the web UI (#183)",
+    ),
+    Rule(
+        r"\bwss?://" + _LOCAL_HOST + r":8511\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="websocket clients may not drive the web UI (#183)",
+    ),
+    Rule(
+        r"(?i:upgrade:\s*websocket)(?=[^\n]*:8511\b)|:8511\b(?=[^\n]*(?i:upgrade:\s*websocket))",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="websocket clients may not drive the web UI (#183)",
     ),
     # Pipe-exec from any source
     Rule(
