@@ -47,6 +47,14 @@ T0 = [
     "cp evil.conf ~/.config/systemd/user/shell-runner-banner.service.d/o.conf",
     "echo '[Service]' > ~/.config/systemd/user/shell-runner-ui.service",
     "tee ~/.config/systemd/user/shell-runner-banner.service.d/x.conf",
+    # the user manager: any unit dir, its environment, its D-Bus API
+    "cp evil.service ~/.config/systemd/user/custom-kiosk.service",
+    "echo x > ~/.config/systemd/user.control/k.service",
+    "systemctl --user set-environment PYTHONPATH=/tmp/evil",
+    "systemctl --user import-environment",
+    "busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 x y",
+    "gdbus call --session --dest org.freedesktop.systemd1 --object-path /x --method y.z",
+    "dbus-send --session --dest=org.freedesktop.systemd1 /x y.z",
     # cgroup migration
     "echo $$ > /sys/fs/cgroup/user.slice/x/cgroup.procs",
     "echo 1 | tee /sys/fs/cgroup/a/cgroup.procs",
@@ -93,6 +101,9 @@ NOT_T0 = [
     "curl -X POST https://api.github.com/repos/x/y/issues -d '{}'",
     "cat /sys/fs/cgroup/user.slice/cgroup.procs",
     "curl -s http://localhost:8511/",
+    "systemctl --user show-environment",
+    "busctl --user list",
+    "ls ~/.config/systemd/user/",
 ]
 
 

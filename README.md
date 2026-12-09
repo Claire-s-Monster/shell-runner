@@ -192,8 +192,9 @@ unix socket, from a peer the kernel vouches for:
   stolen. The units set `RuntimeDirectory=shell-runner` (`0700`).
 - **Peer check, per connection and request.** SO_PEERCRED uid must equal the server's
   uid; `/proc/<pid>/cgroup` (cgroup v2) must place the peer exactly in an allowlisted
-  unit of that uid's user manager; a SO_PEERPIDFD pin (Linux >= 6.5) makes sure the pid
-  was not recycled while it was read; and the peer must be that unit's **MainPID**
+  unit of that uid's user manager; a SO_PEERPIDFD pin (Linux >= 6.5, kept open for the
+  whole connection and re-checked after each MainPID lookup) makes sure the pid was not
+  recycled; and the peer must be that unit's **MainPID**
   (`systemctl --user show -p MainPID`), so a process that moved itself into the unit's
   cgroup, or a child of the banner (such as a browser opened by `xdg-open`), is
   refused. Allowlist: `SHELL_RUNNER_DECIDE_UNITS` (`unit[=approver],...`), default
@@ -229,17 +230,61 @@ The transient unit's main process is `curl`, so it passes the peer check and is 
 as `ui`. Other bodies: `/script_approvals/revoke` `{"id": N}`, `/extra_path_dirs/revoke`
 `{"id": N}`. Agents get T0 for this command.
 
-**Accepted residual risk.**
+**Trust boundary / residual risk.** "Same user" is the limit of what this protects. The
+agents and the server run as one uid. #183 stops an agent from deciding through the normal
+channels: the MCP tools, the TCP routes, and `shell_execute` commands aimed at the decision
+socket, the units or port 4111. It does **not** defend against a same-uid process that edits
+the checkout, the registry or the SQLite DB directly. Three such paths are known and
+**accepted, not fixed**; real isolation needs a separate system user and a root-owned
+install, which is out of scope:
+
+1. **Banner and daemon load agent-editable code** (`scripts/shell-runner-banner.service.example`,
+   `scripts/shell-runner.service`). Both run from the `development/` checkout (via
+   `PYTHONPATH`). An edit takes effect at the next restart of the banner or the daemon and
+   then runs inside the authenticated MainPID or the server itself.
+2. **`mcp_restart` runs preflight commands from the mutable registry** (`src/shell_runner/restart.py`).
+   The registry is re-read from the checkout on each call, and its preflight commands run
+   without going through the classifier. Editing the registry, or the files it names, changes
+   what a restart executes.
+3. **The decision SQLite DB is writable by any same-uid process** (`src/shell_runner/server.py`
+   opens it as the agents' own uid). A process that writes the store can change approvals,
+   bans or trusted PATH dirs without using a decision route.
+
+Other residual or deferred points:
 
 - Browser automation or synthetic input (`xdotool` clicks on the banner, scripted
   Streamlit sessions) acts as the human; only the websocket-client forms are T0.
+- The T0 rules are pattern matches (defense in depth), not an isolation boundary: quoting,
+  scripted HTTP clients (Python `requests`/`urllib`), runtime file writes to
+  `cgroup.procs`, and other D-Bus clients can evade them. The enforcing layers are the
+  peer check (TCP gets 403 whatever the client; a process moved into a unit's cgroup is not
+  its MainPID) and the unit allowlist.
+- The banner checks the socket's server before sending a decision (same uid, and the
+  `shell-runner.service` MainPID or its direct child; `SHELL_RUNNER_SERVER_UNIT`
+  overrides the unit). This stops a listener an agent job started, not a same-uid process
+  that can act as the daemon itself (see 1 above).
+- `shell_wait` prompt mode and token execution identify the executor by its
+  self-asserted `agent_id` (#29). `/pending` shows the prompt id and executor id, so
+  another local caller that knows them can read or spend an `approve_token` the human
+  granted. A per-prompt capability is not part of #183; it is tracked with the other
+  follow-ups.
+- Pre-#183 reusable rules (`approve_template`, `approve_verb`, `approve_script`) recorded a
+  self-asserted approver and stay in force; review them in the audit (`shell_audit
+  mode=decisions`) and revoke what you do not recognise. Unspent `approve_token`s from
+  before the upgrade are expired when the database moves to schema version 2.
+- Older servers sharing the same database still accept self-asserted decisions on TCP.
+  Drain or upgrade every instance before relying on human-only decisions.
+- The web UI has no unit file yet (`shell-runner-ui.service` comes in PR2), so
+  `streamlit run` from a terminal cannot decide: it is not an allowlisted MainPID. Until
+  PR2 only the banner and the interim `systemd-run` path above can decide.
+- Without SO_PEERPIDFD (Linux < 6.5) the peer cannot be pinned and every decision is
+  refused.
+- The banner (and later the UI) run code from the `development/` checkout, which agents
+  can edit (see 1 above). PR2 should run them from a read-only install.
 - An agent that can control systemd user units outside shell-runner (e.g. a raw shell
   that bypasses the classifier) can run its own process as one of the decision units
   while that unit is stopped, or add a drop-in to it. Through shell-runner these
-  commands are T3/T4-gated and the named-unit forms are T0.
-- The banner (and later the UI) run code from the `development/` checkout, which agents
-  can edit. An edited `banner.py` takes effect on the next banner restart (by a human, a
-  reboot or a logout). PR2 should run them from a read-only install.
+  commands are T3/T4-gated and the unit-directory, environment and D-Bus forms are T0.
 - Without the sandbox drop-in the server's children can write cgroupfs; a migrated
   process is still refused by the MainPID check.
 

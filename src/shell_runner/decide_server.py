@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
+import json
 import logging
 import os
 import socket
@@ -77,7 +79,15 @@ class PeerH11Protocol(H11Protocol):
         verdict = peer_auth.identify(transport.get_extra_info("socket"))
         if not verdict.accepted:
             logger.warning("decision socket: rejected peer pid=%s: %s", verdict.pid, verdict.reason)
+        self._peer_verdict: peer_auth.PeerVerdict | None = verdict
         self.app = _with_verdict(self.app, verdict)  # type: ignore[assignment,arg-type]
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        verdict = getattr(self, "_peer_verdict", None)
+        if verdict is not None:
+            self._peer_verdict = None
+            peer_auth.release(verdict)
+        super().connection_lost(exc)
 
 
 async def _plain(send: Send, status: int, body: bytes) -> None:
@@ -112,6 +122,20 @@ def decision_app(main_app: ASGIApp) -> ASGIApp:
                     "decision socket: rejected peer pid=%s: %s", confirmed.pid, confirmed.reason
                 )
             extensions[peer_auth.PEER_SCOPE_KEY] = confirmed
+        try:
+            peer_auth.human_approver({"extensions": extensions})
+        except peer_auth.HumanOnlyError as exc:
+            # Refuse before FastAPI reads or validates an unauthenticated body.
+            body = json.dumps({"detail": exc.detail}).encode()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
         await main_app({**scope, "extensions": extensions}, receive, send)
 
     return app
@@ -151,6 +175,17 @@ def bind_socket(path: Path) -> socket.socket:
     directory = path.parent
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_private_dir(directory)
+    # Serialize concurrent startups: the stale-probe + unlink + bind below must not interleave
+    # with another starting server's.
+    lock_fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _bind_locked(path)
+    finally:
+        os.close(lock_fd)  # closing releases the flock
+
+
+def _bind_locked(path: Path) -> socket.socket:
     try:
         existing = os.lstat(path)
     except FileNotFoundError:
@@ -162,15 +197,18 @@ def bind_socket(path: Path) -> socket.socket:
             raise DecideSocketError(f"decision socket {path} is in use by another server")
         path.unlink()
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    inode: tuple[int, int] | None = None
     try:
         sock.bind(str(path))
+        st = os.lstat(path)
+        inode = (st.st_dev, st.st_ino)
         os.chmod(path, 0o600)
         sock.listen(_BACKLOG)
         sock.setblocking(False)
     except BaseException:
         sock.close()
-        with contextlib.suppress(OSError):
-            path.unlink()
+        if inode is not None:  # only remove what this attempt itself bound
+            _unlink_if_ours(path, inode)
         raise
     return sock
 

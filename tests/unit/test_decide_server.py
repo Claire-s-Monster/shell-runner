@@ -191,6 +191,7 @@ async def test_decision_app_confirms_main_pid(monkeypatch: pytest.MonkeyPatch) -
     assert json.loads(body)["confirmed"] is True
 
 
+@pytest.mark.real_peer_auth
 async def test_decision_app_passes_rejections_without_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -205,8 +206,50 @@ async def test_decision_app_passes_rejections_without_lookup(
         "path": "/deny_bans/revoke",
         "extensions": {peer_auth.PEER_SCOPE_KEY: rejected},
     }
-    _, body = await _call(decide_server.decision_app(_echo_app), scope)
-    assert json.loads(body)["reason"] == "peer uid mismatch"
+
+    async def main(_s: Any, _r: Any, _send: Any) -> None:
+        raise AssertionError("a rejected peer must not reach the main app (no body parsing)")
+
+    status, body = await _call(decide_server.decision_app(main), scope)
+    assert status == 403
+    assert json.loads(body)["detail"] == "human-only: peer uid mismatch"
+
+
+@pytest.mark.real_peer_auth
+async def test_decision_app_403s_a_connection_without_a_verdict() -> None:
+    async def main(_s: Any, _r: Any, _send: Any) -> None:
+        raise AssertionError("must not reach the main app")
+
+    scope = {"type": "http", "method": "POST", "path": "/approve_pending", "extensions": {}}
+    status, body = await _call(decide_server.decision_app(main), scope)
+    assert status == 403
+    assert json.loads(body)["detail"] == peer_auth.HUMAN_ONLY_DETAIL
+
+
+def test_failed_bind_does_not_unlink_a_listener_it_did_not_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup race: another server binds between our lstat and our bind()."""
+    import errno
+
+    d = tmp_path / "run"
+    d.mkdir(mode=0o700)
+    path = d / "decide.sock"
+    other = socket.socket(socket.AF_UNIX)
+
+    class RacingSocket(socket.socket):
+        def bind(self, address: Any) -> None:
+            other.bind(str(address))
+            other.listen(1)
+            raise OSError(errno.EADDRINUSE, "in use")
+
+    monkeypatch.setattr(decide_server.socket, "socket", RacingSocket)
+    try:
+        with pytest.raises(OSError, match="in use"):
+            decide_server.bind_socket(path)
+        assert path.exists()  # the other server's socket survives
+    finally:
+        other.close()
 
 
 # --- real uvicorn on a unix socket (the uvicorn-internals tripwire) --------------------------
@@ -266,6 +309,7 @@ async def test_identify_runs_once_per_connection(tmp_path: Path, fake_peer: list
         await decide_server.stop(handle)
 
 
+@pytest.mark.real_peer_auth
 async def test_real_identify_rejects_this_test_process(tmp_path: Path) -> None:
     """Unpatched: pytest is not in an allowlisted unit, so the verdict is a rejection."""
     path = tmp_path / "run" / "decide.sock"
@@ -274,11 +318,9 @@ async def test_real_identify_rejects_this_test_process(tmp_path: Path) -> None:
         ((status, body),) = await asyncio.to_thread(
             _requests, str(path), [("POST", "/approve_pending")]
         )
-        assert status == 200
-        data = json.loads(body)
-        assert data["approver"] is None
+        assert status == 403
         # the real SO_PEERCRED / SO_PEERPIDFD / cgroup path ran through the transport socket
-        assert "not a decision surface" in data["reason"]
+        assert "not a decision surface" in json.loads(body)["detail"]
     finally:
         await decide_server.stop(handle)
 

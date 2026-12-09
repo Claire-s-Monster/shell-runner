@@ -419,7 +419,7 @@ CREATE TABLE IF NOT EXISTS deny_bans (
 """
 
 # Informational schema marker stored in PRAGMA user_version; nothing gates on it.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: unspent approve tokens from before human-only decisions (#183) expire
 
 # issue #155: a script_approvals row (alias-free) is active only while it is not revoked AND
 # its source prompt's latest decision (by id, not decided_at) is still approve_script.
@@ -657,6 +657,14 @@ class Persistence:
     def _init_schema(self) -> None:
         with self._write_conn() as conn:
             conn.executescript(_SCHEMA_SQL)
+            previous = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if 0 < previous < 2:
+                # Tokens minted before #183 carry a caller-supplied approver id: not a
+                # verified human decision. Unspent ones stop being usable; a human re-decides.
+                conn.execute(
+                    "UPDATE pending_prompts SET approve_token = NULL "
+                    "WHERE approve_token IS NOT NULL AND consumed_at IS NULL"
+                )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("INSERT OR IGNORE INTO rule_epoch (id, epoch) VALUES (1, 0)")
             self._migrate_schema(conn)

@@ -8,10 +8,11 @@ only when the kernel says the peer:
    (``/proc/<pid>/cgroup``; default ``shell-runner-banner.service`` -> ``banner`` and
    ``shell-runner-ui.service`` -> ``ui``, configurable via ``SHELL_RUNNER_DECIDE_UNITS``),
 3. is still the same process when the cgroup was read (a pidfd from SO_PEERPIDFD, Linux
-   >= 6.5, polled for exit; without it the pid-reuse window is accepted and logged once),
-   and
-4. is that unit's MainPID (checked per request by :func:`confirm_main_pid`): a process that
-   migrated itself into the unit's cgroup, or a child of the banner, is not its MainPID.
+   >= 6.5, polled for exit; held open for the whole connection; without SO_PEERPIDFD the
+   peer is rejected: no reliable identity check, no decision), and
+4. is that unit's MainPID (checked per request by :func:`confirm_main_pid`, which also
+   re-checks the pidfd is alive after the lookup): a process that migrated itself into the
+   unit's cgroup, or a child of the banner, is not its MainPID.
 
 The approver identity recorded for a decision is derived from the unit, never from the
 request body. :func:`human_approver` is the one seam the server calls; the test suite
@@ -21,6 +22,7 @@ patches it (``tests/conftest.py``), production has no switch that bypasses it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import logging
 import os
@@ -29,7 +31,7 @@ import select
 import socket
 import struct
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -74,6 +76,7 @@ class PeerVerdict:
     pid: int | None
     reason: str | None  # why it was rejected (shown in the 403)
     main_pid_confirmed: bool = False
+    pidfd: int | None = field(default=None, compare=False, repr=False)  # pins the peer
 
     @property
     def accepted(self) -> bool:
@@ -217,20 +220,30 @@ def identify(
         pidfd = _peer_pidfd(sock)
     except (OSError, struct.error):
         return _reject(pid, "cannot pin the peer process")
+    if pidfd is None:
+        return _reject(pid, "cannot pin the peer process (SO_PEERPIDFD unavailable)")
     try:
-        try:
-            text = (proc_root / str(pid) / "cgroup").read_text()
-        except (OSError, UnicodeDecodeError):
-            return _reject(pid, "cannot read the peer's cgroup")
-        if pidfd is not None and not _pidfd_alive(pidfd):
-            return _reject(pid, "the peer process exited")
-        unit = unit_from_cgroup(text, own, allow)
-        if unit is None:
-            return _reject(pid, f"peer is not a decision surface (cgroup {_cgroup_summary(text)})")
-        return PeerVerdict(approver=allow[unit], unit=unit, pid=pid, reason=None)
-    finally:
-        if pidfd is not None:
-            os.close(pidfd)
+        text = (proc_root / str(pid) / "cgroup").read_text()
+    except (OSError, UnicodeDecodeError):
+        os.close(pidfd)
+        return _reject(pid, "cannot read the peer's cgroup")
+    unit = unit_from_cgroup(text, own, allow)
+    if not _pidfd_alive(pidfd):
+        os.close(pidfd)
+        return _reject(pid, "the peer process exited")
+    if unit is None:
+        os.close(pidfd)
+        return _reject(pid, f"peer is not a decision surface (cgroup {_cgroup_summary(text)})")
+    # An accepted verdict owns the pidfd: it stays open for the connection so every request
+    # can re-check liveness (the caller closes it, see release()).
+    return PeerVerdict(approver=allow[unit], unit=unit, pid=pid, reason=None, pidfd=pidfd)
+
+
+def release(verdict: PeerVerdict) -> None:
+    """Close the pidfd an accepted verdict holds (once, when its connection ends)."""
+    if verdict.pidfd is not None:
+        with contextlib.suppress(OSError):
+            os.close(verdict.pidfd)
 
 
 MainPidLookup = Callable[[str], Awaitable[int]]
@@ -285,7 +298,60 @@ async def confirm_main_pid(
         return _reject(verdict.pid, "cannot look up the unit's main process")
     if main_pid <= 0 or main_pid != verdict.pid:
         return _reject(verdict.pid, f"peer is not the main process of {verdict.unit}")
+    # The lookup is an await: the peer may have exited and its pid been reused meanwhile.
+    if verdict.pidfd is None or not _pidfd_alive(verdict.pidfd):
+        return _reject(verdict.pid, "the peer process exited or cannot be pinned")
     return replace(verdict, main_pid_confirmed=True)
+
+
+SERVER_UNIT_ENV = "SHELL_RUNNER_SERVER_UNIT"
+DEFAULT_SERVER_UNIT = "shell-runner.service"
+
+
+def _ppid(proc_root: Path, pid: int) -> int:
+    for line in (proc_root / str(pid) / "status").read_text().splitlines():
+        if line.startswith("PPid:"):
+            return int(line.split()[1])
+    raise OSError("no PPid")
+
+
+def verify_server_peer(
+    sock: Any,
+    *,
+    proc_root: Path = Path("/proc"),
+    main_pid: Callable[[str], int] | None = None,
+) -> None:
+    """Client side: raise OSError unless the listener behind ``sock`` is the shell-runner
+    daemon: same uid, and its pid is the daemon unit's MainPID or that MainPID's direct
+    child (``pixi run`` -> uvicorn). A listener an agent job started is neither: it descends
+    from the daemon's server process, not from the unit's main process. Fails closed."""
+    import subprocess  # noqa: PLC0415
+
+    try:
+        pid, uid, _gid = peer_creds(sock)
+        if uid != os.getuid():
+            raise OSError("decision socket server runs as another uid")
+        unit = os.environ.get(SERVER_UNIT_ENV, "").strip() or DEFAULT_SERVER_UNIT
+        if not _UNIT_RE.match(unit):
+            raise OSError(f"bad {SERVER_UNIT_ENV}")
+        if main_pid is None:
+            proc = subprocess.run(  # noqa: S603
+                ["systemctl", "--user", "show", "--property=MainPID", "--value", unit],  # noqa: S607
+                capture_output=True,
+                text=True,
+                timeout=MAIN_PID_TIMEOUT_S,
+                env=_systemd_env(),
+                check=True,
+            )
+            main = int(proc.stdout.strip())
+        else:
+            main = main_pid(unit)
+        if main <= 0 or (pid != main and _ppid(proc_root, pid) != main):
+            raise OSError(f"decision socket server is not {unit}")
+    except OSError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        raise OSError(f"cannot verify the decision socket server ({type(exc).__name__})") from exc
 
 
 def human_approver(scope: Mapping[str, Any]) -> str:

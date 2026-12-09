@@ -1138,7 +1138,9 @@ class _UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
 
 
 @pytest.fixture
-def uds_server(tmp_path: Path) -> Any:
+def uds_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    # the test server is not the daemon unit: its identity check has its own tests
+    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", lambda _sock: None)
     path = tmp_path / "decide.sock"
     server = _UnixHTTPServer(str(path), _Recorder)
     _Recorder.seen = []
@@ -1571,6 +1573,18 @@ def test_trust_notes_and_dialog_text() -> None:
     assert banner.TRUST_PATH_NOTE == "approve_script unavailable: untrusted PATH dir(s)"
 
 
+def test_banner_refuses_a_socket_server_that_is_not_the_daemon(
+    uds_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def impostor(_sock: Any) -> None:
+        raise OSError("decision socket server is not shell-runner.service")
+
+    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", impostor)
+    with pytest.raises(OSError, match="not shell-runner.service"):
+        banner.post_json_uds(str(uds_server), "/approve_pending", b"{}", 2.0)
+    assert _Recorder.seen == []  # nothing was sent
+
+
 # --- module guards ---------------------------------------------------------------------
 
 
@@ -1595,7 +1609,7 @@ def test_banner_module_imports_only_stdlib_and_the_notifier() -> None:
             assert node.level == 0, node.lineno
             assert node.module, node.lineno
             if node.module == "shell_runner":  # the stdlib-only socket path (#183)
-                assert {a.name for a in node.names} == {"decide_path"}, node.lineno
+                assert {a.name for a in node.names} == {"decide_path", "peer_auth"}, node.lineno
             elif node.module.split(".")[0] == "shell_runner":
                 assert node.module == "shell_runner.notifier", node.lineno
             else:

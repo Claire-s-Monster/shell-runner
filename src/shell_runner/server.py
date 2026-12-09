@@ -4012,7 +4012,7 @@ async def _dispatch_tool_call(request: Request, params: dict[str, Any]) -> dict[
     tool_name = params.get("name")
     arguments = params.get("arguments", {})
 
-    if tool_name in _HUMAN_ONLY_TOOLS:
+    if isinstance(tool_name, str) and tool_name in _HUMAN_ONLY_TOOLS:
         # #183: decisions and revokes are made by a human in the banner or web UI. The tools
         # stay listed (cached tool lists keep working) and always refuse, before any
         # argument is parsed or anything is read.

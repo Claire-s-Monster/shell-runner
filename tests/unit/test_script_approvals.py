@@ -823,6 +823,36 @@ def test_user_version_is_the_schema_version_and_init_is_idempotent(tmp_path: Pat
     assert _version() == SCHEMA_VERSION
 
 
+def test_upgrade_from_schema_1_expires_unspent_approve_tokens(tmp_path: Path) -> None:
+    """Tokens minted before human-only decisions (#183) carry a self-asserted approver."""
+    path = tmp_path / "legacy.sqlite3"
+    db = Persistence(db_path=path)
+    pid = db.create_pending_prompt(
+        agent_id="a",
+        cwd="/tmp",
+        raw_cmd="pip install x",
+        normalized_template="pip install <pkg>",
+        command_tier=4,
+        matched_rule_category="package",
+        decision_path=["T4 match"],
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE pending_prompts SET approve_token = 'legacy-token' WHERE id = ?", (pid,)
+        )
+        conn.execute("PRAGMA user_version = 1")
+    db.close()
+
+    db = Persistence(db_path=path)
+    assert db.peek_approve_token(token="legacy-token") is None
+
+    # a token minted by the current version survives a restart
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE pending_prompts SET approve_token = 'new-token' WHERE id = ?", (pid,))
+    db.close()
+    assert Persistence(db_path=path).peek_approve_token(token="new-token") is not None
+
+
 def test_an_erroring_epoch_guard_stops_a_script_run(
     client: TestClient,
     db: Persistence,

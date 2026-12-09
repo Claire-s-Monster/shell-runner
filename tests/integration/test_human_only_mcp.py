@@ -79,6 +79,21 @@ def test_shell_approve_pending_refuses() -> None:
     assert srv.db.get_deny_ban("pip install requests") is None
 
 
+@pytest.mark.parametrize("name", [["shell_approve_pending"], {"a": 1}])
+def test_unhashable_tool_name_is_an_unknown_tool_not_an_internal_error(name: Any) -> None:
+    resp = TestClient(srv.app).post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": {}},
+        },
+    )
+    assert resp.status_code == 200
+    assert "human_only" not in resp.text
+
+
 def test_shell_revoke_script_approval_refuses() -> None:
     out = _call("shell_revoke_script_approval", {"id": 1, "approver_agent_id": "primary"})
     assert out["human_only"] is True

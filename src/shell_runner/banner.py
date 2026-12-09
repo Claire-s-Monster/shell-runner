@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from shell_runner import decide_path
+from shell_runner import decide_path, peer_auth
 from shell_runner.notifier import Snapshot, clean
 
 MAX_ROWS = 3  # rows on the banner; the view model (Task 4) fills exactly this many slots
@@ -588,6 +588,7 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         try:
             sock.settimeout(self.timeout)
             sock.connect(self.socket_path)
+            peer_auth.verify_server_peer(sock)  # never send a decision to an impostor
         except BaseException:
             sock.close()
             raise

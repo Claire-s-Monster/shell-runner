@@ -177,6 +177,31 @@ T0_DENY: list[Rule] = [
         match_target="raw",
         reason="the human decision units' files may not be changed by an agent (#183)",
     ),
+    # The user manager is the other way to run something as an allowlisted unit: any write into
+    # a user-unit directory (not just the default unit names, the allowlist is configurable),
+    # the manager's environment (read by the next daemon start) and its D-Bus API.
+    Rule(
+        r"(?:>|\btee\b|\bcp\b|\bmv\b|\bln\b|\binstall\b|\bsed\s+-i|\brm\b|\bchmod\b|\btouch\b|"
+        r"\bmkdir\b|\btruncate\b)[^\n]*systemd/(?:user(?:\.control)?|transient)\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="user-manager unit directories may not be changed by an agent (#183)",
+    ),
+    Rule(
+        r"\bsystemctl\b[^;&|\n]*\s(?:set-environment|unset-environment|import-environment)\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="the user manager's environment may not be changed by an agent (#183)",
+    ),
+    Rule(
+        r"\b(?:busctl|gdbus|dbus-send|qdbus[0-9-]*)\b[^\n]*systemd1\b",
+        Tier.DENY,
+        "human-only",
+        match_target="raw",
+        reason="direct D-Bus calls to the user manager are refused (#183)",
+    ),
     Rule(
         r"(?:>\s*|\btee\b[^\n]*)\S*cgroup\.(?:procs|threads)\b",
         Tier.DENY,
