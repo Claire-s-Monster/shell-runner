@@ -52,17 +52,29 @@ def test_restart_policy_is_in_the_service_section() -> None:
 def test_bound_to_the_graphical_session() -> None:
     unit = _unit()
     assert unit["Unit"]["PartOf"] == "graphical-session.target"
-    assert unit["Unit"]["After"] == "graphical-session.target"
+    assert unit["Unit"]["After"] == "graphical-session.target shell-runner.service"
     assert unit["Install"]["WantedBy"] == "graphical-session.target"
 
 
 def test_paths_are_absolute_with_percent_h() -> None:
     service = _unit()["Service"]
     assert service["WorkingDirectory"] == "%h/ClaudeCode/Servers/shell-runner/development"
-    assert service["Environment"] == "PYTHONPATH=%h/ClaudeCode/Servers/shell-runner/development/src"
+    environment = [
+        line.removeprefix("Environment=")
+        for line in UNIT_FILE.read_text().splitlines()
+        if line.startswith("Environment=")
+    ]
+    assert environment == [
+        "PYTHONPATH=%h/ClaudeCode/Servers/shell-runner/development/src",
+        "SHELL_RUNNER_DECIDE_SOCKET=%t/shell-runner/decide.sock",
+    ]
 
 
-def test_execstart_module_and_documented_flags_match_banner_ui() -> None:
+def test_execstart_module_and_documented_flags_match_banner_ui(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # tests/conftest.py turns the decision socket off; the unit sets it (#183)
+    monkeypatch.setenv("SHELL_RUNNER_DECIDE_SOCKET", "/run/user/1/shell-runner/decide.sock")
     tokens = _unit()["Service"]["ExecStart"].split()
     module_name = tokens[tokens.index("-m") + 1]
     assert module_name == "shell_runner.banner_ui"

@@ -9,6 +9,12 @@ WorkingDirectory=/home/memento/ClaudeCode/Servers/shell-runner/development
 Environment=SHELL_RUNNER_DB=/home/memento/.local/share/shell-runner/telemetry.sqlite3
 Environment=SHELL_RUNNER_HOST=127.0.0.1
 Environment=SHELL_RUNNER_PORT=4111
+# Human-only decision socket (#183): prompt decisions and revokes are accepted only here,
+# from the shell-runner-banner / shell-runner-ui units (kernel-checked peer). systemd
+# creates %t/shell-runner 0700 on start and removes it on stop.
+RuntimeDirectory=shell-runner
+RuntimeDirectoryMode=0700
+Environment=SHELL_RUNNER_DECIDE_SOCKET=%t/shell-runner/decide.sock
 # Allowed cwd roots come from ~/.config/shell-runner/cwd-roots.toml (send SIGHUP to
 # reload without restart). Do NOT set SHELL_RUNNER_CWD_ROOT(S) here: all sources are
 # merged, so e.g. SHELL_RUNNER_CWD_ROOT=/ would silently disable the cwd jail.
