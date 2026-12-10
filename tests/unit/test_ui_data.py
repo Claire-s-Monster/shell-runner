@@ -192,6 +192,127 @@ def test_approve_prompt_raises_on_http_error() -> None:
         approve_prompt("pid-x", "deny")
 
 
+def _fake_http_response(payload: dict) -> MagicMock:
+    response = MagicMock()
+    response.json.return_value = payload
+    return response
+
+
+def test_list_deny_bans_posts_and_unwraps() -> None:
+    from ui.data import list_deny_bans
+
+    with patch("ui.data.httpx.post", return_value=_fake_http_response({"bans": [{"a": 1}]})) as m:
+        assert list_deny_bans("http://h", limit=5, timeout=1.0) == [{"a": 1}]
+    assert m.call_args.args == ("http://h/deny_bans",)
+    assert m.call_args.kwargs["json"] == {"limit": 5}
+
+
+def test_list_script_approvals_posts_and_unwraps() -> None:
+    from ui.data import list_script_approvals
+
+    resp = _fake_http_response({"approvals": [{"id": 1}]})
+    with patch("ui.data.httpx.post", return_value=resp) as m:
+        assert list_script_approvals("http://h", include_revoked=True) == [{"id": 1}]
+    assert m.call_args.args == ("http://h/script_approvals",)
+    assert m.call_args.kwargs["json"] == {"include_revoked": True}
+
+
+@pytest.mark.parametrize(("flag", "expected"), [(False, "false"), (True, "true")])
+def test_list_extra_path_dirs_gets_and_unwraps(flag: bool, expected: str) -> None:
+    from ui.data import list_extra_path_dirs
+
+    with patch("ui.data.httpx.get", return_value=_fake_http_response({"dirs": [{"id": 2}]})) as m:
+        assert list_extra_path_dirs("http://h", include_revoked=flag) == [{"id": 2}]
+    assert m.call_args.args == ("http://h/extra_path_dirs",)
+    assert m.call_args.kwargs["params"] == {"include_revoked": expected}
+
+
+def test_revoke_deny_ban_posts_the_command_key() -> None:
+    from ui.data import revoke_deny_ban
+
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        assert revoke_deny_ban("key-1") == {"applied": True}
+    assert client.post.call_args.args == ("/deny_bans/revoke",)
+    assert client.post.call_args.kwargs["json"] == {"command_key": "key-1"}
+
+
+def test_revoke_script_approval_and_dir_post_id_and_reason() -> None:
+    from ui.data import revoke_extra_path_dir, revoke_script_approval
+
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        revoke_script_approval(7, "no longer needed")
+        assert client.post.call_args.args == ("/script_approvals/revoke",)
+        assert client.post.call_args.kwargs["json"] == {"id": 7, "reason": "no longer needed"}
+        revoke_extra_path_dir(9, "stale")
+        assert client.post.call_args.args == ("/extra_path_dirs/revoke",)
+        assert client.post.call_args.kwargs["json"] == {"id": 9, "reason": "stale"}
+
+
+def test_blank_reason_becomes_none() -> None:
+    from ui.data import revoke_extra_path_dir, revoke_script_approval
+
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        revoke_script_approval(7)
+        assert client.post.call_args.kwargs["json"]["reason"] is None
+        revoke_extra_path_dir(9, "")
+        assert client.post.call_args.kwargs["json"]["reason"] is None
+
+
+def test_revoke_functions_send_no_approver_agent_id() -> None:
+    import inspect
+
+    from ui import data
+
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        data.revoke_deny_ban("k")
+        assert "approver_agent_id" not in client.post.call_args.kwargs["json"]
+        data.revoke_script_approval(1, "r")
+        assert "approver_agent_id" not in client.post.call_args.kwargs["json"]
+        data.revoke_extra_path_dir(1, "r")
+        assert "approver_agent_id" not in client.post.call_args.kwargs["json"]
+    for fn in (data.revoke_deny_ban, data.revoke_script_approval, data.revoke_extra_path_dir):
+        assert "approver_agent_id" not in inspect.signature(fn).parameters
+
+
+def test_revoke_functions_raise_on_http_error() -> None:
+    from ui import data
+
+    client = _fake_decide_client()
+    client.post.return_value.raise_for_status.side_effect = RuntimeError("403")
+    with patch("ui.data._decide_client", return_value=client):
+        for call in (
+            lambda: data.revoke_deny_ban("k"),
+            lambda: data.revoke_script_approval(1),
+            lambda: data.revoke_extra_path_dir(1),
+        ):
+            with pytest.raises(RuntimeError):
+                call()
+
+
+def test_revoke_functions_never_use_tcp_post() -> None:
+    from ui import data
+
+    client = _fake_decide_client()
+    with (
+        patch("ui.data._decide_client", return_value=client),
+        patch("ui.data.httpx.post", side_effect=AssertionError("TCP used")),
+    ):
+        data.revoke_deny_ban("k")
+        data.revoke_script_approval(1)
+        data.revoke_extra_path_dir(1)
+
+
+def test_list_only_routes_are_not_decision_paths() -> None:
+    from shell_runner import decide_server
+
+    assert "/deny_bans" not in decide_server.DECISION_PATHS
+    assert "/script_approvals" not in decide_server.DECISION_PATHS
+
+
 @pytest.mark.parametrize(
     "env",
     [

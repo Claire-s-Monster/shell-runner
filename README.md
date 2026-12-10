@@ -56,6 +56,9 @@ Pages:
 - **Dashboard** — recent shell calls read directly from the telemetry DB.
 - **Pending Prompts** — non-expired, unapproved prompts; approve
   (`approve_once` / `approve_template` / `approve_template_global`) or deny.
+- **Revoke (page 3)** — lists deny bans, script approvals and trusted PATH dirs; its
+  Revoke buttons use the decision socket, so it needs `shell-runner-ui.service`. The
+  normal way to run the UI is `systemctl --user enable --now shell-runner-ui`.
 
 ### Rule refinement (Pending Prompts page)
 
@@ -90,9 +93,12 @@ into an issue.
 Decisions from this UI POST `/approve_pending` over the human-only decision
 socket (see [Human-only decisions](#human-only-decisions-183)); they carry no
 approver id. The server accepts them only while the UI runs as
-`shell-runner-ui.service` (a unit file for it comes in PR2); until then every
-decision from the UI gets a 403 `human-only: peer is not a decision surface ...`,
-which the page shows. The UI reads the telemetry DB read-only and reads health from
+`shell-runner-ui.service`. Install it from `scripts/shell-runner-ui.service.example`
+(`pixi install -e ui`, copy to `~/.config/systemd/user/shell-runner-ui.service`,
+`systemctl --user daemon-reload`, `systemctl --user enable --now shell-runner-ui`).
+A UI started from a terminal (`pixi run ui`) still gets a 403
+`human-only: peer is not a decision surface ...` on every decision, which the page
+shows. The UI reads the telemetry DB read-only and reads health from
 `$SHELL_RUNNER_API_URL` (default `http://127.0.0.1:4111`).
 
 ## Desktop approval tray
@@ -213,11 +219,11 @@ unix socket, from a peer the kernel vouches for:
   to `127.0.0.1` / `localhost:4111` with curl, wget, httpie/xh and similar (read-only
   GETs stay allowed, T3) and websocket clients aimed at the UI port `8511`.
 
-**Revoking in PR1 (interim gap).** Neither the banner nor the UI has a revoke screen
-yet (PR2). To lift a deny ban or revoke a script rule or trusted PATH dir by hand, run
-from your own terminal (not through an agent). It works while no
-`shell-runner-ui.service` unit is installed or loaded, which is the case in PR1 (systemd
-refuses a transient unit whose name is taken):
+**Revoking.** The primary path is the UI's Revoke page (page 3), which lifts deny bans,
+script approvals and trusted PATH dirs. The banner still has no revoke screen. As a
+fallback, to revoke by hand run from your own terminal (not through an agent). It works
+only while `shell-runner-ui.service` is stopped or not installed (systemd refuses a
+transient unit whose name is taken):
 
 ```bash
 systemd-run --user --unit=shell-runner-ui.service --wait --pipe \
@@ -287,13 +293,12 @@ Other residual or deferred points:
   including databases at `user_version` 0.
 - Older servers sharing the same database still accept self-asserted decisions on TCP.
   Drain or upgrade every instance before relying on human-only decisions.
-- The web UI has no unit file yet (`shell-runner-ui.service` comes in PR2), so
-  `streamlit run` from a terminal cannot decide: it is not an allowlisted MainPID. Until
-  PR2 only the banner and the interim `systemd-run` path above can decide.
+- The web UI now has a unit (`shell-runner-ui.service`). A streamlit started from a
+  terminal cannot decide: it is not an allowlisted MainPID.
 - Without SO_PEERPIDFD (Linux < 6.5) the peer cannot be pinned and every decision is
   refused.
-- The banner (and later the UI) run code from the `development/` checkout, which agents
-  can edit (see 1 above). PR2 should run them from a read-only install.
+- The banner and the UI both run code from the `development/` checkout, which agents
+  can edit (see 1 above). Running them from a read-only install is still deferred.
 - An agent that can control systemd user units outside shell-runner (e.g. a raw shell
   that bypasses the classifier) can run its own process as one of the decision units
   while that unit is stopped, or add a drop-in to it. Through shell-runner these
