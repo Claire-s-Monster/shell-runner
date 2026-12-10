@@ -22,7 +22,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "For T3/T4 commands, returns prompt_required with a prompt (id, next_steps): a "
             "human reviews the command in the desktop banner. Pass approval_wait_s=15 and keep "
             "re-issuing the identical call (it re-attaches to the same prompt) until "
-            "prompt.state is 'approved' (then re-issue once more to run it), 'denied' or "
+            "prompt.state is 'approved' (then re-issue once more, with wait_secret set to the "
+            "prompt.wait_secret the call that created the prompt returned, to run it), "
+            "'denied' or "
             "'expired'. Stop on 'denied' (the exact command is then banned for every agent "
             "until the user lifts it); on 'expired' re-issue the identical call (same command, "
             "cwd, agent_id and detach, no approve_token) to open a fresh prompt. "
@@ -32,9 +34,11 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Stop re-issuing once decision is executed or running; if running, poll its job_id. "
             "Do this silently: do not ask the user in chat to confirm or announce "
             "the approval, and do not give up early; the user needs time to read the command. "
-            "A primary session may instead approve via shell_approve_pending; "
-            "shell_wait(prompt_id, agent_id) then returns the approve_token for a re-call with "
-            "the identical command, cwd and agent_id plus approve_token. "
+            "Only a human decides (agents cannot approve, deny or revoke, #183); once "
+            "approved, shell_wait(prompt_id, agent_id, wait_secret) also returns the "
+            "approve_token (wait_secret is prompt.wait_secret of the call that created the "
+            "prompt) for a re-call with the identical command, cwd and agent_id plus "
+            "approve_token and wait_secret. "
             "Set run_in_background=true to spawn asynchronously and get a job_id. "
             "Output is only returned inline if the command finishes within the inline budget "
             "(default 20s, configurable via SHELL_RUNNER_INLINE_BUDGET_S) — a command that is "
@@ -70,7 +74,16 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "approve_token": {
                     "type": ["string", "null"],
                     "description": (
-                        "Token from shell_approve_pending; required to execute T3/T4 commands"
+                        "Token from shell_wait(prompt_id) once a human approved the prompt; "
+                        "required to execute T3/T4 commands via the token path"
+                    ),
+                },
+                "wait_secret": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "The prompt.wait_secret the call that created the prompt returned; "
+                        "required with approve_token and on the token-less re-issue that runs "
+                        "an approved prompt (an approval is refused without it)"
                     ),
                 },
                 "output_mode": {
@@ -140,18 +153,13 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "shell_approve_pending": {
         "description": (
-            "Approve or deny a pending shell command prompt. On approval, returns "
-            "approve_token to pass back to shell_execute, plus an echo of the "
-            "command that was actually approved (raw_cmd, normalized_template, "
-            "cwd, agent_id) so a wrong approval is detectable. "
-            "PRIMARY SESSION ONLY — agents cannot call this themselves. "
-            "approver_agent_id is REQUIRED: the server rejects self-approval and "
-            "non-primary approvers. Call shell_get_pending first to see what a "
-            "prompt_id actually refers to before approving it."
+            "HUMAN-ONLY (#183): always refuses. Prompt decisions are made by a human in "
+            "the desktop banner or web UI; agents cannot approve or deny. Raise the prompt "
+            "with shell_execute and wait (approval_wait_s=15, or shell_wait(prompt_id))."
         ),
         "schema": {
             "type": "object",
-            "required": ["prompt_id", "decision", "approver_agent_id"],
+            "required": ["prompt_id", "decision"],
             "properties": {
                 "prompt_id": {"type": "string"},
                 "decision": {
@@ -178,24 +186,15 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "when the command runs no pinnable script file, or has an env "
                         "assignment prefix (FOO=1 ./x.sh, PATH=...) or an env/exec/sudo-"
                         "style wrapper. Denying or re-deciding the source prompt revokes "
-                        "the rule. List/revoke with shell_list_script_approvals / "
-                        "shell_revoke_script_approval."
+                        "the rule. Listed with shell_list_script_approvals; revoked by a "
+                        "human only."
                     ),
                 },
                 "promote_to_tier": {"type": ["integer", "null"]},
                 "reason": {"type": ["string", "null"]},
                 "approver_agent_id": {
                     "type": "string",
-                    "description": (
-                        "REQUIRED. Identity of the approver — the primary/DENY-capability "
-                        "session, and necessarily distinct from the command's executing "
-                        "agent. Accepts 'primary' or a suffixed form such as "
-                        "'primary-session-<id>'. Omitting it is no longer permitted: the "
-                        "omitted path used to skip the self-approval and capability checks "
-                        "entirely, making it strictly more permissive than supplying it "
-                        "(issue #36). NOTE: agent_id is self-asserted — this is a "
-                        "mitigation, not an authenticated boundary; see issue #29."
-                    ),
+                    "description": "Ignored (#183): the tool always refuses.",
                 },
             },
         },
@@ -260,8 +259,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "relative age ('30m', '24h', '7d', '2w'). decision is an exact match, e.g. "
             "executed|denied|prompt_required|running|observed_externally. flagged_only "
             "applies only if the database has a 'flagged' column; otherwise it is ignored "
-            "and `notes` says so. Approver identity is self-asserted (issue #29): it records "
-            "a claim, not a verified identity. NOTE: Claude Code caches tools/list, so a "
+            "and `notes` says so. Since #183 the approver id of a new decision is the "
+            "kernel-authenticated human surface ('banner' or 'ui'); older rows hold the "
+            "self-asserted id of the time. NOTE: Claude Code caches tools/list, so a "
             "new session is needed to see this tool after the server gains it."
         ),
         "schema": {
@@ -363,7 +363,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Read-only list of approve_script rules (issue #153), newest first: id, template, "
             "paths (realpaths of the pinned script files), sha256 (short pin digest), "
-            "created_at, approved_by (self-asserted, issue #29), source_prompt_id and "
+            "created_at, approved_by (the human surface since #183), source_prompt_id and "
             "revoked_at. A rule is global (every agent) and never expires: it auto-executes "
             "a command whose normalized template matches and whose script realpath(s) and "
             "content are exactly the pinned ones. Revoked rules are listed only with "
@@ -382,20 +382,17 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "shell_revoke_script_approval": {
         "description": (
-            "Revoke one approve_script rule by id (from shell_list_script_approvals); the "
-            "next run of that command prompts again. Recorded in shell_audit "
-            "mode='revocations' (rule_kind='script', cause='revoked'). PRIMARY SESSION ONLY: "
-            "approver_agent_id is REQUIRED and must be a primary identity (self-asserted, "
-            "issue #29)."
+            "HUMAN-ONLY (#183): always refuses. Revoking an approve_script rule is done by a "
+            "human (decision socket: banner/web UI); agents cannot revoke."
         ),
         "schema": {
             "type": "object",
-            "required": ["id", "approver_agent_id"],
+            "required": ["id"],
             "properties": {
                 "id": {"type": "integer", "description": "script approval id"},
                 "approver_agent_id": {
                     "type": "string",
-                    "description": "REQUIRED. 'primary' or 'primary-session-<id>'",
+                    "description": "Ignored (#183): the tool always refuses.",
                 },
                 "reason": {"type": ["string", "null"]},
             },
@@ -404,7 +401,7 @@ TOOLS: dict[str, dict[str, Any]] = {
     "shell_list_extra_path_dirs": {
         "description": (
             "Read-only list of the PATH dirs the approver trusted for approve_script pinning "
-            "(issue #157; trusted via the banner or HTTP only), newest first. Revoked ones "
+            "(issue #157; trusted by a human via the banner only, #183), newest first. Revoked ones "
             "only with include_revoked=true."
         ),
         "schema": {
@@ -416,18 +413,17 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "shell_revoke_extra_path_dir": {
         "description": (
-            "Revoke a trusted PATH dir by id (from shell_list_extra_path_dirs); approve_script "
-            "is refused again while the spawn PATH holds it. PRIMARY SESSION ONLY: "
-            "approver_agent_id is REQUIRED (self-asserted, issue #29)."
+            "HUMAN-ONLY (#183): always refuses. Revoking a trusted PATH dir is done by a "
+            "human (decision socket: banner/web UI); agents cannot revoke."
         ),
         "schema": {
             "type": "object",
-            "required": ["id", "approver_agent_id"],
+            "required": ["id"],
             "properties": {
                 "id": {"type": "integer", "description": "trusted PATH dir id"},
                 "approver_agent_id": {
                     "type": "string",
-                    "description": "REQUIRED. 'primary' or 'primary-session-<id>'",
+                    "description": "Ignored (#183): the tool always refuses.",
                 },
                 "reason": {"type": ["string", "null"]},
             },
@@ -467,7 +463,8 @@ TOOLS: dict[str, dict[str, Any]] = {
             "matched_lines holds the matching lines from the stdout/stderr tails (never a raw "
             "tail). state='waiting' means the job is still running: call shell_wait again. "
             "prompt_id mode (requires agent_id, which must be the agent that got the "
-            "prompt_required): wait for a primary session to decide the prompt. Returns state "
+            "prompt_required): wait for a human to decide the prompt in the desktop banner or "
+            "web UI. Returns state "
             "approved (with approve_token, single-use, for shell_execute), denied (stop), "
             "expired (re-issue the identical shell_execute call to open a fresh prompt) or "
             "waiting (call again); any other agent_id gets state=error. If slots_busy is true "
@@ -490,6 +487,13 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "type": "string",
                     "description": (
                         "Required with prompt_id: the agent_id that created the prompt"
+                    ),
+                },
+                "wait_secret": {
+                    "type": "string",
+                    "description": (
+                        "Required with prompt_id: prompt.wait_secret from the shell_execute "
+                        "call that created the prompt (returned only to that call)"
                     ),
                 },
                 "wait_s": {

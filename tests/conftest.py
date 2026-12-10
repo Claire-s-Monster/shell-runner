@@ -18,6 +18,13 @@ os.environ["SHELL_RUNNER_DB"] = str(
     Path(tempfile.mkdtemp(prefix="shell-runner-tests-")) / "import.sqlite3"
 )
 
+# The server's lifespan binds the human-only decision socket (#183). A test run must never
+# bind (or fight the live server over) the real one: tests that need it set their own path.
+os.environ["SHELL_RUNNER_DECIDE_SOCKET"] = "off"
+
+# The approver id the _human_peer fixture reports for every decision (#183).
+TEST_APPROVER = "banner"
+
 _LIVE_DB_DIR = (Path.home() / ".local/share/shell-runner").resolve()
 
 
@@ -39,6 +46,14 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "systemd: needs a real systemd user manager (skipped by default; "
         "pixi run -e dev pytest tests/integration/test_unit_systemd_smoke.py -m systemd)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_peer_auth: use the real peer_auth.human_approver instead of the test seam (#183)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_wait_secret: keep the production wait_secret check for every prompt row (#183)",
     )
 
 
@@ -68,6 +83,46 @@ def _trusted_spawn_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
     dirs = [*executor.server_env_bin_dirs(), "/usr/local/bin", "/usr/bin", "/bin"]
     monkeypatch.setenv("PATH", ":".join(dict.fromkeys(dirs)))
+
+
+@pytest.fixture(autouse=True)
+def _human_peer(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ONE test seam for human decisions (#183).
+
+    Decisions and revokes are accepted only from an authenticated human peer on the decision
+    socket. TestClient/ASGITransport requests carry no peer, so every test that approves as
+    setup gets peer_auth.human_approver patched to return TEST_APPROVER ("banner"). Tests
+    marked ``real_peer_auth`` keep the real check. Indirect-parametrize this fixture
+    (``@pytest.mark.parametrize("_human_peer", ["ui"], indirect=True)``) for another id.
+    Production has no equivalent switch (tests/unit/test_human_only_guard.py).
+    """
+    if request.node.get_closest_marker("real_peer_auth"):
+        return
+    from shell_runner import peer_auth
+
+    approver = getattr(request, "param", TEST_APPROVER)
+    monkeypatch.setattr(peer_auth, "human_approver", lambda _scope: approver)
+
+
+@pytest.fixture(autouse=True)
+def _wait_secret_seam(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The test seam for the per-prompt capability (#183).
+
+    The token flows of existing tests predate it: a test that supplies NO wait_secret passes
+    the check. A test that supplies one is checked for real. Tests marked
+    ``real_wait_secret`` keep the production check unconditionally
+    (tests/integration/test_wait_secret.py). Production has no such switch.
+    """
+    if request.node.get_closest_marker("real_wait_secret"):
+        return
+    from shell_runner.persistence import Persistence
+
+    real = Persistence._secret_ok
+
+    def check(stored_sha: str | None, secret: str | None) -> bool:
+        return True if secret is None else real(stored_sha, secret)
+
+    monkeypatch.setattr(Persistence, "_secret_ok", staticmethod(check))
 
 
 @pytest.fixture(autouse=True)

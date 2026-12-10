@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -328,6 +329,12 @@ CREATE TABLE IF NOT EXISTS rule_epoch (
     epoch INTEGER NOT NULL
 );
 
+-- #183: set once, when one-run approvals from before human-only decisions were expired.
+CREATE TABLE IF NOT EXISTS legacy_grants_expired (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    at TEXT NOT NULL
+);
+
 -- issue #157: PATH dirs the approver trusted, besides the system/configured/env-bin dirs.
 -- Executables found there are pinned for approve_script. Revoked rows are kept as the record.
 CREATE TABLE IF NOT EXISTS extra_path_dirs (
@@ -509,6 +516,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("pending_prompts", "script_approval_sha256", "TEXT"),
     # issue #157: JSON list of the spawn PATH dirs that made approve_script unavailable
     ("pending_prompts", "untrusted_path_dirs", "TEXT"),
+    # #183: sha256 of the per-prompt capability only the creating shell_execute call receives
+    ("pending_prompts", "wait_secret_sha", "TEXT"),
 )
 
 JOB_KINDS = frozenset({"process", "monitor", "unit"})
@@ -639,6 +648,15 @@ def parse_time_bound(value: str, now: datetime | None = None) -> str:
     return parsed.astimezone(UTC).isoformat()
 
 
+class WaitSecretError(Exception):
+    """An approved prompt exists but the caller did not present its wait_secret (#183)."""
+
+
+def secret_sha(secret: str) -> str:
+    """Digest under which a prompt's wait_secret capability is stored (#183)."""
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
 class Persistence:
     def __init__(self, db_path: Path | str = DEFAULT_DB_PATH) -> None:
         self.db_path = Path(db_path)
@@ -660,7 +678,38 @@ class Persistence:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("INSERT OR IGNORE INTO rule_epoch (id, epoch) VALUES (1, 0)")
             self._migrate_schema(conn)
+            self._expire_legacy_grants(conn)
             self._purge_sentinel_verb_rules(conn)
+
+    @staticmethod
+    def _expire_legacy_grants(conn: sqlite3.Connection) -> None:
+        """Once per database: unspent one-run approvals from before #183 stop being usable.
+
+        Their approver id was caller-supplied, not a verified human decision. The rows are
+        kept (audit history) but marked consumed with their token cleared, so neither the
+        token path nor consume_approval_by_command accepts them; a human re-decides. A marker
+        row (not PRAGMA user_version, which an older instance rewrites at every start) makes
+        this run once, and the check, the update and the marker share one transaction.
+        """
+        if conn.isolation_level is not None:
+            raise RuntimeError("legacy grant migration requires isolation_level=None")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if conn.execute("SELECT 1 FROM legacy_grants_expired").fetchone() is None:
+                now = _now_utc()
+                placeholders = ",".join("?" for _ in _ONE_RUN_DECISIONS)
+                conn.execute(
+                    "UPDATE pending_prompts SET approve_token = NULL, consumed_at = ? "  # noqa: S608
+                    f"WHERE approved_at IS NOT NULL AND consumed_at IS NULL "
+                    f"AND approve_decision IN ({placeholders})",
+                    (now, *_ONE_RUN_DECISIONS),
+                )
+                conn.execute("INSERT INTO legacy_grants_expired (id, at) VALUES (1, ?)", (now,))
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        conn.execute("COMMIT")
 
     @staticmethod
     def _bump_rule_epoch(conn: sqlite3.Connection) -> None:
@@ -731,7 +780,12 @@ class Persistence:
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in existing:
                 # table/column/type come from the constant above, never user input.
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")  # noqa: S608
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")  # noqa: S608
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc):
+                        raise
+                    continue  # another initialiser added it between our check and the ALTER
                 if (table, column) == ("jobs", "kind"):
                     # Only on the migration that adds the column: before it, a
                     # pid-less job was necessarily a shell_monitor task.
@@ -1143,6 +1197,7 @@ class Persistence:
         script_paths: str | None = None,
         script_approval_sha256: str | None = None,
         untrusted_path_dirs: list[str] | None = None,
+        wait_secret_sha: str | None = None,
     ) -> str:
         """Insert a pending prompt; script_sha256/script_paths hold the #95 content pin,
         script_approval_sha256 the pin an approve_script would bind (#153),
@@ -1157,8 +1212,8 @@ class Persistence:
                     id, created_at, expires_at, agent_id, cwd, raw_cmd,
                     normalized_template, command_tier, matched_rule_category,
                     decision_path_json, detach, script_sha256, script_paths,
-                    script_approval_sha256, untrusted_path_dirs
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    script_approval_sha256, untrusted_path_dirs, wait_secret_sha
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
@@ -1176,9 +1231,25 @@ class Persistence:
                     script_paths,
                     script_approval_sha256,
                     json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None,
+                    wait_secret_sha,
                 ),
             )
         return prompt_id
+
+    def wait_secret_matches(self, prompt_id: str, secret: str | None) -> bool:
+        """Whether ``secret`` is the capability issued with prompt ``prompt_id`` (#183)."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT wait_secret_sha FROM pending_prompts WHERE id = ?", (prompt_id,)
+            ).fetchone()
+        return row is not None and self._secret_ok(row["wait_secret_sha"], secret)
+
+    @staticmethod
+    def _secret_ok(stored_sha: str | None, secret: str | None) -> bool:
+        """The one place a presented wait_secret is compared with the stored digest."""
+        if not secret or not stored_sha:
+            return False  # rows without a stored secret (legacy) never match
+        return hmac.compare_digest(stored_sha, secret_sha(secret))
 
     def create_or_reattach_prompt(
         self,
@@ -1195,6 +1266,7 @@ class Persistence:
         script_paths: str | None = None,
         script_approval_sha256: str | None = None,
         untrusted_path_dirs: list[str] | None = None,
+        wait_secret_sha: str | None = None,
     ) -> tuple[dict, bool]:
         """Reuse an identical open prompt, else insert one (issue #119).
 
@@ -1242,6 +1314,7 @@ class Persistence:
                     script_paths=script_paths,
                     script_approval_sha256=script_approval_sha256,
                     untrusted_path_dirs=untrusted_path_dirs,
+                    wait_secret_sha=wait_secret_sha,
                 )
             )
             row = conn.execute(
@@ -1255,8 +1328,8 @@ class Persistence:
     ) -> str | None:
         """Record a decision on a prompt (approve or deny) and who made it.
 
-        approver_agent_id is self-asserted by the caller (issue #29): it records
-        the claim, not a verified identity. Thin wrapper over decide_prompt
+        approver_agent_id is whatever the caller passes; the server passes the
+        kernel-authenticated human surface (#183). Thin wrapper over decide_prompt
         (no rule creation); a deny revokes the prompt's rules (issue #94).
         """
         return self.decide_prompt(
@@ -2011,7 +2084,13 @@ class Persistence:
         }
 
     def consume_approval_by_command(
-        self, *, raw_cmd: str, cwd: str, agent_id: str, detach: bool = False
+        self,
+        *,
+        raw_cmd: str,
+        cwd: str,
+        agent_id: str,
+        detach: bool = False,
+        wait_secret: str | None = None,
     ) -> dict | None:
         """Atomically find and consume a durable approve_once approval by command.
 
@@ -2037,7 +2116,8 @@ class Persistence:
                 """
                 SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                        command_tier, matched_rule_category, expires_at, consumed_at,
-                       approve_decision, script_sha256, script_approval_sha256
+                       approve_decision, script_sha256, script_approval_sha256,
+                       wait_secret_sha
                 FROM pending_prompts
                 WHERE raw_cmd = ? AND cwd = ? AND agent_id = ? AND detach = ?
                   AND approved_at IS NOT NULL AND consumed_at IS NULL
@@ -2053,6 +2133,11 @@ class Persistence:
             if row["expires_at"] < now:
                 conn.execute("ROLLBACK")
                 return None
+            # #183: the grant belongs to the call that created the prompt (its wait_secret);
+            # a missing or wrong secret leaves it unspent.
+            if not self._secret_ok(row["wait_secret_sha"], wait_secret):
+                conn.execute("ROLLBACK")
+                raise WaitSecretError("wait_secret does not match the approved prompt")
             conn.execute(
                 "UPDATE pending_prompts SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
                 (now, row["id"]),
@@ -2066,9 +2151,11 @@ class Persistence:
         Used when a detach cap recheck refuses after the approval was consumed (default:
         only a consumed detach prompt is touched), and, with ``detach_only=False``, when
         the execution-time classify recheck times out, or when the pre-spawn deny-ban guard
-        refuses the command or its ban lookup fails (issue #181: a ban never burns a one-shot
-        grant, which stays usable if the ban is later lifted). Returns whether a row changed.
-        Expiry still applies, so this never extends an approval's lifetime.
+        refuses the command or its ban lookup fails (issue #181: a ban does not burn a one-shot
+        grant, which stays usable if the ban is later lifted). Best effort: if this UPDATE
+        itself fails, the caller logs it and the grant stays consumed (burned) (#184).
+        Returns whether a row changed. Expiry still applies, so this never extends an
+        approval's lifetime.
         """
         with self._write_conn() as conn:
             cur = conn.execute(
@@ -2209,7 +2296,7 @@ class Persistence:
     ) -> int:
         """Persist a template approval. Replaces any prior approval for the
         same (template, agent_id) pair. agent_id=None means global approval.
-        approved_by is the (self-asserted) approver identity. Returns the row id.
+        approved_by is the approver identity (the human surface since #183). Returns the row id.
         Delete+insert run in one transaction. Prompt-driven approvals should use
         decide_prompt so the decision and rule are atomic (issue #94).
         """

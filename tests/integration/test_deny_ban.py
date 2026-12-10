@@ -58,7 +58,7 @@ def test_deny_writes_a_ban_row(client: TestClient, tmp_path: Path) -> None:
     assert row["command"] == COMMAND
     assert row["cwd"] == str(tmp_path)
     assert row["prompt_id"] == pid
-    assert row["denied_by"] == "primary"
+    assert row["denied_by"] == "banner"  # the authenticated surface (#183)
     assert row["denied_at"]
 
 
@@ -152,14 +152,21 @@ def test_revoke_by_command_key(client: TestClient, tmp_path: Path) -> None:
     assert _execute(client, tmp_path)["decision"] == "prompt_required"
 
 
-def test_revoke_requires_a_primary_identity_and_an_existing_ban(
-    client: TestClient, tmp_path: Path
+def test_revoke_requires_a_human_peer_and_an_existing_ban(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _banned_prompt(client, tmp_path)
-    body = {"command": COMMAND}
-    assert client.post("/deny_bans/revoke", json=body).status_code == 403
-    agent_body = {**body, "approver_agent_id": AGENT}
-    assert client.post("/deny_bans/revoke", json=agent_body).status_code == 403
+    from shell_runner import peer_auth
+
+    def no_peer(_scope: object) -> str:
+        raise peer_auth.HumanOnlyError(peer_auth.HUMAN_ONLY_DETAIL)
+
+    with monkeypatch.context() as m:  # TCP: no authenticated peer (#183)
+        m.setattr(peer_auth, "human_approver", no_peer)
+        body = {"command": COMMAND}
+        assert client.post("/deny_bans/revoke", json=body).status_code == 403
+        agent_body = {**body, "approver_agent_id": "primary"}
+        assert client.post("/deny_bans/revoke", json=agent_body).status_code == 403
     assert _execute(client, tmp_path)["decision"] == "denied"  # still banned
     unknown = {"command": "never denied", "approver_agent_id": "primary"}
     assert client.post("/deny_bans/revoke", json=unknown).status_code == 404
@@ -526,6 +533,165 @@ def test_classify_reports_banned(client: TestClient, tmp_path: Path) -> None:
     data = client.post("/classify", json=body).json()
     assert data["banned"] is True
     assert data["decision_preview"] == "would_deny"
+
+
+# --- #184: tighter deny-ban tests ------------------------------------------------------------
+
+
+def _ctx(approval_id: str | None = "p-1") -> srv._DispatchContext:
+    return srv._DispatchContext(
+        template=COMMAND,
+        command_tier=3,
+        final_tier=3,
+        matched_rule_pattern=None,
+        matched_rule_category=None,
+        decision_path=["token"],
+        normalizer_warnings=[],
+        protected_path_match=None,
+        flagged=0,
+        approval_id=approval_id,
+    )
+
+
+def _failing_restore(*_args: object, **_kwargs: object) -> bool:
+    raise OSError("restore failed")
+
+
+async def test_a_failing_restore_never_masks_a_failed_ban_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both the ban lookup and the grant restore fail: the lookup's exception wins."""
+    from shell_runner.models import ExecuteRequest
+
+    original = RuntimeError("lookup failed")
+
+    def lookup(_command: str) -> None:
+        raise original
+
+    monkeypatch.setattr(srv.db, "get_deny_ban", lookup)
+    monkeypatch.setattr(srv.db, "restore_approval", _failing_restore)
+    req = ExecuteRequest(command=COMMAND, cwd=str(tmp_path), agent_id=AGENT)
+    with pytest.raises(RuntimeError) as info:
+        await srv._ban_guard(req, _ctx(), None, 0.0)
+    assert info.value is original
+    assert "could not restore approval p-1" in caplog.text
+
+
+async def test_a_failing_restore_never_masks_a_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cancelled while the ban lookup runs and the restore fails: still CancelledError."""
+    import asyncio
+    import threading
+
+    from shell_runner.models import ExecuteRequest
+
+    started, release = threading.Event(), threading.Event()
+    restores: list[str] = []
+
+    def slow_lookup(_command: str) -> None:
+        started.set()
+        release.wait(5)
+
+    def failing_restore(prompt_id: str, **_kwargs: object) -> bool:
+        restores.append(prompt_id)
+        raise OSError("restore failed")
+
+    monkeypatch.setattr(srv.db, "get_deny_ban", slow_lookup)
+    monkeypatch.setattr(srv.db, "restore_approval", failing_restore)
+    req = ExecuteRequest(command=COMMAND, cwd=str(tmp_path), agent_id=AGENT)
+    task = asyncio.create_task(srv._ban_guard(req, _ctx(), None, 0.0))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert restores == ["p-1"]  # the grant restore was attempted
+    assert "could not restore approval p-1" in caplog.text
+
+
+async def test_ban_during_the_reprompt_scan_creates_no_replacement_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan race inside _reprompt_script_changed (not just initial prompt creation)."""
+    import time
+
+    from shell_runner.models import ExecuteRequest
+
+    req = ExecuteRequest(command=COMMAND, cwd=str(tmp_path), agent_id=AGENT)
+    cls = await srv.offload.classify_async(COMMAND, str(tmp_path), AGENT)
+    real = srv._untrusted_dirs_for
+
+    def scan_with_a_racing_deny(*args: object, **kwargs: object) -> object:
+        _ban_now(COMMAND, tmp_path)  # the last preparation step before the replacement prompt
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(srv, "_untrusted_dirs_for", scan_with_a_racing_deny)
+    before = _prompt_count()
+    resp = await srv._reprompt_script_changed(req, cls, time.monotonic())
+    assert resp.decision == "denied"
+    assert resp.prompt is None
+    assert _prompt_count() == before
+    with srv.db._conn() as conn:
+        row = conn.execute(
+            "SELECT decision, decision_path_json FROM shell_calls WHERE id = ?",
+            (resp.telemetry_id,),
+        ).fetchone()
+    assert row["decision"] == "denied"
+    assert "deny_ban" in row["decision_path_json"]
+
+
+async def test_reprompt_without_a_ban_creates_the_replacement_prompt(tmp_path: Path) -> None:
+    """Control for the scan-race test: the same call opens a replacement prompt."""
+    import time
+
+    from shell_runner.models import ExecuteRequest
+
+    req = ExecuteRequest(command=COMMAND, cwd=str(tmp_path), agent_id=AGENT)
+    cls = await srv.offload.classify_async(COMMAND, str(tmp_path), AGENT)
+    before = _prompt_count()
+    resp = await srv._reprompt_script_changed(req, cls, time.monotonic())
+    assert resp.decision == "prompt_required"
+    assert _prompt_count() == before + 1
+
+
+@pytest.mark.parametrize("kind", ["template", "verb"])
+async def test_denied_by_ban_writes_the_rule_columns_on_the_audit_row(
+    tmp_path: Path, kind: str
+) -> None:
+    """_denied_by_ban itself (not via _ban_guard) forwards cls.approval_rule to the audit row,
+    so dropping that forwarding fails this test."""
+    import dataclasses
+    import time
+
+    from shell_runner.classifier import ApprovalRuleMatch
+    from shell_runner.models import ExecuteRequest
+
+    req = ExecuteRequest(command=COMMAND, cwd=str(tmp_path), agent_id=AGENT)
+    cls = await srv.offload.classify_async(COMMAND, str(tmp_path), AGENT)
+    rule = ApprovalRuleMatch(kind, 42, "expr <n> + <n>", "honoured")
+    cls = dataclasses.replace(cls, approval_rule=rule)
+    _ban_now(COMMAND, tmp_path)
+    ban = srv.db.get_deny_ban(COMMAND)
+    assert ban is not None
+    resp = await srv._denied_by_ban(req, cls, ban, None, time.monotonic())
+    assert resp.decision == "denied"
+    with srv.db._conn() as conn:
+        row = conn.execute(
+            "SELECT decision, decision_path_json, approval_rule_kind, approval_rule_id, "
+            "approval_rule_text, approval_rule_outcome FROM shell_calls WHERE id = ?",
+            (resp.telemetry_id,),
+        ).fetchone()
+    assert row["decision"] == "denied"
+    assert "deny_ban" in row["decision_path_json"]
+    assert (
+        row["approval_rule_kind"],
+        row["approval_rule_id"],
+        row["approval_rule_text"],
+        row["approval_rule_outcome"],
+    ) == (kind, 42, "expr <n> + <n>", "honoured")
 
 
 def test_deny_of_a_closed_prompt_still_bans_and_says_so(client: TestClient, tmp_path: Path) -> None:

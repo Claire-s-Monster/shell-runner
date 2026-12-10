@@ -140,7 +140,8 @@ def test_prompt_required_carries_next_steps(client: TestClient, tmp_path: Path) 
     prompt = resp.json()["prompt"]
     assert prompt["id"] in prompt["next_steps"]
     assert "shell_wait(prompt_id=" in prompt["next_steps"]
-    assert "shell_approve_pending" in prompt["next_steps"]
+    assert "shell_approve_pending" not in prompt["next_steps"]  # human-only (#183)
+    assert "desktop banner or web UI" in prompt["why"]
 
 
 def test_prompt_required_next_steps_say_wait_for_the_banner(
@@ -168,7 +169,7 @@ def test_waiting_next_steps_say_keep_waiting_silently(client: TestClient, tmp_pa
     assert "stop" in steps and "fresh prompt" in steps
     assert "desktop banner" in steps
     assert "silently" in steps
-    assert "shell_approve_pending" in steps
+    assert "shell_approve_pending" not in steps  # human-only (#183)
 
 
 def test_full_flow_wait_returns_token_and_execute_succeeds(

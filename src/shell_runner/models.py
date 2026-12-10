@@ -32,6 +32,14 @@ class ExecuteRequest(BaseModel):
     )
     agent_id: str
     approve_token: str | None = None
+    wait_secret: str | None = Field(
+        default=None,
+        description=(
+            "The prompt.wait_secret the shell_execute call that created the prompt returned. "
+            "Required with approve_token, and on the token-less re-issue that runs an approved "
+            "prompt: an approval is useless without it (#183)."
+        ),
+    )
     output_mode: Literal["inline", "file", "summarize"] = "inline"
     run_in_background: bool = Field(
         default=False,
@@ -76,6 +84,9 @@ class ExecutePromptInfo(BaseModel):
     why: str
     next_steps: str = ""
     detach: bool = False
+    # #183: capability for shell_wait(prompt_id) and approve_token runs; returned only to
+    # the call that created the prompt (None on a re-attached call).
+    wait_secret: str | None = None
     # issue #119: reattached is True when this call reused an identical open prompt;
     # state and waited_s are set only when approval_wait_s made the call wait.
     reattached: bool = False
@@ -461,6 +472,13 @@ class ShellWaitRequest(BaseModel):
     agent_id: str | None = Field(
         default=None,
         description="Required with prompt_id; must equal the agent_id that created the prompt.",
+    )
+    wait_secret: str | None = Field(
+        default=None,
+        description=(
+            "Required with prompt_id: the prompt.wait_secret returned by the shell_execute "
+            "call that created the prompt (#183)."
+        ),
     )
     wait_s: float = Field(
         default=15,

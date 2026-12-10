@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from shell_runner import banner, banner_glow, glow
+from shell_runner import banner, banner_glow, decide_path, glow
 from shell_runner.notifier import (
     DEFAULT_INTERVAL_S,
     DEFAULT_PENDING_URL,
@@ -113,6 +113,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--url", type=_http_url, default=DEFAULT_PENDING_URL, help="/pending URL")
     parser.add_argument(
+        "--decide-socket",
+        type=_decide_socket_arg,
+        default=None,
+        metavar="PATH",
+        help=(
+            f"human-only decision socket (default ${decide_path.SOCKET_ENV} or "
+            "$XDG_RUNTIME_DIR/shell-runner/decide.sock)"
+        ),
+    )
+    parser.add_argument(
         "--ui-url", type=_http_url, default=DEFAULT_UI_URL, help="opened by '+N more'"
     )
     parser.add_argument(
@@ -148,7 +158,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"glow pulses per second, 0..{glow.MAX_PULSE_HZ:g}; 0 = steady "
         f"(default {glow.DEFAULT_PULSE_HZ:g})",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.decide_socket is None:
+        try:
+            default = decide_path.socket_path()
+        except ValueError as exc:
+            parser.error(str(exc))
+        if default is None:
+            parser.error(f"{decide_path.SOCKET_ENV}=off: the banner cannot decide")
+        args.decide_socket = str(default)
+    return args
+
+
+def _decide_socket_arg(value: str) -> str:
+    """argparse type of --decide-socket: an absolute path."""
+    if not os.path.isabs(value):
+        raise argparse.ArgumentTypeError("the decision socket path must be absolute")
+    return value
 
 
 def strut_partial(x: int, width: int, height: int) -> tuple[int, ...]:
@@ -237,29 +263,38 @@ def open_ui(ui_url: str) -> None:
         banner.log(f"xdg-open failed: {exc}")
 
 
-def trust_safely(url: str, prompt_id: str, dirs: tuple[str, ...]) -> banner.ApproveResult:
+def trust_safely(
+    path: str,
+    prompt_id: str,
+    dirs: tuple[str, ...],
+    *,
+    send: banner.Send | None = None,
+) -> banner.ApproveResult:
     """Run trust_dirs for a worker thread; any exception becomes a logged ERROR."""
     try:
-        return banner.trust_dirs(url, prompt_id, dirs)
+        return banner.trust_dirs(path, prompt_id, dirs, send=send)
     except Exception as exc:  # a worker must never die with its row marked busy
         banner.log(f"trust crashed: {type(exc).__name__}: {exc}")
         return banner.ApproveResult(banner.Outcome.ERROR, "internal error")
 
 
 def approve_safely(
-    url: str,
+    path: str,
     prompt_id: str,
     decision: str,
     approve: Callable[[str, str, str], banner.ApproveResult] | None = None,
+    *,
+    send: banner.Send | None = None,
 ) -> banner.ApproveResult:
     """Run an approve call for a worker thread; any exception becomes a logged ERROR.
 
     ERROR is not in banner.SETTLING_OUTCOMES, so a crash leaves the row actionable
-    instead of stuck busy.
+    instead of stuck busy. `send` is the decision-socket sender (#183).
     """
-    call = approve or banner.approve
     try:
-        return call(url, prompt_id, decision)
+        if approve is not None:
+            return approve(path, prompt_id, decision)
+        return banner.approve(path, prompt_id, decision, send=send)
     except Exception as exc:  # a worker must never die with its row marked busy
         banner.log(f"approve crashed: {type(exc).__name__}: {exc}")
         return banner.ApproveResult(banner.Outcome.ERROR, "internal error")
@@ -300,8 +335,11 @@ class _Banner:
         self.gdk = gdk
         self.pango = pango
         self.args = args
-        self.post_url = banner.approve_url(args.url)
-        self.trust_url = banner.extra_path_dirs_url(args.url)
+        # Decisions go over the human-only decision socket (#183); --url stays the
+        # read-only /pending poll.
+        self.post_url = banner.APPROVE_PATH
+        self.trust_url = banner.EXTRA_PATH_DIRS_PATH
+        self.send = banner.uds_sender(args.decide_socket)
         self.stop = threading.Event()
         self.code = 0
         # Main-thread-only state.
@@ -523,10 +561,10 @@ class _Banner:
     # It touches no widget or UI state; only the result crosses back through idle_add.
     def _send(self, prompt_id: str, decision: str, dirs: tuple[str, ...] = ()) -> None:
         if decision == banner.TRUST_PATH:
-            result = trust_safely(self.trust_url, prompt_id, dirs)
+            result = trust_safely(self.trust_url, prompt_id, dirs, send=self.send)
             self.glib.idle_add(self._done_trust, prompt_id, result)
             return
-        result = approve_safely(self.post_url, prompt_id, decision)
+        result = approve_safely(self.post_url, prompt_id, decision, send=self.send)
         self.glib.idle_add(self._done, prompt_id, result)
 
     def _done_trust(self, prompt_id: str, result: banner.ApproveResult) -> bool:
@@ -582,8 +620,8 @@ class _Banner:
         elif decision == banner.APPROVE_SCRIPT:
             lines.append(
                 "Runs now, and auto-runs for every agent while the template, the script's "
-                "path(s) and content stay the same (no expiry; revoke with "
-                "shell_revoke_script_approval)"
+                "path(s) and content stay the same (no expiry; only a human can revoke "
+                "it, see README: Human-only decisions)"
             )
             lines.append(
                 "Bound: script path(s) + content + argument template. NOT bound: values the "

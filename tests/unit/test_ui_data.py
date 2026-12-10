@@ -6,6 +6,8 @@ Uses a tmp SQLite DB with the real schema from persistence.py.
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from ui.data import (
     get_health,
     get_pending_prompts,
@@ -130,63 +132,145 @@ def test_health_unreachable_returns_error_dict() -> None:
 from unittest.mock import MagicMock, patch  # noqa: E402
 
 
+def _fake_decide_client() -> MagicMock:
+    """A stand-in for ui.data._decide_client(timeout): records client.post calls."""
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.post.return_value.json.return_value = {"applied": True}
+    return client
+
+
 def test_approve_prompt_includes_promote_to_tier_when_provided() -> None:
     from ui.data import approve_prompt
 
-    mock_resp = MagicMock()
-    mock_resp.json.return_value = {"applied": True}
-    mock_resp.raise_for_status = MagicMock()
-    with patch("ui.data.httpx.post", return_value=mock_resp) as mock_post:
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
         approve_prompt("pid-x", "approve_template", promote_to_tier=2)
-        assert mock_post.call_args.kwargs["json"]["promote_to_tier"] == 2
+    assert client.post.call_args.args == ("/approve_pending",)
+    assert client.post.call_args.kwargs["json"]["promote_to_tier"] == 2
 
 
 def test_approve_prompt_omits_promote_to_tier_when_none() -> None:
     from ui.data import approve_prompt
 
-    mock_resp = MagicMock()
-    mock_resp.json.return_value = {"applied": True}
-    mock_resp.raise_for_status = MagicMock()
-    with patch("ui.data.httpx.post", return_value=mock_resp) as mock_post:
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
         approve_prompt("pid-x", "approve_once")
-        assert "promote_to_tier" not in mock_post.call_args.kwargs["json"]
+    assert "promote_to_tier" not in client.post.call_args.kwargs["json"]
 
 
 def test_approve_prompt_sends_global_decision() -> None:
     from ui.data import approve_prompt
 
-    mock_resp = MagicMock()
-    mock_resp.json.return_value = {"applied": True}
-    mock_resp.raise_for_status = MagicMock()
-    with patch("ui.data.httpx.post", return_value=mock_resp) as mock_post:
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
         approve_prompt("pid-x", "approve_template_global", promote_to_tier=1)
-        body = mock_post.call_args.kwargs["json"]
-        assert body["decision"] == "approve_template_global"
-        assert body["promote_to_tier"] == 1
+    body = client.post.call_args.kwargs["json"]
+    assert body["decision"] == "approve_template_global"
+    assert body["promote_to_tier"] == 1
 
 
-def test_approve_prompt_sends_approver_agent_id_primary_by_default() -> None:
+def test_approve_prompt_sends_no_approver_agent_id() -> None:
+    """The server derives the approver from the UI's systemd unit (#183)."""
+    import inspect
+
     from ui.data import approve_prompt
 
-    mock_resp = MagicMock()
-    mock_resp.json.return_value = {"applied": True}
-    mock_resp.raise_for_status = MagicMock()
-    with patch("ui.data.httpx.post", return_value=mock_resp) as mock_post:
-        approve_prompt("pid-x", "approve_once")
-        # UI is the human/primary approval surface: it must send
-        # approver_agent_id="primary" so the server's Layer-1 guard engages (issue #29).
-        assert mock_post.call_args.kwargs["json"]["approver_agent_id"] == "primary"
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        approve_prompt("pid-x", "deny")
+    assert "approver_agent_id" not in client.post.call_args.kwargs["json"]
+    assert "approver_agent_id" not in inspect.signature(approve_prompt).parameters
 
 
-def test_approve_prompt_forwards_custom_approver_agent_id() -> None:
+def test_approve_prompt_raises_on_http_error() -> None:
     from ui.data import approve_prompt
 
-    mock_resp = MagicMock()
-    mock_resp.json.return_value = {"applied": True}
-    mock_resp.raise_for_status = MagicMock()
-    with patch("ui.data.httpx.post", return_value=mock_resp) as mock_post:
-        approve_prompt("pid-x", "deny", approver_agent_id="reviewer-1")
-        assert mock_post.call_args.kwargs["json"]["approver_agent_id"] == "reviewer-1"
+    client = _fake_decide_client()
+    client.post.return_value.raise_for_status.side_effect = RuntimeError("403")
+    with patch("ui.data._decide_client", return_value=client), pytest.raises(RuntimeError):
+        approve_prompt("pid-x", "deny")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"SHELL_RUNNER_DECIDE_SOCKET": "/x/d.sock"},
+        {"SHELL_RUNNER_DECIDE_SOCKET": "off"},
+        {"XDG_RUNTIME_DIR": "/run/user/7"},
+        {},
+    ],
+)
+def test_decide_socket_matches_shell_runner_decide_path(env: dict[str, str]) -> None:
+    from shell_runner import decide_path
+    from ui.data import _decide_socket
+
+    assert _decide_socket(env) == decide_path.socket_path(env)
+
+
+def test_decision_error_detail_shows_the_human_only_reason() -> None:
+    import httpx
+
+    from ui.data import decision_error_detail
+
+    request = httpx.Request("POST", "http://decide/approve_pending")
+    detail = "human-only: peer is not a decision surface (cgroup x.scope)"
+    response = httpx.Response(403, json={"detail": detail}, request=request)
+    exc = httpx.HTTPStatusError("403", request=request, response=response)
+    assert decision_error_detail(exc) == f"HTTP 403: {detail}"
+    assert decision_error_detail(RuntimeError("boom")) == "boom"
+
+
+def test_decide_client_refuses_when_the_socket_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ui.data import _decide_client
+
+    monkeypatch.setenv("SHELL_RUNNER_DECIDE_SOCKET", "off")
+    with pytest.raises(RuntimeError, match="decision socket disabled"):
+        _decide_client(1.0)
+
+
+def test_decide_client_talks_http_over_the_unix_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.server
+    import socketserver
+    import threading
+
+    seen: list[tuple[str, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen.append((self.path, self.headers.get("Host", "")))
+            body = b'{"applied": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_a: object) -> None:
+            pass
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+        def get_request(self):  # type: ignore[no-untyped-def]
+            conn, _ = self.socket.accept()
+            return conn, ("local", 0)
+
+    path = tmp_path / "decide.sock"
+    server = Server(str(path), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("SHELL_RUNNER_DECIDE_SOCKET", str(path))
+    try:
+        from ui.data import approve_prompt
+
+        assert approve_prompt("pid-x", "deny") == {"applied": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == [("/approve_pending", "decide")]
 
 
 # ---------------------------------------------------------------------------

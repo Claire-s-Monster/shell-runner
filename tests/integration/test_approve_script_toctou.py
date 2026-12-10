@@ -332,6 +332,38 @@ def test_a_template_or_verb_rule_revoked_after_the_match_does_not_run(
     assert not marker.exists(), "a revoked rule ran the command"
 
 
+@pytest.mark.parametrize("decision", ["approve_template", "approve_verb"])
+def test_the_dispatch_time_rule_recheck_alone_stops_a_revoked_rule(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    """#184: the rule recheck right before dispatch stops the run by itself. The rule is
+    removed without a deny (so no ban is written, and no approval is granted either) and
+    the pre-spawn ban guard is disabled."""
+    marker = _approved_template(client, tmp_path, decision, monkeypatch)
+    epoch = server_module.db.rule_epoch()
+
+    async def no_ban_guard(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(server_module, "_ban_guard", no_ban_guard)
+
+    def revoke_without_deny() -> None:
+        table = "template_approvals" if decision == "approve_template" else "verb_approvals"
+        with server_module.db._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(f"DELETE FROM {table}")  # noqa: S608 - fixed table names
+            server_module.db._bump_rule_epoch(conn)
+            conn.execute("COMMIT")
+
+    fired = _before_dispatch(monkeypatch, revoke_without_deny)
+    result = _exec(client, _TOOL, tmp_path)
+    assert fired  # the revocation landed between the match and the dispatch
+    assert _rule_rows() == []
+    assert server_module.db.rule_epoch() > epoch
+    assert server_module.db.get_deny_ban(_TOOL) is None  # no ban: the recheck stopped it
+    _revoked_before_dispatch(result, marker)
+
+
 def _rule_rows() -> list[dict]:
     with server_module.db._conn() as conn:
         rows = conn.execute(

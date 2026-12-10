@@ -16,10 +16,11 @@ Schema notes (from src/shell_runner/persistence.py):
   (No 'status' column — pending = approve_decision IS NULL AND consumed_at IS NULL
    AND expires_at > now)
 
-Approve endpoint: POST /approve_pending
-  Body: {"prompt_id": str, "decision": str, "reason": str | None,
-         "approver_agent_id": str}
-Health endpoint:  GET /health
+Approve endpoint: POST /approve_pending on the human-only decision unix socket (#183)
+  Body: {"prompt_id": str, "decision": str, "reason": str | None}
+  The server derives the approver ("ui") from the caller's systemd unit; outside
+  shell-runner-ui.service (PR2) every decision is a 403.
+Health endpoint:  GET /health (TCP)
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,7 @@ DEFAULT_DB_PATH = Path(
     )
 )
 DEFAULT_API_URL = os.environ.get("SHELL_RUNNER_API_URL", "http://127.0.0.1:4111")
+DECIDE_SOCKET_ENV = "SHELL_RUNNER_DECIDE_SOCKET"
 
 
 def get_health(api_url: str = DEFAULT_API_URL, timeout: float = 2.0) -> dict[str, Any]:
@@ -86,39 +89,77 @@ def get_pending_prompts(db_path: Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]
     return [dict(r) for r in rows]
 
 
+def _decide_socket(environ: Mapping[str, str] | None = None) -> Path | None:
+    """The human-only decision socket (#183); mirrors shell_runner.decide_path.socket_path
+    (a drift test compares them). None when SHELL_RUNNER_DECIDE_SOCKET=off."""
+    env = os.environ if environ is None else environ
+    raw = env.get(DECIDE_SOCKET_ENV, "").strip()
+    if raw == "off":
+        return None
+    if raw:
+        if not os.path.isabs(raw):
+            raise ValueError(f"{DECIDE_SOCKET_ENV} must be an absolute path or 'off', got {raw!r}")
+        return Path(raw)
+    runtime = env.get("XDG_RUNTIME_DIR", "").strip() or f"/run/user/{os.getuid()}"
+    if not os.path.isabs(runtime):
+        raise ValueError(f"XDG_RUNTIME_DIR must be an absolute path, got {runtime!r}")
+    return Path(runtime) / "shell-runner" / "decide.sock"
+
+
+def _decide_client(timeout: float) -> httpx.Client:
+    """An httpx client speaking HTTP over the decision unix socket."""
+    path = _decide_socket()
+    if path is None:
+        raise RuntimeError(f"decision socket disabled ({DECIDE_SOCKET_ENV}=off)")
+    return httpx.Client(
+        transport=httpx.HTTPTransport(uds=str(path)),
+        base_url="http://decide",
+        timeout=timeout,
+        trust_env=False,
+    )
+
+
+def decision_error_detail(exc: Exception) -> str:
+    """The server's `detail` for a failed decision (e.g. the human-only 403), else str(exc)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        try:
+            detail = exc.response.json().get("detail")
+        except (ValueError, AttributeError):
+            detail = None
+        if isinstance(detail, str) and detail:
+            return f"HTTP {exc.response.status_code}: {detail}"
+    return str(exc)
+
+
 def approve_prompt(
     prompt_id: str,
     decision: str,
     reason: str = "",
     promote_to_tier: int | None = None,
-    approver_agent_id: str = "primary",
-    api_url: str = DEFAULT_API_URL,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
-    """POST to /approve_pending.
+    """POST /approve_pending over the human-only decision socket (#183).
 
     decision is one of: approve_once, approve_template, approve_template_global, deny.
     promote_to_tier is forwarded to the server when provided (T1 or T2); applies only
     to template decisions. Server defaults to T2 when omitted.
 
-    approver_agent_id identifies who is approving. It defaults to "primary" because
-    this admin UI is the human/primary approval surface — sending it engages the
-    server's Layer-1 approver-identity guard (issue #29), which resolves "primary"
-    to DENY capability and rejects self-approval. Omitting it makes the server skip
-    the guard entirely, so the UI always sends it.
+    No approver id is sent: the server derives it ("ui") from this process's systemd
+    unit. Until the UI runs as shell-runner-ui.service (PR2) every decision gets a 403
+    "human-only: peer is not a decision surface ...".
     Returns the JSON response. Raises on HTTP error.
     """
     body: dict[str, Any] = {
         "prompt_id": prompt_id,
         "decision": decision,
         "reason": reason if reason else None,
-        "approver_agent_id": approver_agent_id,
     }
     if promote_to_tier is not None:
         body["promote_to_tier"] = promote_to_tier
-    r = httpx.post(f"{api_url}/approve_pending", json=body, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+    with _decide_client(timeout) as client:
+        r = client.post("/approve_pending", json=body)
+        r.raise_for_status()
+        return r.json()
 
 
 def parse_decision_path(decision_path_json: str | None) -> list[str]:

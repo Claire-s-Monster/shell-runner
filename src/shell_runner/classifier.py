@@ -15,7 +15,7 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 
-from . import path_guard, rules, script_pin
+from . import path_guard, peer_auth, rules, script_pin
 from .catalog import (
     T0_DENY,
     T1_AUTO_LOG,
@@ -102,8 +102,9 @@ def is_primary_identity(agent_id: str | None) -> bool:
 
     Prefix matching does not widen the attack surface: agent_id is self-asserted
     either way, so anything that could claim "primary-x" could already claim
-    "primary". See the guard in server.approve_route for why this is a
-    mitigation rather than a security boundary.
+    "primary". Since #183 decisions never consult it: the approver is the
+    kernel-authenticated human surface on the decision socket. It only keeps
+    primary ids from executing (is_reserved_primary_id).
     """
     if not agent_id:
         return False
@@ -114,9 +115,12 @@ def is_primary_identity(agent_id: str | None) -> bool:
 
 
 def is_reserved_primary_id(agent_id: str | None) -> bool:
-    """Return True if agent_id is empty or a primary identity (reserved for the
-    approving primary session, so it can never execute commands)."""
-    return not agent_id or is_primary_identity(agent_id)
+    """Return True if agent_id is empty, a primary identity, or a human decision surface's
+    approver id (``banner``/``ui`` and any configured one, #183). Reserved ids can never
+    execute commands, so a decision recorded under them is always a human's."""
+    if not agent_id or is_primary_identity(agent_id):
+        return True
+    return agent_id.strip().lower() in peer_auth.human_approver_ids()
 
 
 def lookup_agent_cap(agent_id: str | None) -> Tier:
@@ -151,7 +155,8 @@ def denial_reason(
     if is_reserved_primary_id(agent_id):
         who = f"agent_id {agent_id!r} is" if agent_id else "agent_id is empty; empty ids are"
         return (
-            f"DENIED: {who} reserved for the approving primary session and cannot "
+            f"DENIED: {who} reserved for the approving primary session or a human "
+            "decision surface (#183) and cannot "
             "execute commands. Pass your Claude Code session UUID (or a "
             "subagent-specific id) as agent_id instead."
         )

@@ -8,6 +8,7 @@ import streamlit as st
 
 from ui.data import (
     approve_prompt,
+    decision_error_detail,
     get_pending_prompts,
     get_similar_approvals,
     parse_decision_path,
@@ -43,7 +44,7 @@ def _act(pid, decision, reason, promote_to_tier=None):
         st.toast(f"{decision} → {pid[:8]}…", icon="✅")
         st.rerun()
     except Exception as exc:  # noqa: BLE001
-        st.error(f"Failed: {exc}")
+        st.error(f"Failed: {decision_error_detail(exc)}")
 
 
 def _render_reasoning(p):

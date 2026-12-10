@@ -13,12 +13,10 @@ import http.client
 import json
 import os
 import re
+import socket
 import stat
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -26,6 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from shell_runner import decide_path, peer_auth
 from shell_runner.notifier import Snapshot, clean
 
 MAX_ROWS = 3  # rows on the banner; the view model (Task 4) fills exactly this many slots
@@ -369,7 +368,7 @@ class BannerView:
         return f"+{self.more} more" if self.more > 0 else None
 
 
-NOTE_SECONDS = 10.0  # how long a decided row lingers in its slot showing its outcome note
+NOTE_SECONDS = 5.0  # how long a decided row lingers in its slot showing its outcome note
 DROPPED_MAX = 16  # rows remembered after a poll dropped them, for a late approve response
 
 
@@ -506,52 +505,24 @@ REASONS = {
 TRUST_REASON = "banner:trust-path-dir"
 TRUST_PATH_NOTE = "approve_script unavailable: untrusted PATH dir(s)"
 TRUST_DONE_NOTE = "PATH dir(s) trusted"
-APPROVER = "primary"  # self-asserted, issue #29
 PROMOTE_TIER = 2
+# Decisions go to the human-only decision socket (#183); the server derives the approver
+# ("banner") from this process's systemd unit, so the body carries no approver id.
 APPROVE_PATH = "/approve_pending"
 EXTRA_PATH_DIRS_PATH = "/extra_path_dirs"
 SEND_TIMEOUT_S = 5.0
 MAX_BODY_BYTES = 1_048_576
 READ_CHUNK_BYTES = 8192
 
-# send(url, json_body, timeout) -> (http_status, response_body); may raise OSError/ValueError.
+# send(path, json_body, timeout) -> (http_status, response_body); may raise OSError/ValueError.
 Send = Callable[[str, bytes, float], tuple[int, bytes]]
 Clock = Callable[[], float]
-# urlopen-shaped: opener(request, timeout=...) -> response (a context manager).
-Opener = Callable[..., Any]
-# Approvals never go through an environment or system proxy (ProxyHandler({}) disables it).
-_PROXY_FREE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def _endpoint_url(pending_url: str, path: str) -> str:
-    parts = urllib.parse.urlsplit(pending_url)
-    if parts.scheme not in ("http", "https"):
-        raise ValueError("unsupported URL scheme (only http and https are allowed)")
-    if not parts.hostname:
-        raise ValueError("URL has no host")
-    host = parts.netloc.rpartition("@")[2]
-    return f"{parts.scheme}://{host}{path}"
-
-
-def approve_url(pending_url: str) -> str:
-    """Scheme + host + port of the /pending URL (credentials dropped) plus the approve path.
-
-    Raises ValueError unless the scheme is http or https and a host is present.
-    `urlsplit` lowercases the scheme.
-    """
-    return _endpoint_url(pending_url, APPROVE_PATH)
-
-
-def extra_path_dirs_url(pending_url: str) -> str:
-    """Like approve_url, for POST /extra_path_dirs (issue #157)."""
-    return _endpoint_url(pending_url, EXTRA_PATH_DIRS_PATH)
 
 
 def build_trust_request(prompt_id: str, path: str) -> dict[str, Any]:
     """The POST /extra_path_dirs body that trusts one PATH dir for a pending prompt."""
     return {
         "path": path,
-        "approver_agent_id": APPROVER,
         "reason": TRUST_REASON,
         "prompt_id": prompt_id,
     }
@@ -565,7 +536,8 @@ def trust_dialog_lines(row: BannerRow) -> list[str]:
         *(f"  {d}" for d in row.untrusted_path_dirs),
         "Executables found in a trusted dir are auto-pinned for approve_script: a later "
         "change to one is detected, but anything already there is vouched for. Only trust "
-        "dirs that nobody else can write to. Revoke with shell_revoke_extra_path_dir.",
+        "dirs that nobody else can write to. Only a human can revoke it (README: "
+        "Human-only decisions).",
     ]
 
 
@@ -573,7 +545,6 @@ def build_request(prompt_id: str, decision: str) -> dict[str, Any]:
     body: dict[str, Any] = {
         "prompt_id": prompt_id,
         "decision": decision,
-        "approver_agent_id": APPROVER,
         "reason": REASONS[decision],
     }
     if decision in TEMPLATE_DECISIONS:
@@ -605,48 +576,90 @@ def _remaining(deadline: float, clock: Clock) -> float:
     return left
 
 
-def post_json(
-    url: str,
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 over the AF_UNIX decision socket (#183). No proxy, no DNS, no TCP."""
+
+    def __init__(self, socket_path: str, timeout: float) -> None:
+        super().__init__(decide_path.DECIDE_HOST, timeout=timeout)
+        self.socket_path = socket_path
+        # The call's absolute deadline on `clock`; post_json_uds replaces both with its own.
+        # Lazy connect must not restart the budget from a stale relative timeout.
+        self.clock: Clock = time.monotonic
+        self.deadline = self.clock() + timeout
+
+    def _left(self) -> float:
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise OSError("timed out")
+        return left
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self._left())
+            sock.connect(self.socket_path)
+            # never send a decision to an impostor; the check shares this call's deadline
+            peer_auth.verify_server_peer(sock, timeout=self._left())
+            sock.settimeout(self._left())  # what remains bounds the send and the reads
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+# connect(socket_path, timeout) -> an http.client.HTTPConnection-like object.
+Connect = Callable[[str, float], Any]
+
+
+def post_json_uds(
+    socket_path: str,
+    path: str,
     body: bytes,
     timeout: float,
     *,
-    opener: Opener = _PROXY_FREE_OPENER.open,
+    connect: Connect = UnixHTTPConnection,
     clock: Clock = time.monotonic,
 ) -> tuple[int, bytes]:
-    """POST a JSON body; return (status, body) for any HTTP status, 4xx/5xx included.
+    """POST a JSON body to `path` over the unix socket; return (status, body) for any HTTP
+    status, 4xx/5xx included.
 
-    `timeout` bounds the call only approximately: the deadline is checked between
-    reads, and each socket operation (connect, send, a read) can itself block for up
-    to the remaining time, so the worst case is a small multiple of SEND_TIMEOUT_S.
-    Raises ValueError for a non-http(s) URL or a body over MAX_BODY_BYTES,
-    and OSError for everything else that goes wrong: connection errors, timeouts and
+    `timeout` bounds the call only approximately: the deadline is checked between reads,
+    and each socket operation (connect, send, a read) can itself block for up to the
+    remaining time, so the worst case is a small multiple of SEND_TIMEOUT_S. Raises
+    ValueError for a path not starting with "/" or a body over MAX_BODY_BYTES, and OSError
+    for everything else that goes wrong: connection errors, timeouts and
     http.client.HTTPException (mapped to OSError, the cause kept).
     """
-    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-        raise ValueError("unsupported URL scheme (only http and https are allowed)")
+    if not path.startswith("/") or any(c in path for c in "\r\n "):
+        raise ValueError("bad request path")
     if len(body) > MAX_BODY_BYTES:
         raise ValueError("request too large")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     deadline = clock() + timeout
+    conn = connect(socket_path, _remaining(deadline, clock))
+    if isinstance(conn, UnixHTTPConnection):
+        conn.clock, conn.deadline = clock, deadline
     try:
+        # request() connects lazily; connect() checks the absolute deadline before each
+        # blocking step and raises past it, so nothing is sent after the deadline.
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
         try:
-            # B310 and the Semgrep dynamic-urllib rule are suppressed below: the
-            # scheme was restricted to http/https above, so file:// etc. is rejected.
-            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-            with opener(request, timeout=_remaining(deadline, clock)) as response:  # nosec B310
-                return response.status, _read_capped(response, deadline, clock)
-        except urllib.error.HTTPError as exc:  # 4xx/5xx; the JSON body carries the detail
-            try:
-                return exc.code, _read_capped(exc, deadline, clock)
-            finally:
-                exc.close()
+            return response.status, _read_capped(response, deadline, clock)
+        finally:
+            response.close()
     except http.client.HTTPException as exc:
         raise OSError(f"HTTP protocol error: {exc!r}") from exc
+    finally:
+        conn.close()
+
+
+def uds_sender(socket_path: str) -> Send:
+    """A Send bound to the decision socket at `socket_path`."""
+
+    def send(path: str, body: bytes, timeout: float) -> tuple[int, bytes]:
+        return post_json_uds(socket_path, path, body, timeout)
+
+    return send
 
 
 DETAIL_LIMIT = 200
@@ -717,22 +730,38 @@ def classify(decision: str, status: int, raw: bytes) -> ApproveResult:
     return _classify_ok(decision, data)
 
 
+NO_SOCKET_DETAIL = "decision socket disabled"
+
+
+def _default_send() -> Send | None:
+    """The sender for the configured decision socket, or None when it is off/invalid."""
+    try:
+        path = decide_path.socket_path()
+    except ValueError:
+        return None
+    return None if path is None else uds_sender(str(path))
+
+
 def approve(
-    url: str,
+    path: str,
     prompt_id: str,
     decision: str,
-    send: Send = post_json,
+    send: Send | None = None,
     timeout: float = SEND_TIMEOUT_S,
 ) -> ApproveResult:
     """Send one decision for `prompt_id`; never raises on transport problems, never retries.
 
-    UI callers on a worker thread should wrap approve() in a catch-all.
+    `path` is the request path (APPROVE_PATH); `send` defaults to the configured decision
+    socket (#183). UI callers on a worker thread should wrap approve() in a catch-all.
     """
     if decision not in REASONS:
         raise ValueError(f"unknown decision: {decision!r}")
+    send = send or _default_send()
+    if send is None:
+        return ApproveResult(Outcome.ERROR, NO_SOCKET_DETAIL)
     body = json.dumps(build_request(prompt_id, decision)).encode()
     try:
-        status, raw = send(url, body, timeout)
+        status, raw = send(path, body, timeout)
     except (OSError, ValueError, http.client.HTTPException) as exc:
         log(f"approve request failed: {type(exc).__name__}: {exc}")
         return ApproveResult(Outcome.ERROR, _transport_detail(exc))
@@ -757,21 +786,26 @@ def classify_trust(status: int, raw: bytes) -> ApproveResult:
 
 
 def trust_dirs(
-    url: str,
+    path: str,
     prompt_id: str,
     dirs: Iterable[str],
-    send: Send = post_json,
+    send: Send | None = None,
     timeout: float = SEND_TIMEOUT_S,
 ) -> ApproveResult:
     """Trust each PATH dir for `prompt_id`, one request per dir; stops at the first failure.
 
-    Never raises on transport problems. APPLIED only when every request succeeded.
+    `path` is the request path (EXTRA_PATH_DIRS_PATH); `send` defaults to the configured
+    decision socket (#183). Never raises on transport problems. APPLIED only when every
+    request succeeded.
     """
+    send = send or _default_send()
+    if send is None:
+        return ApproveResult(Outcome.ERROR, NO_SOCKET_DETAIL)
     result = ApproveResult(Outcome.ERROR)
-    for path in dirs:
-        body = json.dumps(build_trust_request(prompt_id, path)).encode()
+    for directory in dirs:
+        body = json.dumps(build_trust_request(prompt_id, directory)).encode()
         try:
-            status, raw = send(url, body, timeout)
+            status, raw = send(path, body, timeout)
         except (OSError, ValueError, http.client.HTTPException) as exc:
             log(f"trust request failed: {type(exc).__name__}: {exc}")
             return ApproveResult(Outcome.ERROR, _transport_detail(exc))

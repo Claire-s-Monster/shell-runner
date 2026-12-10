@@ -5,15 +5,17 @@ from __future__ import annotations
 import ast
 import dataclasses
 import http.client
-import io
+import http.server
 import json
 import os
+import socketserver
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
-import urllib.request
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import pytest
 
@@ -449,7 +451,7 @@ def test_the_label_is_the_session_name_and_is_truncated(
 
 
 def test_notes_linger_for_ten_seconds() -> None:
-    assert banner.NOTE_SECONDS == 10.0
+    assert banner.NOTE_SECONDS == 5.0
 
 
 def test_session_label_is_bounded_as_a_whole() -> None:
@@ -884,46 +886,16 @@ def test_an_ok_snapshot_that_omits_the_id_makes_the_tracker_forget_it() -> None:
     assert slot_ids(tracker.update(snap([at(1, "p1"), at(2, "p2")]))) == ["p1", "p2", None]
 
 
-# --- approve URL, request body, transport --------------------------------------------
+# --- request body, transport (the human-only decision socket, #183) -----------------
 
-PENDING_URL = "http://127.0.0.1:4111/pending"
-POST_URL = "http://127.0.0.1:4111/approve_pending"
-
-
-@pytest.mark.parametrize(
-    ("pending", "expected"),
-    [
-        (PENDING_URL, POST_URL),
-        ("https://host.example:8443/some/path?x=1", "https://host.example:8443/approve_pending"),
-        ("http://user:pw@127.0.0.1:4111/pending", POST_URL),
-        ("http://[::1]:4111/pending", "http://[::1]:4111/approve_pending"),
-        ("http://localhost/pending", "http://localhost/approve_pending"),
-    ],
-)
-def test_approve_url_is_scheme_host_port_plus_the_approve_path(pending: str, expected: str) -> None:
-    assert banner.approve_url(pending) == expected
-
-
-@pytest.mark.parametrize(
-    "pending",
-    ["127.0.0.1:4111/pending", "http:///x", "ftp://h/x", "http://user@/x", "http://:80/pending"],
-)
-def test_approve_url_rejects_non_http_schemes_and_hostless_urls(pending: str) -> None:
-    with pytest.raises(ValueError, match="unsupported URL scheme|URL has no host"):
-        banner.approve_url(pending)
-
-
-def test_approve_url_lowercases_the_scheme() -> None:
-    result = banner.approve_url("HTTP://H:1/pending")
-    assert result == "http://H:1/approve_pending"
-    assert result.startswith("http://")
+POST_URL = banner.APPROVE_PATH  # the Send gets the request path; the socket is bound
 
 
 def test_once_request_has_no_promotion_tier() -> None:
+    # no approver_agent_id: the server derives the approver from the peer (#183)
     assert banner.build_request("p1", "approve_once") == {
         "prompt_id": "p1",
         "decision": "approve_once",
-        "approver_agent_id": "primary",
         "reason": "banner:once",
     }
 
@@ -936,7 +908,7 @@ def test_template_requests_promote_to_tier_2(decision: str, reason: str) -> None
     body = banner.build_request("p1", decision)
     assert body["promote_to_tier"] == 2
     assert body["reason"] == reason
-    assert body["approver_agent_id"] == "primary"
+    assert "approver_agent_id" not in body
 
 
 def test_deny_request_has_no_promotion_tier() -> None:
@@ -974,18 +946,6 @@ class _FakeResponse:
         return chunk
 
 
-class _RecordingBody(io.BytesIO):
-    """An HTTPError body that remembers whether close() was called."""
-
-    def __init__(self, body: bytes) -> None:
-        super().__init__(body)
-        self.close_called = False
-
-    def close(self) -> None:
-        self.close_called = True
-        super().close()
-
-
 class _DripResponse:
     """Yields one byte per read1 and advances the fake clock by one second each time."""
 
@@ -1005,117 +965,137 @@ class _DripResponse:
         self.clock.now += 1.0
         return b"x"
 
+    def close(self) -> None:
+        pass
 
-class FakeOpener:
-    """Stands in for the proxy-free opener: records (request, timeout) and returns or raises."""
 
-    def __init__(self, response: Any = None, raises: Exception | None = None) -> None:
+class FakeConnection:
+    """Stands in for UnixHTTPConnection: records the request, serves `response`."""
+
+    def __init__(
+        self,
+        response: Any = None,
+        raises: BaseException | None = None,
+        raise_on: str = "connect",
+    ) -> None:
         self.response = response
         self.raises = raises
-        self.calls: list[tuple[Any, float]] = []
+        self.raise_on = raise_on
+        self.opened: list[tuple[str, float]] = []
+        self.requests: list[tuple[str, str, bytes, dict]] = []
+        self.closed = False
 
-    def __call__(self, request: Any, timeout: float) -> Any:
-        self.calls.append((request, timeout))
-        if self.raises is not None:
+    def __call__(self, socket_path: str, timeout: float) -> FakeConnection:
+        self.opened.append((socket_path, timeout))
+        if self.raises is not None and self.raise_on == "connect":
+            raise self.raises
+        return self
+
+    def request(self, method: str, path: str, body: bytes, headers: dict) -> None:
+        self.requests.append((method, path, body, headers))
+
+    def getresponse(self) -> Any:
+        if self.raises is not None and self.raise_on == "response":
             raise self.raises
         return self.response
 
-
-def test_post_json_posts_json_and_returns_status_and_body() -> None:
-    opener = FakeOpener(_FakeResponse(200, b'{"applied": true}'))
-    result = banner.post_json(POST_URL, b'{"a": 1}', 5.0, opener=opener, clock=FakeClock())
-    assert result == (200, b'{"applied": true}')
-    [(request, timeout)] = opener.calls
-    assert request.full_url == POST_URL
-    assert request.get_method() == "POST"
-    assert request.data == b'{"a": 1}'
-    assert request.get_header("Content-type") == "application/json"
-    assert timeout == 5.0
+    def close(self) -> None:
+        self.closed = True
 
 
-def test_post_json_closes_the_success_response() -> None:
+SOCK = "/run/user/1000/shell-runner/decide.sock"
+
+
+def _post(conn: FakeConnection, clock: FakeClock | None = None, body: bytes = b"{}") -> Any:
+    return banner.post_json_uds(SOCK, POST_URL, body, 5.0, connect=conn, clock=clock or FakeClock())
+
+
+def test_post_json_uds_posts_json_and_returns_status_and_body() -> None:
+    conn = FakeConnection(_FakeResponse(200, b'{"applied": true}'))
+    assert _post(conn, body=b'{"a": 1}') == (200, b'{"applied": true}')
+    assert conn.opened == [(SOCK, 5.0)]
+    [(method, path, body, headers)] = conn.requests
+    assert (method, path, body) == ("POST", "/approve_pending", b'{"a": 1}')
+    assert headers == {"Content-Type": "application/json"}
+
+
+def test_post_json_uds_closes_the_response_and_the_connection() -> None:
     response = _FakeResponse(200, b"ok")
-    banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+    conn = FakeConnection(response)
+    _post(conn)
     assert response.closed is True
+    assert conn.closed is True
 
 
-def test_post_json_returns_the_error_status_and_body_of_an_http_error() -> None:
-    body = _RecordingBody(b'{"detail": "no way"}')
-    error = urllib.error.HTTPError(POST_URL, 403, "Forbidden", {}, body)
-    opener = FakeOpener(raises=error)
-    result = banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
-    assert result == (403, b'{"detail": "no way"}')
-    assert body.close_called is True
+def test_post_json_uds_returns_an_error_status_and_its_body() -> None:
+    conn = FakeConnection(_FakeResponse(403, b'{"detail": "human-only: no"}'))
+    assert _post(conn) == (403, b'{"detail": "human-only: no"}')
 
 
-def test_post_json_lets_connection_errors_propagate() -> None:
-    opener = FakeOpener(raises=urllib.error.URLError("refused"))
+def test_post_json_uds_lets_connection_errors_propagate() -> None:
+    conn = FakeConnection(raises=ConnectionRefusedError("refused"))
     with pytest.raises(OSError, match="refused"):
-        banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
+        _post(conn)
 
 
-def test_post_json_rejects_non_http_schemes() -> None:
-    with pytest.raises(ValueError, match="unsupported URL scheme"):
-        banner.post_json("file:///etc/passwd", b"{}", 5.0)
+@pytest.mark.parametrize(
+    "path", ["approve_pending", "http://h/approve_pending", "/a b", "/a\r\nX: y"]
+)
+def test_post_json_uds_rejects_a_bad_path(path: str) -> None:
+    conn = FakeConnection(_FakeResponse(200, b"{}"))
+    with pytest.raises(ValueError, match="bad request path"):
+        banner.post_json_uds(SOCK, path, b"{}", 5.0, connect=conn, clock=FakeClock())
+    assert conn.opened == []
 
 
-def test_default_opener_has_no_proxy_handler_so_environment_proxies_are_ignored() -> None:
-    # build_opener drops the environment-reading default ProxyHandler, and an empty
-    # ProxyHandler registers nothing, so no ProxyHandler is left in the opener.
-    handlers = banner._PROXY_FREE_OPENER.handlers
-    assert not any(isinstance(handler, urllib.request.ProxyHandler) for handler in handlers)
-
-
-def test_post_json_rejects_an_oversized_request_body_before_sending() -> None:
-    opener = FakeOpener(_FakeResponse(200, b"{}"))
+def test_post_json_uds_rejects_an_oversized_request_body_before_connecting() -> None:
+    conn = FakeConnection(_FakeResponse(200, b"{}"))
     with pytest.raises(ValueError, match="request too large"):
-        banner.post_json(
-            POST_URL, b"x" * (banner.MAX_BODY_BYTES + 1), 5.0, opener=opener, clock=FakeClock()
-        )
-    assert opener.calls == []
+        _post(conn, body=b"x" * (banner.MAX_BODY_BYTES + 1))
+    assert conn.opened == []
 
 
 def test_success_body_over_the_cap_raises_value_error() -> None:
     oversize = _FakeResponse(200, b"x" * (banner.MAX_BODY_BYTES + 1))
     with pytest.raises(ValueError, match="response too large"):
-        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(oversize), clock=FakeClock())
+        _post(FakeConnection(oversize))
 
 
 def test_success_body_exactly_at_the_cap_is_accepted() -> None:
     exact = _FakeResponse(200, b"x" * banner.MAX_BODY_BYTES)
-    status, body = banner.post_json(
-        POST_URL, b"{}", 5.0, opener=FakeOpener(exact), clock=FakeClock()
-    )
+    status, body = _post(FakeConnection(exact))
     assert status == 200
     assert len(body) == banner.MAX_BODY_BYTES
 
 
-def test_http_error_body_over_the_cap_raises_value_error() -> None:
-    body = _RecordingBody(b"x" * (banner.MAX_BODY_BYTES + 1))
-    error = urllib.error.HTTPError(POST_URL, 500, "Internal", {}, body)
+def test_error_body_over_the_cap_raises_value_error() -> None:
+    response = _FakeResponse(500, b"x" * (banner.MAX_BODY_BYTES + 1))
+    conn = FakeConnection(response)
     with pytest.raises(ValueError, match="response too large"):
-        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(raises=error), clock=FakeClock())
-    assert body.close_called is True
+        _post(conn)
+    assert response.closed is True
+    assert conn.closed is True
 
 
 def test_read_failure_still_closes_the_response() -> None:
     response = _FakeResponse(200, fail=OSError("connection reset"))
     with pytest.raises(OSError, match="connection reset"):
-        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+        _post(FakeConnection(response))
     assert response.closed is True
 
 
-def test_http_exception_on_open_is_mapped_to_oserror() -> None:
-    opener = FakeOpener(raises=http.client.BadStatusLine("garbage"))
+def test_http_exception_on_response_is_mapped_to_oserror() -> None:
+    conn = FakeConnection(raises=http.client.BadStatusLine("garbage"), raise_on="response")
     with pytest.raises(OSError, match="HTTP protocol error") as info:
-        banner.post_json(POST_URL, b"{}", 5.0, opener=opener, clock=FakeClock())
+        _post(conn)
     assert isinstance(info.value.__cause__, http.client.HTTPException)
+    assert conn.closed is True
 
 
 def test_http_exception_while_reading_is_mapped_to_oserror() -> None:
     response = _FakeResponse(200, fail=http.client.IncompleteRead(b"", 10))
     with pytest.raises(OSError, match="HTTP protocol error") as info:
-        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(response), clock=FakeClock())
+        _post(FakeConnection(response))
     assert isinstance(info.value.__cause__, http.client.HTTPException)
 
 
@@ -1123,8 +1103,91 @@ def test_deadline_bounds_a_slow_drip_body() -> None:
     clock = FakeClock()  # starts at 100.0; the 5 s deadline is 105.0
     drip = _DripResponse(clock)
     with pytest.raises(OSError, match="timed out"):
-        banner.post_json(POST_URL, b"{}", 5.0, opener=FakeOpener(drip), clock=clock)
+        _post(FakeConnection(drip), clock=clock)
     assert drip.reads == 5
+
+
+# --- a real http.server on a real unix socket --------------------------------------------
+
+
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    seen: ClassVar[list[tuple[str, str, str | None, bytes]]] = []
+    reply: ClassVar[tuple[int, bytes]] = (200, b"{}")
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        _Recorder.seen.append(
+            (self.command, self.path, self.headers.get("Host"), self.rfile.read(length))
+        )
+        status, body = _Recorder.reply
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+class _UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def get_request(self) -> tuple[Any, Any]:
+        conn, _ = self.socket.accept()
+        return conn, ("local", 0)  # BaseHTTPRequestHandler wants a (host, port) client
+
+
+@pytest.fixture
+def uds_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    # the test server is not the daemon unit: its identity check has its own tests
+    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", lambda _sock, **_kw: None)
+    path = tmp_path / "decide.sock"
+    server = _UnixHTTPServer(str(path), _Recorder)
+    _Recorder.seen = []
+    _Recorder.reply = (200, b"{}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield path
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_approve_goes_over_the_unix_socket(uds_server: Path) -> None:
+    _Recorder.reply = (200, json.dumps({"approve_token": "t", "applied": True}).encode())
+    send = banner.uds_sender(str(uds_server))
+    result = banner.approve(banner.APPROVE_PATH, "p1", "approve_once", send=send)
+    assert result == banner.ApproveResult(O.APPLIED)
+    [(method, path, host, body)] = _Recorder.seen
+    assert (method, path, host) == ("POST", "/approve_pending", "decide")
+    sent = json.loads(body)
+    assert sent["prompt_id"] == "p1"
+    assert "approver_agent_id" not in sent
+
+
+def test_a_human_only_403_over_the_socket_is_refused_with_its_detail(uds_server: Path) -> None:
+    detail = "human-only: peer is not a decision surface (cgroup x.scope)"
+    _Recorder.reply = (403, json.dumps({"detail": detail}).encode())
+    result = banner.approve(
+        banner.APPROVE_PATH, "p1", "deny", send=banner.uds_sender(str(uds_server))
+    )
+    assert result == banner.ApproveResult(O.REFUSED, detail)
+
+
+def test_trust_goes_over_the_unix_socket(uds_server: Path) -> None:
+    _Recorder.reply = (200, b'{"added": true}')
+    send = banner.uds_sender(str(uds_server))
+    result = banner.trust_dirs(banner.EXTRA_PATH_DIRS_PATH, "p1", ["/opt/a"], send=send)
+    assert result == banner.ApproveResult(O.APPLIED)
+    assert [p for _, p, _, _ in _Recorder.seen] == ["/extra_path_dirs"]
+
+
+def test_a_missing_socket_is_unreachable(tmp_path: Path) -> None:
+    send = banner.uds_sender(str(tmp_path / "nope.sock"))
+    result = banner.approve(banner.APPROVE_PATH, "p1", "deny", send=send)
+    assert result == banner.ApproveResult(O.ERROR, "unreachable")
 
 
 # --- approve client outcomes (fake HTTP) ---------------------------------------------
@@ -1466,26 +1529,17 @@ def test_a_row_without_the_field_has_no_untrusted_dirs() -> None:
 
 
 def test_the_trust_request_names_the_dir_and_the_prompt() -> None:
+    # no approver_agent_id: the server derives the approver from the peer (#183)
     assert banner.build_trust_request("p1", "/opt/a") == {
         "path": "/opt/a",
-        "approver_agent_id": "primary",
         "reason": "banner:trust-path-dir",
         "prompt_id": "p1",
     }
 
 
-def test_the_trust_url_is_scheme_host_port_plus_the_endpoint() -> None:
-    assert (
-        banner.extra_path_dirs_url("http://user:pw@127.0.0.1:4111/pending")
-        == "http://127.0.0.1:4111/extra_path_dirs"
-    )
-    with pytest.raises(ValueError, match="scheme"):
-        banner.extra_path_dirs_url("file:///pending")
-
-
 def test_trust_dirs_posts_once_per_dir_in_order() -> None:
     send = FakeSend(200, {"added": True})
-    result = banner.trust_dirs("http://h/extra_path_dirs", "p1", ["/opt/a", "/opt/b"], send=send)
+    result = banner.trust_dirs(banner.EXTRA_PATH_DIRS_PATH, "p1", ["/opt/a", "/opt/b"], send=send)
     assert result == banner.ApproveResult(O.APPLIED)
     assert [json.loads(body)["path"] for _, body, _ in send.calls] == ["/opt/a", "/opt/b"]
     assert {json.loads(body)["prompt_id"] for _, body, _ in send.calls} == {"p1"}
@@ -1497,14 +1551,14 @@ def test_trust_dirs_posts_once_per_dir_in_order() -> None:
 )
 def test_trust_dirs_stops_at_the_first_failure(status: int, outcome: banner.Outcome) -> None:
     send = FakeSend(status, {"detail": "no"})
-    result = banner.trust_dirs("http://h/x", "p1", ["/opt/a", "/opt/b"], send=send)
+    result = banner.trust_dirs("/x", "p1", ["/opt/a", "/opt/b"], send=send)
     assert (result.outcome, result.detail) == (outcome, "no")
     assert len(send.calls) == 1
 
 
 def test_trust_dirs_reports_a_transport_failure_without_raising() -> None:
-    send = FakeSend(raises=urllib.error.URLError("refused"))
-    result = banner.trust_dirs("http://h/x", "p1", ["/opt/a"], send=send)
+    send = FakeSend(raises=ConnectionRefusedError("refused"))
+    result = banner.trust_dirs("/x", "p1", ["/opt/a"], send=send)
     assert result == banner.ApproveResult(O.ERROR, "unreachable")
 
 
@@ -1516,7 +1570,37 @@ def test_trust_notes_and_dialog_text() -> None:
     assert "/opt/a" in text
     assert "/opt/b" in text
     assert "approve_script" in text
+    assert "shell_revoke" not in text  # agents cannot revoke (#183)
     assert banner.TRUST_PATH_NOTE == "approve_script unavailable: untrusted PATH dir(s)"
+
+
+def test_banner_refuses_a_socket_server_that_is_not_the_daemon(
+    uds_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def impostor(_sock: Any, **_kw: Any) -> None:
+        raise OSError("decision socket server is not shell-runner.service")
+
+    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", impostor)
+    with pytest.raises(OSError, match="not shell-runner.service"):
+        banner.post_json_uds(str(uds_server), "/approve_pending", b"{}", 2.0)
+    assert _Recorder.seen == []  # nothing was sent
+
+
+def test_peer_verification_shares_the_call_deadline_and_sends_nothing_after_it(
+    uds_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budgets: list[float] = []
+
+    def slow(_sock: Any, *, timeout: float) -> None:
+        budgets.append(timeout)
+        time.sleep(0.3)  # verification outlasts the whole 0.2s budget
+
+    monkeypatch.setattr(banner.peer_auth, "verify_server_peer", slow)
+    with pytest.raises(OSError, match="timed out"):
+        banner.post_json_uds(str(uds_server), "/approve_pending", b"{}", 0.2)
+    assert budgets
+    assert budgets[0] <= 0.2  # the lookup got the remaining budget, not its own 5 s
+    assert _Recorder.seen == []
 
 
 # --- module guards ---------------------------------------------------------------------
@@ -1542,7 +1626,9 @@ def test_banner_module_imports_only_stdlib_and_the_notifier() -> None:
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0, node.lineno
             assert node.module, node.lineno
-            if node.module.split(".")[0] == "shell_runner":
+            if node.module == "shell_runner":  # the stdlib-only socket path (#183)
+                assert {a.name for a in node.names} == {"decide_path", "peer_auth"}, node.lineno
+            elif node.module.split(".")[0] == "shell_runner":
                 assert node.module == "shell_runner.notifier", node.lineno
             else:
                 assert node.module.split(".")[0] in sys.stdlib_module_names, node.lineno

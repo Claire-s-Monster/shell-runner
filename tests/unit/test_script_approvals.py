@@ -19,7 +19,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from shell_runner import executor, rules, script_pin, script_store
+from shell_runner import executor, peer_auth, rules, script_pin, script_store
 from shell_runner import server as srv
 from shell_runner.classifier import ApprovalRuleMatch, classify
 from shell_runner.models import ExecuteRequest, ExecuteResponse
@@ -164,7 +164,7 @@ def test_approve_script_stores_a_global_row_and_runs_once(
     assert json.loads(row["script_paths"]) == {
         str(script.resolve()): script_pin.compute_pin(SCRIPT_CMD, str(tmp_path)).sha256
     }
-    assert row["approved_by"] == "primary"
+    assert row["approved_by"] == "banner"  # the authenticated surface (#183)
     assert row["source_prompt_id"] == prompt["id"]
     assert row["revoked_at"] is None
     assert _rows(db, "template_approvals") == []
@@ -556,7 +556,7 @@ def test_list_shows_the_rows(client: TestClient, calls: list, script: Path, tmp_
     assert info["template"] == approved["approved"]["normalized_template"]
     assert info["paths"] == [str(script.resolve())]
     assert info["sha256"] == pin.sha256[:12]
-    assert info["approved_by"] == "primary"
+    assert info["approved_by"] == "banner"  # the authenticated surface (#183)
     assert info["created_at"]
 
 
@@ -582,7 +582,7 @@ def test_revoke_makes_the_next_run_prompt_and_is_audited(
     [entry] = audit["rows"]
     assert (entry["rule_id"], entry["approver_agent_id"], entry["reason"]) == (
         approval_id,
-        "primary",
+        "banner",
         "done",
     )
     again = client.post(
@@ -591,11 +591,21 @@ def test_revoke_makes_the_next_run_prompt_and_is_audited(
     assert again.status_code == 404
 
 
-@pytest.mark.parametrize("approver", [None, AGENT])
-def test_revoke_needs_a_primary_approver(
-    client: TestClient, db: Persistence, script: Path, tmp_path: Path, approver: str | None
+@pytest.mark.parametrize("approver", [None, AGENT, "primary"])
+def test_revoke_needs_a_human_peer(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    approver: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     approved = _approve_script(client, SCRIPT_CMD, tmp_path)
+
+    def no_peer(_scope: object) -> str:  # TCP: no authenticated peer (#183)
+        raise peer_auth.HumanOnlyError(peer_auth.HUMAN_ONLY_DETAIL)
+
+    monkeypatch.setattr(peer_auth, "human_approver", no_peer)
     resp = client.post(
         "/script_approvals/revoke",
         json={"id": approved["script_approval_id"], "approver_agent_id": approver},
@@ -604,7 +614,7 @@ def test_revoke_needs_a_primary_approver(
     assert len(_active(db)) == 1
 
 
-def test_mcp_tools_list_and_revoke(
+def test_mcp_tools_list_but_revoke_refuses(
     client: TestClient, db: Persistence, script: Path, tmp_path: Path
 ) -> None:
     approved = _approve_script(client, SCRIPT_CMD, tmp_path)
@@ -621,12 +631,12 @@ def test_mcp_tools_list_and_revoke(
 
     listed = _call("shell_list_script_approvals", {})
     assert [a["id"] for a in listed["approvals"]] == [approved["script_approval_id"]]
-    revoked = _call(
+    refused = _call(
         "shell_revoke_script_approval",
         {"id": approved["script_approval_id"], "approver_agent_id": "primary"},
     )
-    assert revoked["revoked"] is True
-    assert _active(db) == []
+    assert refused["human_only"] is True  # agents cannot revoke (#183)
+    assert len(_active(db)) == 1
 
 
 def test_deny_of_the_source_prompt_revokes_its_script_approval(
@@ -811,6 +821,54 @@ def test_user_version_is_the_schema_version_and_init_is_idempotent(tmp_path: Pat
             return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
     assert _version() == SCHEMA_VERSION
+
+
+def _approved_prompt(db: Persistence, cmd: str) -> tuple[str, str]:
+    pid = db.create_pending_prompt(
+        agent_id="a",
+        cwd="/tmp",
+        raw_cmd=cmd,
+        normalized_template="pip install <pkg>",
+        command_tier=4,
+        matched_rule_category="package",
+        decision_path=["T4 match"],
+    )
+    token = db.approve_prompt(prompt_id=pid, decision="approve_once", approver_agent_id="primary")
+    assert token
+    return pid, token
+
+
+@pytest.mark.parametrize("user_version", [0, 1])
+def test_upgrade_expires_really_approved_legacy_grants_on_both_paths(
+    tmp_path: Path, user_version: int
+) -> None:
+    """A one-run approval from before #183 (self-asserted approver) can be spent neither by
+    its token nor token-lessly by command, in databases at user_version 0 and 1; the row is
+    kept as history; a grant made after the migration survives a restart."""
+    path = tmp_path / "legacy.sqlite3"
+    db = Persistence(db_path=path)
+    pid, token = _approved_prompt(db, "pip install x")
+    _pid2, token2 = _approved_prompt(db, "pip install y")
+    with sqlite3.connect(path) as conn:  # make it look like a database from before the change
+        conn.execute("DELETE FROM legacy_grants_expired")
+        conn.execute(f"PRAGMA user_version = {user_version}")
+    db.close()
+
+    db = Persistence(db_path=path)
+    assert db.consume_approve_token(token=token) is None
+    assert db.consume_approval_by_command(raw_cmd="pip install y", cwd="/tmp", agent_id="a") is None
+    assert db.consume_approve_token(token=token2) is None
+    kept = db.get_pending_prompt(pid)
+    assert kept is not None
+    assert kept["approve_decision"] == "approve_once"  # audit history is preserved
+    assert kept["approved_at"] is not None
+
+    # a grant made after the migration survives a restart (the migration runs once)
+    _pid3, token3 = _approved_prompt(db, "pip install z")
+    db.close()
+    db = Persistence(db_path=path)
+    assert db.peek_approve_token(token=token3) is not None
+    assert db.consume_approval_by_command(raw_cmd="pip install z", cwd="/tmp", agent_id="a")
 
 
 def test_an_erroring_epoch_guard_stops_a_script_run(

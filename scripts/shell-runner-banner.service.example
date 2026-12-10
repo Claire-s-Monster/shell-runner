@@ -2,7 +2,9 @@
 # X11 desktop listing pending approval prompts with Once / Deny / Templ. / Glob. buttons.
 # Unlike the tray (shell-runner-notify), this surface can approve: it is a separate
 # process, crash-isolated from the tray, and the only desktop module that can approve.
-# Self-asserted approver "primary" (issue #29); Templ./Glob. need a confirm dialog.
+# Decisions go over the human-only decision socket (#183): the server accepts them only
+# from this unit's main process (keep ExecStart a direct python3, no wrapper) and records
+# the approver "banner". Templ./Glob. need a confirm dialog.
 #
 # Install note (Debian 12 / Cinnamon; runs with the system /usr/bin/python3):
 #   sudo apt install python3-gi gir1.2-gtk-3.0
@@ -46,7 +48,7 @@
 Description=shell-runner desktop approval banner for pending approval prompts
 Documentation=https://github.com/Claire-s-Monster/shell-runner
 PartOf=graphical-session.target
-After=graphical-session.target
+After=graphical-session.target shell-runner.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
 
@@ -54,6 +56,7 @@ StartLimitBurst=10
 Type=simple
 WorkingDirectory=%h/ClaudeCode/Servers/shell-runner/development
 Environment=PYTHONPATH=%h/ClaudeCode/Servers/shell-runner/development/src
+Environment=SHELL_RUNNER_DECIDE_SOCKET=%t/shell-runner/decide.sock
 ExecStart=/usr/bin/python3 -m shell_runner.banner_ui
 Restart=on-failure
 RestartSec=10

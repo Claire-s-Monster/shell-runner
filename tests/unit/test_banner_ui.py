@@ -18,7 +18,39 @@ import pytest
 
 from shell_runner import banner, banner_glow, banner_ui, glow, notifier
 
+DECIDE_SOCK = "/run/user/4242/shell-runner/decide.sock"
+
+
+@pytest.fixture(autouse=True)
+def _decide_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tests/conftest.py turns the socket off for the run; the banner needs a path (#183).
+    Nothing here ever connects to it."""
+    monkeypatch.setenv("SHELL_RUNNER_DECIDE_SOCKET", DECIDE_SOCK)
+
+
 # --- argparse ----------------------------------------------------------------------
+
+
+def test_decide_socket_default_comes_from_decide_path() -> None:
+    assert banner_ui.parse_args([]).decide_socket == DECIDE_SOCK
+
+
+def test_decide_socket_flag_wins() -> None:
+    args = banner_ui.parse_args(["--decide-socket", "/tmp/x/d.sock"])
+    assert args.decide_socket == "/tmp/x/d.sock"
+
+
+@pytest.mark.parametrize(
+    ("env", "flags"),
+    [("off", []), ("relative.sock", []), (DECIDE_SOCK, ["--decide-socket", "rel.sock"])],
+)
+def test_no_usable_decide_socket_exits_2(
+    monkeypatch: pytest.MonkeyPatch, env: str, flags: list[str]
+) -> None:
+    monkeypatch.setenv("SHELL_RUNNER_DECIDE_SOCKET", env)
+    with pytest.raises(SystemExit) as exc:
+        banner_ui.parse_args(flags)
+    assert exc.value.code == 2
 
 
 def test_defaults_come_from_the_notifier() -> None:
@@ -211,8 +243,32 @@ def test_approve_safely_turns_any_exception_into_a_logged_error(
 
 def test_approve_safely_defaults_to_banner_approve(monkeypatch: pytest.MonkeyPatch) -> None:
     sentinel = banner.ApproveResult(banner.Outcome.GONE)
-    monkeypatch.setattr(banner, "approve", lambda url, pid, decision: sentinel)
-    assert banner_ui.approve_safely("http://h/a", "p1", banner.DENY) is sentinel
+    seen: list[Any] = []
+
+    def fake(path: str, pid: str, decision: str, *, send: Any = None) -> banner.ApproveResult:
+        seen.append(send)
+        return sentinel
+
+    def sender(_path: str, _body: bytes, _timeout: float) -> tuple[int, bytes]:
+        raise AssertionError("not called by the fake")
+
+    monkeypatch.setattr(banner, "approve", fake)
+    assert banner_ui.approve_safely("/approve_pending", "p1", banner.DENY, send=sender) is sentinel
+    assert seen == [sender]  # the decision-socket sender is passed through (#183)
+
+
+def test_the_banner_sends_over_the_decision_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    assert (ban.post_url, ban.trust_url) == (banner.APPROVE_PATH, banner.EXTRA_PATH_DIRS_PATH)
+    seen: list[Any] = []
+
+    def fake(path: str, pid: str, decision: str, *, send: Any = None) -> banner.ApproveResult:
+        seen.append((path, send))
+        return banner.ApproveResult(banner.Outcome.APPLIED)
+
+    monkeypatch.setattr(banner, "approve", fake)
+    ban._send("p1", banner.DENY)
+    assert seen == [(banner.APPROVE_PATH, ban.send)]
 
 
 # --- main() exit codes with fake/missing gi ----------------------------------------------
@@ -1508,7 +1564,7 @@ def _fake_approve(
 ) -> list[tuple[threading.Thread, str, str]]:
     calls: list[tuple[threading.Thread, str, str]] = []
 
-    def fake(url: str, prompt_id: str, decision: str) -> banner.ApproveResult:
+    def fake(url: str, prompt_id: str, decision: str, **_kw: Any) -> banner.ApproveResult:
         calls.append((threading.current_thread(), prompt_id, decision))
         return result
 
@@ -1601,7 +1657,7 @@ def test_run_waits_a_bounded_time_for_in_flight_approvals_after_the_strut_clear(
     ban, _window, _calls = _make_banner(monkeypatch)
     ban.shown, ban.xid = True, 42
 
-    def slow_approve(url: str, prompt_id: str, decision: str) -> banner.ApproveResult:
+    def slow_approve(url: str, prompt_id: str, decision: str, **_kw: Any) -> banner.ApproveResult:
         started.set()
         release.wait(1.0)  # under APPROVE_JOIN_S: a join-first run() sees "approve-done" first
         order.append("approve-done")
@@ -1988,7 +2044,7 @@ def _fake_trust(
 ) -> list[tuple[str, str, tuple[str, ...]]]:
     calls: list[tuple[str, str, tuple[str, ...]]] = []
 
-    def fake(url: str, prompt_id: str, dirs: tuple[str, ...]) -> banner.ApproveResult:
+    def fake(url: str, prompt_id: str, dirs: tuple[str, ...], **_kw: Any) -> banner.ApproveResult:
         calls.append((url, prompt_id, dirs))
         return result
 
@@ -2082,7 +2138,7 @@ def test_trust_safely_turns_a_crash_into_an_error(monkeypatch: pytest.MonkeyPatc
         raise RuntimeError("x")
 
     monkeypatch.setattr(banner, "trust_dirs", boom)
-    result = banner_ui.trust_safely("http://h/x", "p1", ("/opt/a",))
+    result = banner_ui.trust_safely("/x", "p1", ("/opt/a",))
     assert result == banner.ApproveResult(banner.Outcome.ERROR, "internal error")
 
 

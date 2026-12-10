@@ -8,6 +8,11 @@ Type=simple
 WorkingDirectory=%h/ClaudeCode/Servers/shell-runner/development
 Environment=SHELL_RUNNER_HOST=127.0.0.1
 Environment=SHELL_RUNNER_PORT=4111
+# Human-only decision socket (#183): prompt decisions and revokes are accepted only here,
+# from the shell-runner-banner / shell-runner-ui units (kernel-checked peer).
+RuntimeDirectory=shell-runner
+RuntimeDirectoryMode=0700
+Environment=SHELL_RUNNER_DECIDE_SOCKET=%t/shell-runner/decide.sock
 ExecStart=pixi run --environment ci uvicorn shell_runner.server:app --host 127.0.0.1 --port 4111
 ExecStop=/bin/kill -TERM $MAINPID
 Restart=on-failure

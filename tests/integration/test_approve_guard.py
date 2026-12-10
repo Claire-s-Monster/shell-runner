@@ -61,19 +61,29 @@ def _create_prompt(
 
 
 # ---------------------------------------------------------------------------
-# A) Approver guard (issue #36)
+# A) Approver guard (issue #36; human-only since #183)
 # ---------------------------------------------------------------------------
+# The approver is the authenticated human surface (tests/conftest.py _human_peer reports
+# "banner"); the body's approver_agent_id is ignored. The TCP 403s, the rejected-peer
+# details and the reserved-executor checks live in test_human_only_routes.py.
 
 
-def test_approve_pending_omitted_approver_is_rejected(client: TestClient) -> None:
-    """approver_agent_id OMITTED -> 403 (headline fix: this used to succeed
-    unconditionally, skipping the self-approval and capability checks)."""
+@pytest.mark.real_peer_auth
+def test_approve_pending_without_a_peer_is_rejected(client: TestClient) -> None:
+    """No authenticated peer (TCP) -> 403, whatever the body claims."""
+    pid = _create_prompt(agent_id="test-agent")
+    resp = client.post(
+        "/approve_pending",
+        json={"prompt_id": pid, "decision": "approve_once", "approver_agent_id": "primary"},
+    )
+    assert resp.status_code == 403
+    assert resp.json()["detail"].startswith("human-only")
+
+
+def test_approve_pending_omitted_approver_is_fine(client: TestClient) -> None:
     pid = _create_prompt(agent_id="test-agent")
     resp = client.post("/approve_pending", json={"prompt_id": pid, "decision": "approve_once"})
-    assert resp.status_code == 403
-    detail = resp.json()["detail"]
-    assert "approver_agent_id" in detail
-    assert "required" in detail
+    assert resp.status_code == 200, resp.text
 
 
 def test_approve_pending_primary_approver_succeeds(client: TestClient) -> None:
@@ -108,8 +118,16 @@ def test_approve_pending_suffixed_primary_id_succeeds(client: TestClient) -> Non
     assert data["approve_token"] is not None
 
 
-def test_approve_pending_self_approval_rejected(client: TestClient) -> None:
-    """approver_agent_id equal to the prompt's executing agent_id -> 403."""
+def test_approve_pending_prompt_of_the_approver_surface_is_rejected(client: TestClient) -> None:
+    """A prompt raised under the approver's own id (here "banner") -> 403 self-approval."""
+    pid = _create_prompt(agent_id="banner")
+    resp = client.post("/approve_pending", json={"prompt_id": pid, "decision": "approve_once"})
+    assert resp.status_code == 403
+    assert "self-approval" in resp.json()["detail"]
+
+
+def test_approve_pending_agent_claim_is_ignored(client: TestClient) -> None:
+    """An agent's id in the body neither blocks nor grants anything: the peer decides."""
     pid = _create_prompt(agent_id="focused-code-modifier")
     resp = client.post(
         "/approve_pending",
@@ -119,24 +137,7 @@ def test_approve_pending_self_approval_rejected(client: TestClient) -> None:
             "approver_agent_id": "focused-code-modifier",
         },
     )
-    assert resp.status_code == 403
-    assert "self-approval" in resp.json()["detail"]
-
-
-def test_approve_pending_non_primary_approver_lacks_capability(client: TestClient) -> None:
-    """A real, non-primary agent (distinct from the executor) -> 403 lacking
-    approval capability."""
-    pid = _create_prompt(agent_id="test-agent")
-    resp = client.post(
-        "/approve_pending",
-        json={
-            "prompt_id": pid,
-            "decision": "approve_once",
-            "approver_agent_id": "focused-code-modifier",
-        },
-    )
-    assert resp.status_code == 403
-    assert "approval capability" in resp.json()["detail"]
+    assert resp.status_code == 200, resp.text
 
 
 # ---------------------------------------------------------------------------

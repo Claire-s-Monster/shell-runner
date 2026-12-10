@@ -164,6 +164,7 @@ def test_categories_are_known_set():
         "git-read",
         "git-write",
         "system-info",
+        "human-only",  # #183: the human decision surfaces
     }
     for rule in all_rules():
         assert rule.category in known, f"Unknown category {rule.category!r} in {rule}"
