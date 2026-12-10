@@ -579,8 +579,56 @@ _NODE_BUILTINS = frozenset(
 )
 
 
-def _python_imports(code: str) -> set[str] | None:
-    """Dotted names a level-0 `import` in `code` could load (ast, no exec); None if unparseable."""
+# Names that evaluate code or import by string (issue #123). Any use, call or not, counts:
+# `f = exec; f(...)` and `from importlib import import_module as im` must not slip through.
+_PY_STRING_IMPORT_NAMES = frozenset(
+    {"exec", "eval", "compile", "__import__", "import_module", "__builtins__"}
+)
+# Attribute spellings: `.compile` alone is too common (`re.compile`), so it only counts
+# on `builtins`.
+_PY_STRING_IMPORT_ATTRS = frozenset({"exec", "eval", "__import__", "import_module"})
+_PY_STRING_IMPORT_RE = re.compile(r"\b(?:exec|eval|compile|__import__|import_module)\b")
+
+
+def _string_import_reason(refs: list[str]) -> str:
+    return (
+        f"inline python code uses {', '.join(refs)}: it can import modules by string, so the "
+        "modules it loads cannot all be pinned (one-time approval only)"
+    )
+
+
+def _literal_string_import(call: ast.Call) -> str | None:
+    """The module name of a `__import__("m")` / `import_module("m")` call whose only
+    argument is a plain absolute string literal, else None."""
+    func = call.func
+    callee = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+    if callee not in ("__import__", "import_module") or call.keywords or len(call.args) != 1:
+        return None
+    arg = call.args[0]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value:
+        return None if arg.value.startswith(".") else arg.value
+    return None
+
+
+def _is_string_import_ref(node: ast.AST) -> str | None:
+    """The risky name `node` refers to (exec, eval, import_module, ...), else None."""
+    if isinstance(node, ast.Name) and node.id in _PY_STRING_IMPORT_NAMES:
+        return node.id
+    if isinstance(node, ast.Attribute):
+        if node.attr in _PY_STRING_IMPORT_ATTRS:
+            return node.attr
+        if node.attr == "compile" and isinstance(node.value, ast.Name):
+            return "compile" if node.value.id in ("builtins", "__builtins__") else None
+    # a rename hides later calls (`import_module as im`); a plain name is seen at its uses
+    if isinstance(node, ast.alias) and node.asname and node.name in _PY_STRING_IMPORT_NAMES:
+        return node.name
+    return None
+
+
+def _scan_python(code: str) -> tuple[set[str], list[str]] | None:
+    """(dotted names a level-0 `import` or a literal `__import__`/`import_module` call in
+    `code` could load, risky string-evaluated imports that cannot be resolved); None if
+    unparseable. ast only, nothing is executed."""
     try:
         # catch_warnings() swaps the process-global filters list: serialize it, as
         # classify() runs on several worker threads.
@@ -590,13 +638,27 @@ def _python_imports(code: str) -> set[str] | None:
     except (SyntaxError, ValueError, RecursionError):
         return None
     names: set[str] = set()
+    risky: set[str] = set()
+    resolved: set[int] = set()  # callee nodes of literal-string imports, handled as imports
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             names.add(node.module)
             names.update(f"{node.module}.{a.name}" for a in node.names if a.name != "*")
-    return names
+        elif isinstance(node, ast.Call) and (literal := _literal_string_import(node)):
+            names.add(literal)
+            resolved.add(id(node.func))
+    for node in ast.walk(tree):
+        if id(node) not in resolved and (ref := _is_string_import_ref(node)):
+            risky.add(ref)
+    return names, sorted(risky)
+
+
+def _python_imports(code: str) -> set[str] | None:
+    """Dotted names a level-0 `import` in `code` could load (ast, no exec); None if unparseable."""
+    scan = _scan_python(code)
+    return None if scan is None else scan[0]
 
 
 def _python_import_files(names: set[str]) -> list[str]:
@@ -3310,7 +3372,14 @@ class _Analyzer:
         self.pin_inline(files)
 
     def inline_python(self, code: str, *, expanded: bool) -> None:
-        names = _python_imports(code)
+        scan = _scan_python(code)
+        names = None if scan is None else scan[0]
+        if scan is None or expanded:
+            risky = sorted(set(_PY_STRING_IMPORT_RE.findall(code)))  # no ast to ask
+        else:
+            risky = scan[1]
+        if risky:  # issue #123: fail closed, one-time approval only
+            self.non_durable(_string_import_reason(risky))
         if (names is None or expanded) and _PY_IMPORT_RE.search(code):
             self.unpin("inline python code has an import that cannot be resolved statically")
         elif names and self.base_unknown:
