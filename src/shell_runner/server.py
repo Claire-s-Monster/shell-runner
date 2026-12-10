@@ -2534,8 +2534,13 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
     banned = not _is_t0(cls) and await asyncio.to_thread(db.get_deny_ban, req.command) is not None
     if banned:
         decision_preview = "would_deny"
+    # issue #121: /execute refuses an unusable cwd, so preview the same refusal.
+    cwd_error = await asyncio.to_thread(validate_cwd, req.cwd)
+    if cwd_error is not None:
+        decision_preview = "would_deny"
     return ClassifyResponse(
         banned=banned,
+        cwd_error=cwd_error,
         command_tier=int(cls.command_tier),
         agent_cap=int(cls.agent_cap),
         effective_tier=int(cls.tier),

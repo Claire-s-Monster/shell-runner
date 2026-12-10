@@ -142,6 +142,9 @@ class ClassifyResponse(BaseModel):
     segments: list[dict]
     # issue #181: the exact command was denied by the user and is permanently banned
     banned: bool = False
+    # issue #121: the cwd is unusable (outside the allowed roots, missing, or not a
+    # directory); the message is the same one shell_execute reports in stderr
+    cwd_error: str | None = None
 
 
 class ScriptChange(BaseModel):

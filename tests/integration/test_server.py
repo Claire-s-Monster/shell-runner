@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from shell_runner import executor
 from shell_runner.catalog import all_rules
+from shell_runner.executor import validate_cwd
 from shell_runner.persistence import Persistence
 from shell_runner.server import app
 
@@ -189,6 +191,47 @@ def test_classify_rm_rf_root_would_deny(client: TestClient) -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["decision_preview"] == "would_deny"
+    assert data["cwd_error"] is None
+
+
+def _classify_cwd(client: TestClient, cwd: str) -> dict:
+    resp = client.post(
+        "/classify",
+        json={"command": "ls /tmp", "cwd": cwd, "agent_id": "focused-ghc-ci-analyzer"},
+    )
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def test_classify_cwd_outside_roots_would_deny(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #121: same refusal /execute reports for a cwd outside the allowed roots."""
+    jail = tmp_path / "jail"
+    jail.mkdir()
+    monkeypatch.setattr(executor, "_CWD_ROOTS", [jail.resolve()])
+    outside = str(tmp_path)
+    data = _classify_cwd(client, outside)
+    assert data["decision_preview"] == "would_deny"
+    assert data["cwd_error"] == validate_cwd(outside)
+    assert "escapes allowed root" in data["cwd_error"]
+
+
+def test_classify_missing_cwd_would_deny(client: TestClient, tmp_path: Path) -> None:
+    missing = str(tmp_path / "nope")
+    data = _classify_cwd(client, missing)
+    assert data["decision_preview"] == "would_deny"
+    assert data["cwd_error"] == validate_cwd(missing)
+    assert data["cwd_error"] is not None
+
+
+def test_classify_cwd_that_is_a_file_would_deny(client: TestClient, tmp_path: Path) -> None:
+    a_file = tmp_path / "f.txt"
+    a_file.write_text("x")
+    data = _classify_cwd(client, str(a_file))
+    assert data["decision_preview"] == "would_deny"
+    assert data["cwd_error"] == validate_cwd(str(a_file))
+    assert data["cwd_error"] is not None
 
 
 # ---------------------------------------------------------------------------
