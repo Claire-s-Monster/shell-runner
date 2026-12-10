@@ -198,10 +198,19 @@ def list_extra_path_dirs(
     return r.json()["dirs"]
 
 
-def revoke_deny_ban(command_key: str, timeout: float = 5.0) -> dict[str, Any]:
-    """POST /deny_bans/revoke over the decision socket. No approver id is sent."""
+def revoke_deny_ban(
+    command_key: str, prompt_id: str | None = None, timeout: float = 5.0
+) -> dict[str, Any]:
+    """POST /deny_bans/revoke over the decision socket. No approver id is sent.
+
+    prompt_id (from the listed ban) makes the revoke a no-op 404 if a newer denial has
+    since replaced that ban.
+    """
+    body: dict[str, Any] = {"command_key": command_key}
+    if prompt_id:
+        body["prompt_id"] = prompt_id
     with _decide_client(timeout) as client:
-        r = client.post("/deny_bans/revoke", json={"command_key": command_key})
+        r = client.post("/deny_bans/revoke", json=body)
         r.raise_for_status()
         return r.json()
 

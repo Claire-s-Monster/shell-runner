@@ -3038,7 +3038,7 @@ async def revoke_deny_ban_route(
         key = command_key(req.command)
     else:
         raise HTTPException(status_code=400, detail="command_key or command is required")
-    row = await asyncio.to_thread(db.revoke_deny_ban, key)
+    row = await asyncio.to_thread(db.revoke_deny_ban, key, req.prompt_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"no deny ban with command_key {key}")
     logger.info("deny ban %s lifted by %s", key, approver)

@@ -332,6 +332,9 @@ class RevokeDenyBanRequest(BaseModel):
     command_key: str | None = None
     command: str | None = None
     approver_agent_id: str | None = None
+    # Optional guard: lift the ban only if it still stems from this denied prompt, so a
+    # newer denial of the same command is not removed by a stale listing.
+    prompt_id: str | None = None
 
 
 class RevokeDenyBanResponse(BaseModel):

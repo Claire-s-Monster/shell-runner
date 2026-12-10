@@ -237,6 +237,15 @@ def test_revoke_deny_ban_posts_the_command_key() -> None:
     assert client.post.call_args.kwargs["json"] == {"command_key": "key-1"}
 
 
+def test_revoke_deny_ban_forwards_the_listed_prompt_id() -> None:
+    from ui.data import revoke_deny_ban
+
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        revoke_deny_ban("key-1", "p-1")
+    assert client.post.call_args.kwargs["json"] == {"command_key": "key-1", "prompt_id": "p-1"}
+
+
 def test_revoke_script_approval_and_dir_post_id_and_reason() -> None:
     from ui.data import revoke_extra_path_dir, revoke_script_approval
 

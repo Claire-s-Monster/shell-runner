@@ -162,7 +162,10 @@ def test_deny_bans_the_exact_command_independent_of_agent_and_cwd(
     assert ban["cwd"] == BASE["cwd"]
     assert db.get_deny_ban("mytool --other") is None
     assert len(db.list_deny_bans()) == 1
-    assert db.revoke_deny_ban(ban["command_key"]) is not None
+    # a stale listing (older prompt id) must not remove the ban it no longer describes
+    assert db.revoke_deny_ban(ban["command_key"], "some-older-prompt") is None
+    assert db.get_deny_ban("mytool --flag") is not None
+    assert db.revoke_deny_ban(ban["command_key"], first["id"]) is not None
     assert db.revoke_deny_ban(ban["command_key"]) is None
     assert db.get_deny_ban("mytool --flag") is None
 
