@@ -499,7 +499,9 @@ DEFAULT_ENV_PASSTHROUGH = [
     "DBUS_SESSION_BUS_ADDRESS",
 ]
 
-DEFAULT_EXTRA_PATH = ["~/.pixi/bin", "~/.local/bin", "~/.cargo/bin"]
+# /opt/conda/bin last (issue #126): appended like the rest, so it never shadows /usr/bin
+# tools, and skipped when the dir does not exist.
+DEFAULT_EXTRA_PATH = ["~/.pixi/bin", "~/.local/bin", "~/.cargo/bin", "/opt/conda/bin"]
 _FALLBACK_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 

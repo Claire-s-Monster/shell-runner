@@ -36,10 +36,53 @@ def test_unset_uses_default_dirs_under_home(
     monkeypatch.delenv("SHELL_RUNNER_EXTRA_PATH", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     _mkdirs(tmp_path, ".pixi/bin", ".cargo/bin")  # .local/bin intentionally absent
+    _fake_opt_conda(monkeypatch, present=False)
     assert executor.extra_path_dirs() == [
         str(tmp_path / ".pixi/bin"),
         str(tmp_path / ".cargo/bin"),
     ]
+
+
+def _fake_opt_conda(monkeypatch: pytest.MonkeyPatch, *, present: bool) -> None:
+    """Make /opt/conda/bin exist (or not) regardless of the host."""
+    real_isdir = executor.os.path.isdir
+    monkeypatch.setattr(
+        executor.os.path,
+        "isdir",
+        lambda p: present if p == "/opt/conda/bin" else real_isdir(p),
+    )
+
+
+def test_opt_conda_bin_is_a_default_appended_last_when_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #126: conda tools in /opt/conda/bin resolve, after the user dirs."""
+    monkeypatch.delenv("SHELL_RUNNER_EXTRA_PATH", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _mkdirs(tmp_path, ".pixi/bin")
+    _fake_opt_conda(monkeypatch, present=True)
+    assert executor.extra_path_dirs() == [str(tmp_path / ".pixi/bin"), "/opt/conda/bin"]
+    assert executor._build_env(None)["PATH"] == f"/usr/bin:/bin:{tmp_path}/.pixi/bin:/opt/conda/bin"
+
+
+def test_opt_conda_bin_skipped_when_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SHELL_RUNNER_EXTRA_PATH", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _fake_opt_conda(monkeypatch, present=False)
+    assert "/opt/conda/bin" not in executor.extra_path_dirs()
+
+
+def test_env_override_replaces_the_opt_conda_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (a,) = _mkdirs(tmp_path, "a")
+    _fake_opt_conda(monkeypatch, present=True)
+    monkeypatch.setenv("SHELL_RUNNER_EXTRA_PATH", a)
+    assert executor.extra_path_dirs() == [a]
+    monkeypatch.setenv("SHELL_RUNNER_EXTRA_PATH", "")
+    assert executor.extra_path_dirs() == []
 
 
 def test_empty_value_disables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
