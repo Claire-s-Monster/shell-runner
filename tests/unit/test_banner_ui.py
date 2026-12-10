@@ -10,6 +10,7 @@ import sys
 import threading
 import types
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -761,7 +762,7 @@ def test_no_label_can_force_the_window_wider_than_its_request(
     )
 
 
-def test_the_full_session_label_is_the_tooltip_only_when_truncated(
+def test_the_full_session_label_is_always_the_tooltip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     long_cwd, agent = "/work/" + "p" * 40, "primary"
@@ -774,7 +775,7 @@ def test_the_full_session_label_is_the_tooltip_only_when_truncated(
     assert ban.slots[0].source.text == full[: banner.LABEL_LIMIT] + "…"
     assert ban.slots[0].source.tooltip == full
     assert ban.slots[1].source.text == "short · primary"
-    assert ban.slots[1].source.tooltip is None  # nothing was cut
+    assert ban.slots[1].source.tooltip == "short · primary"  # set even when nothing was cut
 
 
 def test_the_session_tooltip_resets_on_reused_and_blank_slots(
@@ -919,7 +920,7 @@ def test_the_session_label_is_shown_as_plain_text_and_follows_the_slot_row(
     )
     assert ban.slots[0].source.text == "proj · primary"
     assert ban.slots[1].source.text == "<b>x</b> · a&b"
-    assert ban.slots[0].source.tooltip is None
+    assert ban.slots[0].source.tooltip == "proj · primary"  # always set, even uncut
 
 
 def test_the_session_label_resets_on_blank_and_reused_slots(
@@ -2345,3 +2346,154 @@ def test_a_failing_glow_never_breaks_a_render(
     ban._render()
     assert ban.shown
     assert "edge glow failed" in capsys.readouterr().err
+
+
+# --- readability: display command, script note, read-only viewer (issue #192) -------------
+
+LONG_TMP = "/tmp/claude-1000/slug/0b8e1c5a-1111-2222-3333-444455556666/scratchpad/x.sh"
+
+
+def test_the_command_label_is_shortened_and_the_tooltip_is_the_full_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "raw_cmd": f"bash {LONG_TMP}"})
+    slot = ban.slots[0]
+    assert slot.command.text == "bash /tmp/…/scratchpad/x.sh"
+    assert slot.events.tooltip == f"bash {LONG_TMP}"
+
+
+def test_the_source_tooltip_is_set_even_when_nothing_was_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "cwd": "/work/proj", "agent_id": "main"})
+    assert ban.slots[0].source.text == "proj · main"
+    assert ban.slots[0].source.tooltip == "proj · main"
+
+
+def _script_change() -> dict[str, Any]:
+    return {
+        "approval_id": 19,
+        "approved_at": "2026-01-02",
+        "changed": ["/w/run.sh"],
+        "added": [],
+        "removed": [],
+    }
+
+
+def test_the_note_shows_the_script_change_first_and_its_tooltip_lists_the_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "script_change": _script_change()})
+    short, full = banner.describe_script_change(_script_change())
+    assert ban.slots[0].note.text == short
+    assert ban.slots[0].note.tooltip == full
+    assert "/w/run.sh" in full
+    ban.notes["p1"] = ("approved", False)
+    ban._render()
+    assert ban.slots[0].note.text == f"{short} · approved"
+    assert ban.slots[0].note.tooltip == f"{full}\n\napproved"
+    del ban.notes["p1"]
+    ban.view = _full_view(_row("p9"))  # slot reused by a row without a change
+    ban._render()
+    assert ban.slots[0].note.text == ""
+    assert ban.slots[0].note.tooltip is None
+
+
+def _click_command(ban: banner_ui._Banner, index: int = 0, button: int = 1) -> bool:
+    events = ban.slots[index].events
+    callback, argv = events.handlers["button-press-event"]
+    return callback(events, SimpleNamespace(button=button), *argv)
+
+
+def _viewer_fakes(ban: banner_ui._Banner) -> tuple[MagicMock, MagicMock]:
+    viewer, notebook = MagicMock(), MagicMock()
+    ban.gtk.Window.return_value = viewer
+    ban.gtk.Notebook.return_value = notebook
+    return viewer, notebook
+
+
+def test_the_command_field_listens_for_button_presses(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _window, _calls = _make_banner(monkeypatch)
+    events = ban.slots[0].events
+    assert "button-press-event" in events.handlers
+    assert any(name == "add_events" for name, _a in events.recorded)
+
+
+def test_clicking_the_command_opens_a_viewer_with_a_tab_per_script(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    one, two = tmp_path / "one.sh", tmp_path / "two.sh"
+    one.write_text("echo one\n")
+    two.write_text("echo two\n")
+    pins = {str(one): "0" * 64, str(two): "1" * 64}
+    ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "script_pins": pins})
+    viewer, notebook = _viewer_fakes(ban)
+    assert _click_command(ban) is True
+    assert notebook.append_page.call_count == 1 + len(pins)
+    viewer.set_title.assert_called_with("Read-only view")
+    viewer.set_transient_for.assert_called_with(ban.window)
+    viewer.show_all.assert_called_once()
+    labels = [call.args[1].label for call in notebook.append_page.call_args_list]
+    assert labels == ["command", "one.sh", "two.sh"]
+
+
+def test_a_row_without_scripts_gets_only_the_command_tab(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    _viewer, notebook = _viewer_fakes(ban)
+    _click_command(ban)
+    assert notebook.append_page.call_count == 1
+
+
+def test_other_buttons_and_blank_slots_open_no_viewer(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    viewer, _notebook = _viewer_fakes(ban)
+    assert _click_command(ban, button=3) is False
+    assert _click_command(ban, index=2) is False  # no row in this slot
+    viewer.show_all.assert_not_called()
+
+
+def test_the_viewer_reads_files_through_the_safe_reader_and_never_spawns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = tmp_path / "s.sh"
+    script.write_text("echo s\n")
+    seen: list[tuple[str, str]] = []
+    real = banner.read_for_viewer
+
+    def spy(path: str, pinned: str) -> tuple[str, str, str]:
+        seen.append((path, pinned))
+        return real(path, pinned)
+
+    monkeypatch.setattr(banner, "read_for_viewer", spy)
+    opened: list[str] = []
+    monkeypatch.setattr(banner_ui, "open_ui", opened.append)
+    ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "script_pins": {str(script): "p" * 64}})
+    _viewer_fakes(ban)
+    _click_command(ban)
+    assert seen == [(str(script), "p" * 64)]
+    assert opened == []  # nothing is handed to xdg-open
+
+
+def test_closing_the_viewer_destroys_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    viewer, _notebook = _viewer_fakes(ban)
+    _click_command(ban)
+    callback, argv = next(
+        (c.args[1], c.args[2:])
+        for c in viewer.connect.call_args_list
+        if c.args[0] == "delete-event"
+    )
+    callback(viewer, None, *argv)
+    viewer.destroy.assert_called_once()
+
+
+def test_a_click_leaves_the_pan_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, _prompt("p1"))
+    _viewer_fakes(ban)
+    slot = ban.slots[0]
+    enter, argv = slot.events.handlers["enter-notify-event"]
+    enter(slot.events, None, *argv)
+    timer = slot.pan_timer
+    assert timer is not None
+    _click_command(ban)
+    assert slot.pan_timer == timer

@@ -102,7 +102,9 @@ CONFIRMED_DECISIONS = banner.TEMPLATE_DECISIONS | {banner.APPROVE_SCRIPT, banner
 PAN_STEP_PX = 3
 PAN_INTERVAL_MS = 40
 APPROVE_JOIN_S = 2.0  # total shutdown wait for in-flight approve calls
-NOTE_MAX_CHARS = 36  # natural width cap of the outcome note; the full text is in its tooltip
+NOTE_MAX_CHARS = (
+    banner.NOTE_MAX_CHARS
+)  # natural width cap of the outcome note; the full text is in its tooltip
 RESOLVED_CLOSE_MS = 1500  # how long "resolved elsewhere" shows before the dialog closes
 
 
@@ -434,7 +436,9 @@ class _Banner:
         scroller.add(command)
         events = gtk.EventBox()
         events.add_events(
-            self.gdk.EventMask.ENTER_NOTIFY_MASK | self.gdk.EventMask.LEAVE_NOTIFY_MASK
+            self.gdk.EventMask.ENTER_NOTIFY_MASK
+            | self.gdk.EventMask.LEAVE_NOTIFY_MASK
+            | self.gdk.EventMask.BUTTON_PRESS_MASK
         )
         events.add(scroller)
         note = gtk.Label(
@@ -474,7 +478,59 @@ class _Banner:
         )
         events.connect("enter-notify-event", self._pan_start, slot)
         events.connect("leave-notify-event", self._pan_stop, slot)
+        events.connect("button-press-event", self._on_command_click, slot)
         return slot
+
+    # Clicking the command opens a read-only viewer: the full command and the pinned scripts.
+    # Nothing is spawned; files are read by banner.read_for_viewer.
+    def _on_command_click(self, _widget: Any, event: Any, slot: _Slot) -> bool:
+        if getattr(event, "button", None) != 1 or slot.row_id is None:
+            return False
+        row = self._current_row(slot.row_id)
+        if row is not None:
+            self._open_viewer(row)
+        return True
+
+    def _open_viewer(self, row: banner.BannerRow) -> Any:
+        gtk = self.gtk
+        viewer = gtk.Window(type=gtk.WindowType.TOPLEVEL)
+        viewer.set_title("Read-only view")
+        viewer.set_transient_for(self.window)
+        viewer.set_default_size(900, 600)
+        notebook = gtk.Notebook()
+        notebook.append_page(self._viewer_page(row.command), gtk.Label(label="command"))
+        for path, pinned in row.script_pins.items():
+            text, _sha, status = banner.read_for_viewer(path, pinned)
+            page = self._viewer_page(text, path, status)
+            notebook.append_page(page, gtk.Label(label=path.rstrip("/").rsplit("/", 1)[-1] or path))
+        viewer.add(notebook)
+        viewer.connect("delete-event", self._close_viewer)
+        viewer.show_all()
+        return viewer
+
+    def _close_viewer(self, viewer: Any, _event: Any) -> bool:
+        viewer.destroy()
+        return True
+
+    def _viewer_page(self, text: str, path: str | None = None, status: str | None = None) -> Any:
+        gtk = self.gtk
+        page = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=4)
+        for line in (path, status):
+            if line is not None:
+                label = gtk.Label(label=line, xalign=0.0)
+                label.set_selectable(True)
+                label.set_line_wrap(True)
+                page.pack_start(label, False, False, 4)
+        view = gtk.TextView()
+        view.set_editable(False)
+        view.set_cursor_visible(False)
+        view.set_monospace(True)
+        view.set_wrap_mode(gtk.WrapMode.WORD_CHAR if path is None else gtk.WrapMode.NONE)
+        view.get_buffer().set_text(text)
+        scroller = gtk.ScrolledWindow()
+        scroller.add(view)
+        page.pack_start(scroller, True, True, 0)
+        return page
 
     # Hover pans a clipped long command; the tooltip and the confirm dialog show it in full.
     def _pan_start(self, _widget: Any, _event: Any, slot: _Slot) -> bool:
@@ -851,16 +907,20 @@ class _Banner:
         busy = row.id in self.busy
         locked = view.unreachable or busy or row.id in view.ghosts  # ghosts only show a note
         slot.source.set_text(row.source)  # plain text, never markup
-        cut = row.source_full not in ("", row.source)  # only when the label was truncated
-        slot.source.set_tooltip_text(row.source_full if cut else None)
+        slot.source.set_tooltip_text(row.source_full or row.source or None)
         slot.tier.set_text(row.tier)
-        slot.command.set_text(row.command)
+        slot.command.set_text(row.display_command or row.command)
         slot.events.set_tooltip_text(row.command)
         text, is_error = self.notes.get(row.id, ("", False))
         if not text and row.untrusted_path_dirs:
             text = banner.TRUST_PATH_NOTE
+        tooltip = text if len(text) > NOTE_MAX_CHARS else None
+        if row.script_change:
+            short, full = banner.describe_script_change(row.script_change)
+            tooltip = f"{full}\n\n{text}" if text else full
+            text = f"{short}{banner.LABEL_SEPARATOR}{text}" if text else short
         slot.note.set_text(text)
-        slot.note.set_tooltip_text(text if len(text) > NOTE_MAX_CHARS else None)
+        slot.note.set_tooltip_text(tooltip)
         context = slot.note.get_style_context()
         if is_error:
             context.add_class("banner-error")

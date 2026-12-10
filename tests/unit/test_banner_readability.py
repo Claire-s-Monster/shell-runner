@@ -1,0 +1,284 @@
+"""Banner readability helpers (issue #192): /tmp path shortening, script-change notes and the
+read-only file reader. Stdlib only; no GUI."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from shell_runner import banner
+
+SCRATCH = "/tmp/claude-1000/slug/0b8e1c5a-1111-2222-3333-444455556666/scratchpad/x.sh"
+
+
+# --- shorten_tmp_paths ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"bash {SCRATCH}", "bash /tmp/…/scratchpad/x.sh"),
+        (f"bash '{SCRATCH}' --flag", "bash '/tmp/…/scratchpad/x.sh' --flag"),
+        (f'cat "{SCRATCH}"', 'cat "/tmp/…/scratchpad/x.sh"'),
+        (f"OUT={SCRATCH} run", "OUT=/tmp/…/scratchpad/x.sh run"),
+        (f"PATH=/bin:{SCRATCH}:/usr/bin x", "PATH=/bin:/tmp/…/scratchpad/x.sh:/usr/bin x"),
+        ("ls /var/tmp/a/b/c/d.txt", "ls /var/tmp/…/c/d.txt"),
+        ("cat /tmp/a/b/c", "cat /tmp/…/b/c"),
+        ("cat /tmp/x.sh", "cat /tmp/x.sh"),  # short: left alone
+        ("cat /tmp/dir/x.sh", "cat /tmp/dir/x.sh"),  # exactly two components
+        ("cat /var/tmp/x", "cat /var/tmp/x"),
+        ("cat /home/u/a/b/c/d.txt /usr/lib/x/y/z", "cat /home/u/a/b/c/d.txt /usr/lib/x/y/z"),
+        ("echo /not/tmp/a/b/c", "echo /not/tmp/a/b/c"),  # /tmp must start the token
+        ("echo x/tmp/a/b/c", "echo x/tmp/a/b/c"),
+        ("echo hello", "echo hello"),
+        ("", ""),
+    ],
+)
+def test_shorten_tmp_paths(text: str, expected: str) -> None:
+    assert banner.shorten_tmp_paths(text) == expected
+
+
+def test_shorten_tmp_paths_handles_several_tokens() -> None:
+    assert (
+        banner.shorten_tmp_paths("diff /tmp/a/b/c/1.txt /tmp/a/b/c/2.txt")
+        == "diff /tmp/…/c/1.txt /tmp/…/c/2.txt"
+    )
+
+
+# --- describe_script_change --------------------------------------------------------------
+
+
+def _change(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "approval_id": 19,
+        "approved_at": "2026-01-02T03:04:05",
+        "changed": ["/w/bin/run.sh", "/w/lib/lib.sh"],
+        "added": ["/w/new.sh"],
+        "removed": [],
+    }
+    return {**base, **overrides}
+
+
+def test_describe_script_change_short_names_basenames_and_counts_the_rest() -> None:
+    short, _full = banner.describe_script_change(_change())  # lib.sh would not fit
+    assert short == "script changed since #19: run.sh +2"
+
+
+def test_describe_script_change_short_fits_when_small() -> None:
+    short, _full = banner.describe_script_change(_change(changed=["/w/a.sh"], added=[]))
+    assert short == "script changed since #19: a.sh"
+    both, _ = banner.describe_script_change(_change(changed=["/w/a.sh", "/w/b.sh"], added=[]))
+    assert both == "script changed since #19: a.sh, b.sh"  # all names fit, no "+N"
+
+
+def test_describe_script_change_counts_added_and_removed() -> None:
+    short, _ = banner.describe_script_change(
+        _change(changed=[], added=["/a/1", "/a/2", "/a/3"], removed=["/a/9", "/a/8"])
+    )
+    assert short == "script changed since #19: 1, 2, 3 +2"  # the two removed files count in +N
+    only_removed, _ = banner.describe_script_change(_change(changed=[], added=[], removed=["/a/9"]))
+    assert only_removed == "script changed since #19 (1 files)"
+
+
+def test_describe_script_change_when_no_name_fits_it_counts_files() -> None:
+    short, _ = banner.describe_script_change(_change(changed=["/w/" + "n" * 200]))
+    assert short == "script changed since #19 (2 files)"  # the long name and new.sh
+
+
+def test_describe_script_change_with_an_overlong_prefix_is_the_bare_count() -> None:
+    short, _ = banner.describe_script_change(_change(approval_id=123456789012345, changed=["/a/x"]))
+    assert short == "script changed (2 files)"
+
+
+@pytest.mark.parametrize(
+    "names",
+    [[], ["a.sh"], ["run.sh", "lib.sh"], ["x" * 30], ["a" * 12, "b" * 12, "c.sh"], ["q"] * 9],
+)
+@pytest.mark.parametrize("approval_id", [1, 19, 123456789012345])
+def test_describe_script_change_short_never_cuts_a_name_or_overflows(
+    names: list[str], approval_id: int
+) -> None:
+    change = _change(
+        approval_id=approval_id, changed=[f"/w/{n}" for n in names], added=[], removed=["/w/gone"]
+    )
+    short, _ = banner.describe_script_change(change)
+    assert "…" not in short
+    assert len(short) <= banner.NOTE_MAX_CHARS
+    listed = short.partition(": ")[2].rsplit(" +", 1)[0] if ": " in short else ""
+    assert all(part in names for part in listed.split(", ") if part)
+
+
+def test_describe_script_change_full_lists_paths_id_and_date() -> None:
+    _short, full = banner.describe_script_change(_change(removed=["/w/gone.sh"]))
+    lines = full.splitlines()
+    assert "#19" in lines[0]
+    assert "2026-01-02T03:04:05" in lines[0]
+    assert lines[1:] == [
+        "changed:",
+        "  /w/bin/run.sh",
+        "  /w/lib/lib.sh",
+        "added:",
+        "  /w/new.sh",
+        "removed:",
+        "  /w/gone.sh",
+    ]
+
+
+# --- read_for_viewer ---------------------------------------------------------------------
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_a_regular_file_is_read_and_matches_its_pin(tmp_path: Path) -> None:
+    path = tmp_path / "s.sh"
+    path.write_bytes(b"echo hi\n")
+    text, sha, status = banner.read_for_viewer(str(path), _sha(b"echo hi\n"))
+    assert text == "echo hi\n"
+    assert sha == _sha(b"echo hi\n")
+    assert status == f"sha256 {sha[:12]} · matches the prompt's pin"
+
+
+def test_a_different_pin_is_reported_as_changed(tmp_path: Path) -> None:
+    path = tmp_path / "s.sh"
+    path.write_bytes(b"echo hi\n")
+    _text, sha, status = banner.read_for_viewer(str(path), "0" * 64)
+    assert status == f"sha256 {sha[:12]} · CHANGED since the prompt was raised"
+
+
+def test_invalid_utf8_is_replaced_not_raised(tmp_path: Path) -> None:
+    path = tmp_path / "s.sh"
+    path.write_bytes(b"ok \xff\xfe\n")
+    text, _sha_hex, _status = banner.read_for_viewer(str(path), None)
+    assert text.startswith("ok ")
+    assert "�" in text
+
+
+def test_a_symlink_is_refused(tmp_path: Path) -> None:
+    target = tmp_path / "real.sh"
+    target.write_text("secret\n")
+    link = tmp_path / "link.sh"
+    link.symlink_to(target)
+    text, sha, status = banner.read_for_viewer(str(link), None)
+    assert (text, sha) == ("", "")
+    assert status.startswith("cannot open")
+
+
+def test_a_fifo_is_refused_without_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    text, sha, status = banner.read_for_viewer(str(fifo), None)
+    assert (text, sha) == ("", "")
+    assert "not a regular file" in status
+
+
+def test_a_directory_is_refused(tmp_path: Path) -> None:
+    text, sha, status = banner.read_for_viewer(str(tmp_path), None)
+    assert (text, sha) == ("", "")
+    assert "not a regular file" in status
+
+
+def test_a_missing_file_is_a_status_not_an_exception(tmp_path: Path) -> None:
+    text, sha, status = banner.read_for_viewer(str(tmp_path / "nope.sh"), "x")
+    assert (text, sha) == ("", "")
+    assert status.startswith("cannot open")
+
+
+def test_a_binary_file_is_not_shown(tmp_path: Path) -> None:
+    path = tmp_path / "b.bin"
+    data = b"\x7fELF\x00\x01\x02"
+    path.write_bytes(data)
+    text, sha, status = banner.read_for_viewer(str(path), _sha(data))
+    assert text == "binary file, not shown"
+    assert sha == _sha(data)
+    assert "matches the prompt's pin" in status
+
+
+def test_an_oversize_file_is_truncated_and_hashed_as_read(tmp_path: Path) -> None:
+    path = tmp_path / "big.txt"
+    data = b"a" * (banner.VIEWER_MAX_BYTES + 100)
+    path.write_bytes(data)
+    text, sha, status = banner.read_for_viewer(str(path), _sha(data))
+    assert sha == _sha(data[: banner.VIEWER_MAX_BYTES])
+    assert text.startswith("a" * 100)
+    assert "truncated" in text
+    assert len(text) < banner.VIEWER_MAX_BYTES + 200
+    assert "first 512 KiB only" in status
+    assert "matches" not in status
+
+
+def test_a_file_of_exactly_the_cap_is_not_truncated(tmp_path: Path) -> None:
+    path = tmp_path / "edge.txt"
+    data = b"b" * banner.VIEWER_MAX_BYTES
+    path.write_bytes(data)
+    text, sha, status = banner.read_for_viewer(str(path), _sha(data))
+    assert text == data.decode()
+    assert "matches the prompt's pin" in status
+
+
+# --- _row --------------------------------------------------------------------------------
+
+
+def _raw(**extra: Any) -> dict[str, Any]:
+    return {
+        "id": "p1",
+        "raw_cmd": f"bash {SCRATCH}",
+        "command_tier": 3,
+        "normalized_template": "bash <cwd_path>",
+        **extra,
+    }
+
+
+def test_a_row_shortens_the_display_command_but_keeps_the_command_full() -> None:
+    row = banner._row(_raw(), resolve=False)
+    assert row is not None
+    assert row.command == f"bash {SCRATCH}"
+    assert row.display_command == "bash /tmp/…/scratchpad/x.sh"
+
+
+def test_a_row_carries_the_script_pins_and_change() -> None:
+    change = {
+        "approval_id": 7,
+        "approved_at": "2026-01-01",
+        "changed": ["/w/a.sh"],
+        "added": [],
+        "removed": ["/w/b.sh"],
+    }
+    row = banner._row(_raw(script_pins={"/w/a.sh": "1" * 64}, script_change=change), resolve=False)
+    assert row is not None
+    assert row.script_pins == {"/w/a.sh": "1" * 64}
+    assert row.script_change == change
+
+
+def test_a_row_without_the_new_fields_has_empty_defaults() -> None:
+    row = banner._row(_raw(), resolve=False)
+    assert row is not None
+    assert row.script_pins == {}
+    assert row.script_change is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "nope",
+        {"approval_id": "7", "changed": ["/a"]},
+        {"approval_id": True, "changed": ["/a"]},
+        {"approval_id": 7, "changed": [], "added": [], "removed": []},
+    ],
+)
+def test_a_malformed_or_empty_script_change_is_dropped(bad: Any) -> None:
+    row = banner._row(_raw(script_change=bad), resolve=False)
+    assert row is not None
+    assert row.script_change is None
+
+
+def test_malformed_script_pins_are_dropped() -> None:
+    row = banner._row(_raw(script_pins={"rel.sh": "1", "/ok.sh": "2", "/n.sh": 3}), resolve=False)
+    assert row is not None
+    assert row.script_pins == {"/ok.sh": "2"}
+    assert banner._row(_raw(script_pins=["x"]), resolve=False).script_pins == {}  # type: ignore[union-attr]

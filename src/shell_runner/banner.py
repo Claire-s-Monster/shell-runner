@@ -9,6 +9,7 @@ the placeholder copy below is compared with the normalizer's list by a test.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -87,9 +88,15 @@ class BannerRow:
     # issue #157: spawn PATH dirs outside the trusted set; approve_script is unavailable until
     # they are trusted ("Trust PATH dir")
     untrusted_path_dirs: list[str] = field(default_factory=list)
+    # issue #192: the prompt's pinned {realpath: sha256} script map (viewer tabs), how it differs
+    # from the nearest approve_script rule (None when it does not), and the command as shown
+    # in the row (long /tmp paths shortened; `command` itself stays complete)
+    script_pins: dict[str, str] = field(default_factory=dict, compare=False)
+    script_change: dict[str, Any] | None = field(default=None, compare=False)
+    display_command: str = ""
 
 
-LABEL_LIMIT = 28  # longest session label before the ellipsis
+LABEL_LIMIT = 44  # longest session label before the ellipsis
 LABEL_SEPARATOR = " · "
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
@@ -295,6 +302,154 @@ def _untrusted_dirs(raw: object) -> list[str]:
     return list(dict.fromkeys(dirs))[:MAX_TRUST_DIRS]
 
 
+NOTE_MAX_CHARS = 36  # natural width cap of a row's note; the full text is in its tooltip
+MAX_PINS = 16  # script pins carried per row (one viewer tab each)
+_TMP_PATH = re.compile(r"(?<![^\s'\"=:])(/(?:var/)?tmp)/([^\s'\"=:]+)")
+
+
+def _shorten_tmp_match(match: re.Match[str]) -> str:
+    parts = [p for p in match.group(2).split("/") if p]
+    if len(parts) <= 2:
+        return match.group(0)
+    return f"{match.group(1)}/…/{parts[-2]}/{parts[-1]}"
+
+
+def shorten_tmp_paths(text: str) -> str:
+    """`text` with long /tmp and /var/tmp paths cut to "/tmp/…/<parent>/<file>".
+
+    Only a token that starts with /tmp/ or /var/tmp/ and has more than two components
+    below it is shortened; the token ends at whitespace, a quote, '=' or ':'. Display only.
+    """
+    return _TMP_PATH.sub(_shorten_tmp_match, text)
+
+
+def _script_pins(raw: object) -> dict[str, str]:
+    """The row's {absolute path: sha256} map, capped; malformed entries are dropped."""
+    if not isinstance(raw, dict):
+        return {}
+    pins = {
+        k: v
+        for k, v in raw.items()
+        if isinstance(k, str) and k.startswith("/") and isinstance(v, str)
+    }
+    return dict(list(pins.items())[:MAX_PINS])
+
+
+def _script_change(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    approval_id = raw.get("approval_id")
+    if not isinstance(approval_id, int) or isinstance(approval_id, bool):
+        return None
+    when = raw.get("approved_at")
+    change: dict[str, Any] = {
+        "approval_id": approval_id,
+        "approved_at": clean(when) if isinstance(when, str) else None,
+    }
+    for key in ("changed", "added", "removed"):
+        items = raw.get(key)
+        change[key] = (
+            [clean(p) for p in items if isinstance(p, str)] if isinstance(items, list) else []
+        )
+    return change if any(change[k] for k in ("changed", "added", "removed")) else None
+
+
+def _basename(path: str) -> str:
+    return path.rstrip("/").rsplit("/", 1)[-1] or path
+
+
+def _short_script_note(approval_id: object, names: list[str], total: int) -> str:
+    """Whole basenames that fit NOTE_MAX_CHARS, then " +N" for the rest (never an ellipsis)."""
+    prefix = f"script changed since #{approval_id}: "
+    text, shown = prefix, 0
+    for name in names:
+        rest = total - shown - 1
+        candidate = f"{text}{', ' if shown else ''}{name}{f' +{rest}' if rest else ''}"
+        if len(candidate) > NOTE_MAX_CHARS:
+            break
+        text, shown = f"{text}{', ' if shown else ''}{name}", shown + 1
+    if shown:
+        return f"{text} +{total - shown}" if total > shown else text
+    fallback = f"script changed since #{approval_id} ({total} files)"
+    return fallback if len(fallback) <= NOTE_MAX_CHARS else f"script changed ({total} files)"
+
+
+def describe_script_change(change: Mapping[str, Any]) -> tuple[str, str]:
+    """(short note, tooltip) for a row's script change against its nearest approval.
+
+    The short note names the changed/added scripts by basename, e.g. "script changed since
+    #19: run.sh +2", never longer than NOTE_MAX_CHARS and never cutting a name; the
+    tooltip lists full paths.
+    """
+    changed, added, removed = (list(change.get(k) or []) for k in ("changed", "added", "removed"))
+    names = [_basename(p) for p in changed + added]
+    short = _short_script_note(change.get("approval_id"), names, len(names) + len(removed))
+    head = f"Script differs from approval #{change.get('approval_id')}"
+    if change.get("approved_at"):
+        head += f" (approved {change['approved_at']})"
+    lines = [head]
+    for title, paths in (("changed", changed), ("added", added), ("removed", removed)):
+        if paths:
+            lines.append(f"{title}:")
+            lines.extend(f"  {p}" for p in paths)
+    return short, "\n".join(lines)
+
+
+VIEWER_MAX_BYTES = 512 * 1024
+_VIEWER_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _read_capped_fd(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while total <= VIEWER_MAX_BYTES:
+        chunk = os.read(fd, VIEWER_MAX_BYTES + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def read_for_viewer(path: str, pinned_sha: str | None) -> tuple[str, str, str]:
+    """(text, sha256 hex, status) of the file at `path` for the read-only viewer.
+
+    Opened without following a symlink and without blocking, and read only when it is a
+    regular file, at most VIEWER_MAX_BYTES. Never raises: a problem is the status, with
+    empty text and sha. The sha is over the bytes read; a truncated read cannot be
+    compared to the pin and says so.
+    """
+    try:
+        fd = os.open(path, _VIEWER_FLAGS)
+    except OSError as exc:
+        return "", "", f"cannot open: {exc.strerror or exc}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "", "", "not a regular file, not shown"
+        data = _read_capped_fd(fd)
+    except OSError as exc:
+        return "", "", f"cannot read: {exc.strerror or exc}"
+    finally:
+        os.close(fd)
+    truncated = len(data) > VIEWER_MAX_BYTES
+    data = data[:VIEWER_MAX_BYTES]
+    sha = hashlib.sha256(data).hexdigest()
+    if truncated:
+        status = (
+            f"sha256 {sha[:12]} of the first {VIEWER_MAX_BYTES // 1024} KiB only · not comparable"
+        )
+    elif pinned_sha and sha == pinned_sha:
+        status = f"sha256 {sha[:12]} · matches the prompt's pin"
+    else:
+        status = f"sha256 {sha[:12]} · CHANGED since the prompt was raised"
+    if b"\x00" in data:
+        return "binary file, not shown", sha, status
+    text = data.decode("utf-8", errors="replace")
+    if truncated:
+        text += f"\n\n[truncated: only the first {VIEWER_MAX_BYTES // 1024} KiB is shown]"
+    return text, sha, status
+
+
 def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
     prompt_id = raw.get("id")
     if not isinstance(prompt_id, str) or not prompt_id:
@@ -308,9 +463,10 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
     reason = reuse_block_reason(warning, template)
     stripped_warning = warning.strip() if isinstance(warning, str) else ""
     agent_id, cwd = raw.get("agent_id"), raw.get("cwd")
+    command_text = clean(command) if isinstance(command, str) else ""
     row = BannerRow(
         id=prompt_id,
-        command=clean(command) if isinstance(command, str) else "",
+        command=command_text,
         tier=tier_text,
         template=clean(template) if isinstance(template, str) else "",
         scope_warning=stripped_warning or None,
@@ -321,6 +477,9 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
         label_args=(agent_id, cwd),
         script_pinned=raw.get("script_pinned") is True and raw.get("detach") is not True,
         untrusted_path_dirs=_untrusted_dirs(raw.get("untrusted_path_dirs")),
+        script_pins=_script_pins(raw.get("script_pins")),
+        script_change=_script_change(raw.get("script_change")),
+        display_command=shorten_tmp_paths(command_text),
     )
     return named_row(row) if resolve else row
 

@@ -144,6 +144,16 @@ class ClassifyResponse(BaseModel):
     banned: bool = False
 
 
+class ScriptChange(BaseModel):
+    """How a prompt's script pins differ from the nearest active approve_script rule."""
+
+    approval_id: int
+    approved_at: str | None = None
+    changed: list[str] = []
+    added: list[str] = []
+    removed: list[str] = []
+
+
 class PendingPromptDetail(BaseModel):
     """Full detail of a pending prompt, so an approver can see what they are
     deciding on before and after approving (issue #37).
@@ -176,6 +186,10 @@ class PendingPromptDetail(BaseModel):
     # (null when none, and when the command is not otherwise script-approvable); the banner
     # trusts them via POST /extra_path_dirs
     untrusted_path_dirs: list[str] | None = None
+    # the prompt's pinned {realpath: sha256} script map, and how it differs from the nearest
+    # active approve_script rule of the same template (null when unpinned / no difference)
+    script_pins: dict[str, str] | None = None
+    script_change: ScriptChange | None = None
 
 
 class ApproveRequest(BaseModel):

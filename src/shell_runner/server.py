@@ -116,6 +116,7 @@ from .models import (
     ScriptApprovalInfo,
     ScriptApprovalsRequest,
     ScriptApprovalsResponse,
+    ScriptChange,
     ShellKillRequest,
     ShellKillResponse,
     ShellMonitorRequest,
@@ -2640,6 +2641,8 @@ def _prompt_detail(row: dict) -> PendingPromptDetail:
     Uses `row.get` for the optional columns because not every query against
     pending_prompts selects every column.
     """
+    pins = _stored_paths(row.get("script_paths")) if row.get("script_paths") else None
+    pins = {str(k): str(v) for k, v in pins.items()} if pins else None
     return PendingPromptDetail(
         id=row["id"],
         agent_id=row["agent_id"],
@@ -2660,7 +2663,53 @@ def _prompt_detail(row: dict) -> PendingPromptDetail:
             and row.get("script_approval_sha256") not in (None, script_pin.UNPINNABLE)
         ),
         untrusted_path_dirs=_stored_dirs(row.get("untrusted_path_dirs")),
+        script_pins=pins,
+        script_change=_script_change(row["normalized_template"], pins),
     )
+
+
+def _nearest_rule(pins: dict[str, str], rules: list[dict]) -> tuple[dict, dict[str, str]] | None:
+    """The rule whose path set overlaps `pins` most (identical set first, newest id last)."""
+    best: tuple[tuple[bool, int, int], dict, dict[str, str]] | None = None
+    for rule in rules:
+        stored = _stored_paths(rule.get("script_paths"))
+        if not stored:
+            continue
+        key = (set(stored) == set(pins), len(set(stored) & set(pins)), int(rule["id"]))
+        if best is None or key > best[0]:
+            best = (key, rule, stored)
+    return (best[1], best[2]) if best else None
+
+
+def _script_change(template: str, pins: dict[str, str] | None) -> ScriptChange | None:
+    """How `pins` differ from the nearest active approve_script rule of `template`.
+
+    None when the prompt has no pins, no rule exists, nothing differs, or the lookup
+    fails: this runs on every /pending poll and must never break it.
+    """
+    if not pins:
+        return None
+    try:
+        rules = db.active_script_approvals(template)
+        nearest = _nearest_rule(pins, rules) if rules else None
+        if nearest is None:
+            return None
+        rule, stored = nearest
+        changed = sorted(p for p in pins if p in stored and pins[p] != stored[p])
+        added = sorted(set(pins) - set(stored))
+        removed = sorted(set(stored) - set(pins))
+        if not (changed or added or removed):
+            return None
+        return ScriptChange(
+            approval_id=int(rule["id"]),
+            approved_at=rule.get("created_at"),
+            changed=changed,
+            added=added,
+            removed=removed,
+        )
+    except Exception as exc:
+        logger.debug("script change lookup failed: %r", exc)
+        return None
 
 
 def _stored_dirs(raw: str | None) -> list[str] | None:
