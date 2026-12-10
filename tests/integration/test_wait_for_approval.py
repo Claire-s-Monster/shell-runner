@@ -166,7 +166,8 @@ def test_waiting_next_steps_say_keep_waiting_silently(client: TestClient, tmp_pa
     assert "Re-issue the identical call" in steps
     assert "with approval_wait_s=15" in steps
     assert "same approval_wait_s" not in steps
-    assert "stop" in steps and "fresh prompt" in steps
+    assert "stop" in steps
+    assert "fresh prompt" in steps
     assert "desktop banner" in steps
     assert "silently" in steps
     assert "shell_approve_pending" not in steps  # human-only (#183)
