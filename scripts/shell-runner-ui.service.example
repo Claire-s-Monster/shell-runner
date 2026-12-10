@@ -1,0 +1,41 @@
+# shell-runner web UI (Streamlit) as its own systemd user unit: a human-only decision
+# surface (#183). Approve/deny and the Revoke page talk to the server over the decision
+# unix socket, which accepts only this unit's main process and records the approver "ui".
+#
+# Installation (systemd USER unit):
+#   cp scripts/shell-runner-ui.service.example ~/.config/systemd/user/shell-runner-ui.service
+#   # Edit paths as needed
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now shell-runner-ui
+#
+# Keep ExecStart a direct python, no pixi wrapper: the server accepts only the unit's
+# MainPID, and a wrapper would make the python process a child, not the MainPID.
+# No RuntimeDirectory: the server owns %t/shell-runner (stopping this unit must not
+# remove the server's directory or decision socket).
+# Needs the ui pixi env: run `pixi install -e ui` in the checkout first.
+#
+# URL: http://127.0.0.1:8511
+# Logs: journalctl --user -u shell-runner-ui -f
+
+[Unit]
+Description=shell-runner web UI (human-only decision surface)
+Documentation=https://github.com/Claire-s-Monster/shell-runner
+After=shell-runner.service
+Wants=shell-runner.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ClaudeCode/Servers/shell-runner/development
+Environment=SHELL_RUNNER_DECIDE_SOCKET=%t/shell-runner/decide.sock
+ExecStart=%h/ClaudeCode/Servers/shell-runner/development/.pixi/envs/ui/bin/python -m streamlit run ui/app.py --server.address 127.0.0.1 --server.port 8511 --server.headless true --browser.gatherUsageStats false
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

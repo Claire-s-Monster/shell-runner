@@ -18,8 +18,11 @@ Schema notes (from src/shell_runner/persistence.py):
 
 Approve endpoint: POST /approve_pending on the human-only decision unix socket (#183)
   Body: {"prompt_id": str, "decision": str, "reason": str | None}
-  The server derives the approver ("ui") from the caller's systemd unit; outside
-  shell-runner-ui.service (PR2) every decision is a 403.
+  The server derives the approver ("ui") from the caller's systemd unit; decisions get
+  a 403 unless the UI runs as shell-runner-ui.service.
+Revoke endpoints (decision socket, same rule): POST /deny_bans/revoke,
+  /script_approvals/revoke, /extra_path_dirs/revoke
+List endpoints (TCP): POST /deny_bans, POST /script_approvals, GET /extra_path_dirs
 Health endpoint:  GET /health (TCP)
 """
 
@@ -145,7 +148,7 @@ def approve_prompt(
     to template decisions. Server defaults to T2 when omitted.
 
     No approver id is sent: the server derives it ("ui") from this process's systemd
-    unit. Until the UI runs as shell-runner-ui.service (PR2) every decision gets a 403
+    unit. Unless the UI runs as shell-runner-ui.service the decision gets a 403
     "human-only: peer is not a decision surface ...".
     Returns the JSON response. Raises on HTTP error.
     """
@@ -158,6 +161,76 @@ def approve_prompt(
         body["promote_to_tier"] = promote_to_tier
     with _decide_client(timeout) as client:
         r = client.post("/approve_pending", json=body)
+        r.raise_for_status()
+        return r.json()
+
+
+def list_deny_bans(
+    api_url: str = DEFAULT_API_URL, limit: int | None = None, timeout: float = 5.0
+) -> list[dict[str, Any]]:
+    """POST /deny_bans over TCP: permanent deny bans, newest first."""
+    r = httpx.post(f"{api_url}/deny_bans", json={"limit": limit}, timeout=timeout)
+    r.raise_for_status()
+    return r.json()["bans"]
+
+
+def list_script_approvals(
+    api_url: str = DEFAULT_API_URL, include_revoked: bool = False, timeout: float = 5.0
+) -> list[dict[str, Any]]:
+    """POST /script_approvals over TCP: approve_script rules."""
+    r = httpx.post(
+        f"{api_url}/script_approvals", json={"include_revoked": include_revoked}, timeout=timeout
+    )
+    r.raise_for_status()
+    return r.json()["approvals"]
+
+
+def list_extra_path_dirs(
+    api_url: str = DEFAULT_API_URL, include_revoked: bool = False, timeout: float = 5.0
+) -> list[dict[str, Any]]:
+    """GET /extra_path_dirs over TCP: trusted PATH dirs."""
+    r = httpx.get(
+        f"{api_url}/extra_path_dirs",
+        params={"include_revoked": "true" if include_revoked else "false"},
+        timeout=timeout,
+    )
+    r.raise_for_status()
+    return r.json()["dirs"]
+
+
+def revoke_deny_ban(
+    command_key: str, prompt_id: str | None = None, timeout: float = 5.0
+) -> dict[str, Any]:
+    """POST /deny_bans/revoke over the decision socket. No approver id is sent.
+
+    prompt_id (from the listed ban) makes the revoke a no-op 404 if a newer denial has
+    since replaced that ban.
+    """
+    body: dict[str, Any] = {"command_key": command_key}
+    if prompt_id:
+        body["prompt_id"] = prompt_id
+    with _decide_client(timeout) as client:
+        r = client.post("/deny_bans/revoke", json=body)
+        r.raise_for_status()
+        return r.json()
+
+
+def revoke_script_approval(
+    approval_id: int, reason: str = "", timeout: float = 5.0
+) -> dict[str, Any]:
+    """POST /script_approvals/revoke over the decision socket. No approver id is sent."""
+    with _decide_client(timeout) as client:
+        r = client.post(
+            "/script_approvals/revoke", json={"id": approval_id, "reason": reason or None}
+        )
+        r.raise_for_status()
+        return r.json()
+
+
+def revoke_extra_path_dir(dir_id: int, reason: str = "", timeout: float = 5.0) -> dict[str, Any]:
+    """POST /extra_path_dirs/revoke over the decision socket. No approver id is sent."""
+    with _decide_client(timeout) as client:
+        r = client.post("/extra_path_dirs/revoke", json={"id": dir_id, "reason": reason or None})
         r.raise_for_status()
         return r.json()
 

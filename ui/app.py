@@ -2,6 +2,9 @@
 
 Run: pixi run --environment ui ui
 URL: http://127.0.0.1:8511
+
+Decisions and revokes work only when run as shell-runner-ui.service
+(see scripts/shell-runner-ui.service.example).
 """
 
 import streamlit as st

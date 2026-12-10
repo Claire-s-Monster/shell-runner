@@ -617,3 +617,7 @@ No banner unit beyond `scripts/shell-runner-banner.service.example` exists in th
   2. Restart the banner, raise a T3 prompt from an agent and approve it in the banner. `shell_audit mode=decisions` shows approver `banner`.
   3. From an agent: `shell_approve_pending` → human-only refusal. `curl -X POST 127.0.0.1:4111/approve_pending …` → T0 denied.
   4. From a human terminal: `curl --unix-socket $XDG_RUNTIME_DIR/shell-runner/decide.sock -X POST http://d/approve_pending -d '{"prompt_id":"x","decision":"deny"}'` → 403 `human-only: peer is not a decision surface`. This proves that the cgroup check, `PrivateUsers=yes` uid mapping and `/proc` reads work in the sandbox.
+
+## PR2 (done)
+
+The web UI runs as its own user unit `shell-runner-ui.service` (`scripts/shell-runner-ui.service.example`: direct python ExecStart, no RuntimeDirectory) and has a Revoke page (`ui/pages/3_Revoke.py`) for deny bans, script approvals and trusted PATH dirs. Revokes go over the decision socket; the list routes stay on TCP and are not in `DECISION_PATHS`. Open question 1 (no client UI for revokes) is resolved. A read-only install of the banner/UI code is still deferred.

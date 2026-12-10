@@ -1574,11 +1574,17 @@ class Persistence:
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
-    def revoke_deny_ban(self, key: str) -> dict | None:
-        """Delete the ban with *key* (issue #181); returns the removed row, None if absent."""
+    def revoke_deny_ban(self, key: str, prompt_id: str | None = None) -> dict | None:
+        """Delete the ban with *key* (issue #181); returns the removed row, None if absent.
+
+        With *prompt_id*, delete only if the ban still stems from that prompt (a newer
+        denial replaced it otherwise); None is returned and the newer ban is kept.
+        """
         with self._write_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM deny_bans WHERE command_key = ?", (key,)).fetchone()
+            if row is not None and prompt_id is not None and row["prompt_id"] != prompt_id:
+                row = None
             if row is not None:
                 conn.execute("DELETE FROM deny_bans WHERE command_key = ?", (key,))
             conn.execute("COMMIT")
