@@ -358,6 +358,7 @@ class _Banner:
         # GLib source id of the "resolved elsewhere" close timer
         self.dialog_timer: int | None = None
         self.approvals: list[threading.Thread] = []  # approve workers, joined briefly at exit
+        self.viewer_threads: list[threading.Thread] = []  # file readers of open viewers
         self.notes: dict[str, tuple[str, bool]] = {}  # prompt id -> (text, is_error)
         self.slots: list[_Slot] = []
         self.dialog: Any = None
@@ -498,39 +499,66 @@ class _Banner:
         viewer.set_transient_for(self.window)
         viewer.set_default_size(900, 600)
         notebook = gtk.Notebook()
-        notebook.append_page(self._viewer_page(row.command), gtk.Label(label="command"))
+        notebook.append_page(self._viewer_page(row.command)[0], gtk.Label(label="command"))
+        jobs: list[tuple[str, str, Any, Any]] = []
         for path, pinned in row.script_pins.items():
-            text, _sha, status = banner.read_for_viewer(path, pinned)
-            page = self._viewer_page(text, path, status)
+            page, status_label, buffer = self._viewer_page("reading…", path, "reading…")
             notebook.append_page(page, gtk.Label(label=path.rstrip("/").rsplit("/", 1)[-1] or path))
+            jobs.append((path, pinned, status_label, buffer))
+        if row.script_pins_omitted:
+            note = f"{row.script_pins_omitted} more pinned file(s) are not shown here."
+            notebook.append_page(self._viewer_page(note)[0], gtk.Label(label="more"))
         viewer.add(notebook)
         viewer.connect("delete-event", self._close_viewer)
         viewer.show_all()
+        if jobs:
+            thread = threading.Thread(target=self._read_viewer_files, args=(jobs,), daemon=True)
+            self.viewer_threads = [t for t in self.viewer_threads if t.is_alive()]
+            self.viewer_threads.append(thread)
+            thread.start()
         return viewer
+
+    # Worker thread: a pinned file on a slow or stalled filesystem must not freeze GTK, so the
+    # reads happen here. It touches no widget; each result crosses back through idle_add.
+    def _read_viewer_files(self, jobs: list[tuple[str, str, Any, Any]]) -> None:
+        for path, pinned, status_label, buffer in jobs:
+            text, _sha, status = banner.read_for_viewer(path, pinned)
+            self.glib.idle_add(self._fill_viewer_page, status_label, buffer, text, status)
+
+    def _fill_viewer_page(self, status_label: Any, buffer: Any, text: str, status: str) -> bool:
+        status_label.set_text(status)
+        buffer.set_text(text)
+        return False
 
     def _close_viewer(self, viewer: Any, _event: Any) -> bool:
         viewer.destroy()
         return True
 
-    def _viewer_page(self, text: str, path: str | None = None, status: str | None = None) -> Any:
+    def _viewer_page(
+        self, text: str, path: str | None = None, status: str | None = None
+    ) -> tuple[Any, Any, Any]:
+        """(page, status label or None, text buffer)."""
         gtk = self.gtk
         page = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=4)
+        status_label = None
         for line in (path, status):
             if line is not None:
                 label = gtk.Label(label=line, xalign=0.0)
                 label.set_selectable(True)
                 label.set_line_wrap(True)
                 page.pack_start(label, False, False, 4)
+                status_label = label
         view = gtk.TextView()
         view.set_editable(False)
         view.set_cursor_visible(False)
         view.set_monospace(True)
         view.set_wrap_mode(gtk.WrapMode.WORD_CHAR if path is None else gtk.WrapMode.NONE)
-        view.get_buffer().set_text(text)
+        buffer = view.get_buffer()
+        buffer.set_text(text)
         scroller = gtk.ScrolledWindow()
         scroller.add(view)
         page.pack_start(scroller, True, True, 0)
-        return page
+        return page, status_label, buffer
 
     # Hover pans a clipped long command; the tooltip and the confirm dialog show it in full.
     def _pan_start(self, _widget: Any, _event: Any, slot: _Slot) -> bool:

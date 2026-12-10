@@ -25,6 +25,9 @@ SCRATCH = "/tmp/claude-1000/slug/0b8e1c5a-1111-2222-3333-444455556666/scratchpad
         (f"bash '{SCRATCH}' --flag", "bash '/tmp/…/scratchpad/x.sh' --flag"),
         (f'cat "{SCRATCH}"', 'cat "/tmp/…/scratchpad/x.sh"'),
         (f"OUT={SCRATCH} run", "OUT=/tmp/…/scratchpad/x.sh run"),
+        ("run >/tmp/a/b/c/out.log", "run >/tmp/…/c/out.log"),
+        ("run 2>>/var/tmp/a/b/c/err <//tmp/a/b/c/in", "run 2>>/var/tmp/…/c/err <//tmp/a/b/c/in"),
+        ("cat </tmp/a/b/c/in>/tmp/a/b/c/out", "cat </tmp/…/c/in>/tmp/…/c/out"),
         (f"PATH=/bin:{SCRATCH}:/usr/bin x", "PATH=/bin:/tmp/…/scratchpad/x.sh:/usr/bin x"),
         ("ls /var/tmp/a/b/c/d.txt", "ls /var/tmp/…/c/d.txt"),
         ("cat /tmp/a/b/c", "cat /tmp/…/b/c"),
@@ -115,8 +118,7 @@ def test_describe_script_change_short_never_cuts_a_name_or_overflows(
 def test_describe_script_change_full_lists_paths_id_and_date() -> None:
     _short, full = banner.describe_script_change(_change(removed=["/w/gone.sh"]))
     lines = full.splitlines()
-    assert "#19" in lines[0]
-    assert "2026-01-02T03:04:05" in lines[0]
+    assert lines[0] == "Script differs from approval #19 (approved 2026-01-02T03:04:05)"
     assert lines[1:] == [
         "changed:",
         "  /w/bin/run.sh",
@@ -141,22 +143,56 @@ def test_a_regular_file_is_read_and_matches_its_pin(tmp_path: Path) -> None:
     text, sha, status = banner.read_for_viewer(str(path), _sha(b"echo hi\n"))
     assert text == "echo hi\n"
     assert sha == _sha(b"echo hi\n")
-    assert status == f"sha256 {sha[:12]} · matches the prompt's pin"
+    assert status == f"sha256 {sha} · matches the prompt's pin"  # the full digest
 
 
 def test_a_different_pin_is_reported_as_changed(tmp_path: Path) -> None:
     path = tmp_path / "s.sh"
     path.write_bytes(b"echo hi\n")
     _text, sha, status = banner.read_for_viewer(str(path), "0" * 64)
-    assert status == f"sha256 {sha[:12]} · CHANGED since the prompt was raised"
+    assert status == f"sha256 {sha} · CHANGED since the prompt was raised"
 
 
-def test_invalid_utf8_is_replaced_not_raised(tmp_path: Path) -> None:
+@pytest.mark.parametrize("data", [b"ok \xff\xfe\n", b"\x89PNG\r\n\x1a\n\x01\x02", b"a\x07b\x01c"])
+def test_binary_without_a_nul_byte_is_refused(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "s.bin"
+    path.write_bytes(data)
+    text, sha, _status = banner.read_for_viewer(str(path), None)
+    assert text == "binary file, not shown"
+    assert sha == _sha(data)
+
+
+def test_utf8_text_with_tabs_and_escapes_is_shown(tmp_path: Path) -> None:
     path = tmp_path / "s.sh"
-    path.write_bytes(b"ok \xff\xfe\n")
+    path.write_text("é\ttab\n\x1b[0m\n", encoding="utf-8")
     text, _sha_hex, _status = banner.read_for_viewer(str(path), None)
-    assert text.startswith("ok ")
-    assert "�" in text
+    assert text == "é\ttab\n\x1b[0m\n"
+
+
+def test_a_cap_cutting_a_multibyte_character_is_still_text(tmp_path: Path) -> None:
+    path = tmp_path / "big.txt"
+    data = b"a" * (banner.VIEWER_MAX_BYTES - 1) + "é".encode() + b"tail"
+    path.write_bytes(data)
+    text, _sha_hex, _status = banner.read_for_viewer(str(path), None)
+    assert text.startswith("a" * 100)
+    assert "truncated" in text
+
+
+def test_a_replaced_parent_directory_symlink_is_refused(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "s.sh").write_text("secret\n")
+    (tmp_path / "dir").symlink_to(real, target_is_directory=True)
+    text, sha, status = banner.read_for_viewer(str(tmp_path / "dir" / "s.sh"), None)
+    assert (text, sha) == ("", "")
+    assert status.startswith("cannot open")
+
+
+@pytest.mark.parametrize("path", ["rel/s.sh", "/", "", "/tmp/../etc/passwd"])
+def test_non_plain_paths_are_refused(path: str) -> None:
+    text, sha, status = banner.read_for_viewer(path, None)
+    assert (text, sha) == ("", "")
+    assert status.startswith("cannot open")
 
 
 def test_a_symlink_is_refused(tmp_path: Path) -> None:
@@ -252,7 +288,27 @@ def test_a_row_carries_the_script_pins_and_change() -> None:
     row = banner._row(_raw(script_pins={"/w/a.sh": "1" * 64}, script_change=change), resolve=False)
     assert row is not None
     assert row.script_pins == {"/w/a.sh": "1" * 64}
-    assert row.script_change == change
+    assert row.script_change == {**change, "old_sha256": {}, "new_sha256": {}}
+
+
+def test_a_row_carries_both_hashes_and_the_omitted_count() -> None:
+    change = {
+        "approval_id": 7,
+        "changed": ["/w/a.sh"],
+        "old_sha256": {"/w/a.sh": "a" * 64},
+        "new_sha256": {"/w/a.sh": "b" * 64, "bad": 3},
+    }
+    row = banner._row(_raw(script_change=change, script_pins_omitted=5), resolve=False)
+    assert row is not None
+    assert row.script_change is not None
+    assert row.script_change["old_sha256"] == {"/w/a.sh": "a" * 64}
+    assert row.script_change["new_sha256"] == {"/w/a.sh": "b" * 64}
+    assert row.script_pins_omitted == 5
+    _short, tip = banner.describe_script_change(row.script_change)
+    assert f"    sha256 {'a' * 64} -> {'b' * 64}" in tip.splitlines()
+    plain = banner._row(_raw(script_pins_omitted=-2), resolve=False)
+    assert plain is not None
+    assert plain.script_pins_omitted == 0
 
 
 def test_a_row_without_the_new_fields_has_empty_defaults() -> None:

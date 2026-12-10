@@ -135,10 +135,54 @@ def test_a_lookup_error_yields_none(
         raise sqlite3.OperationalError("locked")
 
     monkeypatch.setattr(db, "active_script_approvals", boom)
-    with caplog.at_level("DEBUG", logger=srv.logger.name):
+    with caplog.at_level("WARNING", logger=srv.logger.name):
         detail = srv._prompt_detail(_row({A: "1"}))
     assert detail.script_change is None
     assert detail.script_pins == {A: "1"}
+    assert any("lookup failed" in r.getMessage() for r in caplog.records)  # operator-visible
+
+
+def test_both_hashes_are_reported(db: Persistence) -> None:
+    _rule(db, {A: "old", B: "same"})
+    change = srv._prompt_detail(_row({A: "new", B: "same", C: "added"})).script_change
+    assert change is not None
+    assert change.old_sha256 == {A: "old"}
+    assert change.new_sha256 == {A: "new", C: "added"}
+
+
+def test_a_later_approval_is_not_blamed_for_an_earlier_prompt(db: Persistence) -> None:
+    earlier = _rule(db, {A: "old"}, when="2026-01-01T00:00:00+00:00")
+    _rule(db, {A: "1"}, when="2026-03-01T00:00:00+00:00")  # approved after the prompt
+    row = {**_row({A: "1"}), "created_at": "2026-02-01T00:00:00+00:00"}
+    change = srv._prompt_detail(row).script_change
+    assert change is not None
+    assert change.approval_id == earlier
+    only_later = {**row, "created_at": "2025-01-01T00:00:00+00:00"}
+    assert srv._prompt_detail(only_later).script_change is None
+
+
+def test_pins_are_bounded_and_the_rest_counted() -> None:
+    pins = {f"/w/{i:03}.sh": "h" for i in range(srv.MAX_PENDING_PINS + 5)}
+    detail = srv._prompt_detail(_row(pins))
+    assert detail.script_pins is not None
+    assert len(detail.script_pins) == srv.MAX_PENDING_PINS
+    assert detail.script_pins_omitted == 5
+
+
+def test_pending_loads_each_template_once(db: Persistence, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    real = db.active_script_approvals
+
+    def spy(template: str) -> list[dict]:
+        calls.append(template)
+        return real(template)
+
+    monkeypatch.setattr(db, "active_script_approvals", spy)
+    rules = srv._load_script_rules([_row({A: "1"}), _row({B: "2"}), _row(None)])
+    assert calls == [TEMPLATE]
+    assert rules == {TEMPLATE: []}
+    srv._prompt_detail(_row({A: "1"}), rules)
+    assert calls == [TEMPLATE]  # the batch is reused, no further lookup
 
 
 def test_pending_response_includes_script_pins(tmp_path: Path) -> None:

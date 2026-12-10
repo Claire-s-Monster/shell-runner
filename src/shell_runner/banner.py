@@ -9,6 +9,7 @@ the placeholder copy below is compared with the normalizer's list by a test.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -93,6 +94,7 @@ class BannerRow:
     # in the row (long /tmp paths shortened; `command` itself stays complete)
     script_pins: dict[str, str] = field(default_factory=dict, compare=False)
     script_change: dict[str, Any] | None = field(default=None, compare=False)
+    script_pins_omitted: int = field(default=0, compare=False)  # pins the server left out
     display_command: str = ""
 
 
@@ -303,8 +305,9 @@ def _untrusted_dirs(raw: object) -> list[str]:
 
 
 NOTE_MAX_CHARS = 36  # natural width cap of a row's note; the full text is in its tooltip
-MAX_PINS = 16  # script pins carried per row (one viewer tab each)
-_TMP_PATH = re.compile(r"(?<![^\s'\"=:])(/(?:var/)?tmp)/([^\s'\"=:]+)")
+MAX_PINS = 64  # script pins carried per row (one viewer tab each); the server sends fewer
+# a path token starts after whitespace, a quote, '=', ':' or a redirection operator ('<', '>')
+_TMP_PATH = re.compile(r"(?<![^\s'\"=:<>])(/(?:var/)?tmp)/([^\s'\"=:<>]+)")
 
 
 def _shorten_tmp_match(match: re.Match[str]) -> str:
@@ -335,6 +338,10 @@ def _script_pins(raw: object) -> dict[str, str]:
     return dict(list(pins.items())[:MAX_PINS])
 
 
+def _omitted_count(raw: object) -> int:
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
+
+
 def _script_change(raw: object) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -350,6 +357,17 @@ def _script_change(raw: object) -> dict[str, Any] | None:
         items = raw.get(key)
         change[key] = (
             [clean(p) for p in items if isinstance(p, str)] if isinstance(items, list) else []
+        )
+    for key in ("old_sha256", "new_sha256"):
+        shas = raw.get(key)
+        change[key] = (
+            {
+                clean(p): clean(s)
+                for p, s in shas.items()
+                if isinstance(p, str) and isinstance(s, str)
+            }
+            if isinstance(shas, dict)
+            else {}
         )
     return change if any(change[k] for k in ("changed", "added", "removed")) else None
 
@@ -387,11 +405,16 @@ def describe_script_change(change: Mapping[str, Any]) -> tuple[str, str]:
     head = f"Script differs from approval #{change.get('approval_id')}"
     if change.get("approved_at"):
         head += f" (approved {change['approved_at']})"
+    old_sha, new_sha = change.get("old_sha256") or {}, change.get("new_sha256") or {}
     lines = [head]
     for title, paths in (("changed", changed), ("added", added), ("removed", removed)):
         if paths:
             lines.append(f"{title}:")
-            lines.extend(f"  {p}" for p in paths)
+            for p in paths:
+                lines.append(f"  {p}")
+                old, new = old_sha.get(p), new_sha.get(p)
+                if old or new:
+                    lines.append(f"    sha256 {old or '-'} -> {new or '-'}")
     return short, "\n".join(lines)
 
 
@@ -411,6 +434,32 @@ def _read_capped_fd(fd: int) -> bytes:
     return b"".join(chunks)
 
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_no_symlinks(path: str) -> int:
+    """Open absolute `path` read-only, refusing a symlink at ANY component.
+
+    Walks the path one component at a time from "/" with directory file descriptors and
+    O_NOFOLLOW, so a parent directory replaced by a symlink fails (ELOOP) instead of being
+    followed. Raises OSError; the caller owns the returned fd.
+    """
+    if not path.startswith("/"):
+        raise OSError(errno.EINVAL, "not an absolute path")
+    parts = [p for p in path.split("/") if p and p != "."]
+    if not parts or ".." in parts:
+        raise OSError(errno.EINVAL, "not a plain file path")
+    current = os.open("/", _DIR_FLAGS)
+    try:
+        for name in parts[:-1]:
+            nxt = os.open(name, _DIR_FLAGS, dir_fd=current)
+            os.close(current)
+            current = nxt
+        return os.open(parts[-1], _VIEWER_FLAGS, dir_fd=current)
+    finally:
+        os.close(current)
+
+
 def read_for_viewer(path: str, pinned_sha: str | None) -> tuple[str, str, str]:
     """(text, sha256 hex, status) of the file at `path` for the read-only viewer.
 
@@ -420,7 +469,7 @@ def read_for_viewer(path: str, pinned_sha: str | None) -> tuple[str, str, str]:
     compared to the pin and says so.
     """
     try:
-        fd = os.open(path, _VIEWER_FLAGS)
+        fd = _open_no_symlinks(path)
     except OSError as exc:
         return "", "", f"cannot open: {exc.strerror or exc}"
     try:
@@ -435,16 +484,24 @@ def read_for_viewer(path: str, pinned_sha: str | None) -> tuple[str, str, str]:
     data = data[:VIEWER_MAX_BYTES]
     sha = hashlib.sha256(data).hexdigest()
     if truncated:
-        status = (
-            f"sha256 {sha[:12]} of the first {VIEWER_MAX_BYTES // 1024} KiB only · not comparable"
-        )
+        status = f"sha256 {sha} of the first {VIEWER_MAX_BYTES // 1024} KiB only · not comparable"
     elif pinned_sha and sha == pinned_sha:
-        status = f"sha256 {sha[:12]} · matches the prompt's pin"
+        status = f"sha256 {sha} · matches the prompt's pin"
     else:
-        status = f"sha256 {sha[:12]} · CHANGED since the prompt was raised"
+        status = f"sha256 {sha} · CHANGED since the prompt was raised"
     if b"\x00" in data:
         return "binary file, not shown", sha, status
-    text = data.decode("utf-8", errors="replace")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # a cap cutting a multi-byte character is not binary data
+        if not (
+            truncated and exc.start >= len(data) - 3 and exc.reason == "unexpected end of data"
+        ):
+            return "binary file, not shown", sha, status
+        text = data[: exc.start].decode("utf-8")
+    if any(ch < " " and ch not in "\n\r\t\f\v\b\x1b" for ch in text):
+        return "binary file, not shown", sha, status
     if truncated:
         text += f"\n\n[truncated: only the first {VIEWER_MAX_BYTES // 1024} KiB is shown]"
     return text, sha, status
@@ -479,6 +536,7 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
         untrusted_path_dirs=_untrusted_dirs(raw.get("untrusted_path_dirs")),
         script_pins=_script_pins(raw.get("script_pins")),
         script_change=_script_change(raw.get("script_change")),
+        script_pins_omitted=_omitted_count(raw.get("script_pins_omitted")),
         display_command=shorten_tmp_paths(command_text),
     )
     return named_row(row) if resolve else row

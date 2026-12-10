@@ -2470,8 +2470,49 @@ def test_the_viewer_reads_files_through_the_safe_reader_and_never_spawns(
     ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "script_pins": {str(script): "p" * 64}})
     _viewer_fakes(ban)
     _click_command(ban)
+    for thread in ban.viewer_threads:
+        thread.join(timeout=5)
     assert seen == [(str(script), "p" * 64)]
     assert opened == []  # nothing is handed to xdg-open
+
+
+def test_the_viewer_reads_files_off_the_gtk_thread_and_fills_pages_after(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = tmp_path / "s.sh"
+    script.write_text("echo s\n")
+    readers: list[threading.Thread] = []
+    real = banner.read_for_viewer
+
+    def spy(path: str, pinned: str) -> tuple[str, str, str]:
+        readers.append(threading.current_thread())
+        return real(path, pinned)
+
+    monkeypatch.setattr(banner, "read_for_viewer", spy)
+    ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "script_pins": {str(script): "p" * 64}})
+    _viewer_fakes(ban)
+    _click_command(ban)
+    for thread in ban.viewer_threads:
+        thread.join(timeout=5)
+    assert readers
+    assert threading.main_thread() not in readers
+    func, argv = ban.glib.idle.get(timeout=5)
+    while func != ban._fill_viewer_page:
+        func, argv = ban.glib.idle.get(timeout=5)
+    _label, _buffer, text, status = argv
+    label, buffer = MagicMock(), MagicMock()
+    assert func(label, buffer, text, status) is False
+    label.set_text.assert_called_once_with(status)
+    buffer.set_text.assert_called_once_with("echo s\n")
+    assert "matches" not in status  # the pin given was not the file's hash
+
+
+def test_the_viewer_says_when_pins_were_left_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    ban, _dialogs = _live(monkeypatch, {**_prompt("p1"), "script_pins_omitted": 3})
+    _viewer, notebook = _viewer_fakes(ban)
+    _click_command(ban)
+    labels = [call.args[1].label for call in notebook.append_page.call_args_list]
+    assert labels == ["command", "more"]
 
 
 def test_closing_the_viewer_destroys_it(monkeypatch: pytest.MonkeyPatch) -> None:

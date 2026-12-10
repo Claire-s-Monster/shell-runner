@@ -2633,16 +2633,30 @@ def _validate_promotion_tier(promote_to_tier: int | None, original_tier: int) ->
     return promoted_tier
 
 
-def _prompt_detail(row: dict) -> PendingPromptDetail:
+MAX_PENDING_PINS = 32  # pins (and changed/added/removed paths) carried per /pending row
+
+
+def _prompt_detail(
+    row: dict, script_rules: dict[str, list[dict] | None] | None = None
+) -> PendingPromptDetail:
     """Build a PendingPromptDetail from a pending_prompts row dict, so an
     approver can see what they are deciding on before and after approving
     (issue #37).
 
     Uses `row.get` for the optional columns because not every query against
-    pending_prompts selects every column.
+    pending_prompts selects every column. `script_rules` is the per-template active
+    approve_script rules loaded once for a whole /pending response (None = look them up here;
+    a template mapped to None = its lookup failed).
     """
     pins = _stored_paths(row.get("script_paths")) if row.get("script_paths") else None
     pins = {str(k): str(v) for k, v in pins.items()} if pins else None
+    all_pins = pins
+    total_pins = len(pins) if pins else 0
+    if pins and total_pins > MAX_PENDING_PINS:
+        pins = dict(list(pins.items())[:MAX_PENDING_PINS])
+    template = row["normalized_template"]
+    if script_rules is None:
+        script_rules = _load_script_rules([row])
     return PendingPromptDetail(
         id=row["id"],
         agent_id=row["agent_id"],
@@ -2664,8 +2678,35 @@ def _prompt_detail(row: dict) -> PendingPromptDetail:
         ),
         untrusted_path_dirs=_stored_dirs(row.get("untrusted_path_dirs")),
         script_pins=pins,
-        script_change=_script_change(row["normalized_template"], pins),
+        script_pins_omitted=max(0, total_pins - MAX_PENDING_PINS),
+        script_change=_script_change(all_pins, script_rules.get(template), row.get("created_at")),
     )
+
+
+def _load_script_rules(rows: list[dict]) -> dict[str, list[dict] | None]:
+    """Active approve_script rules for each distinct pinned template in `rows`, loaded once.
+
+    A template whose lookup fails maps to None (warned, never raised): this runs on every
+    /pending poll and must not break it. Blocking: call it off the event loop.
+    """
+    out: dict[str, list[dict] | None] = {}
+    for row in rows:
+        template = row.get("normalized_template")
+        if not template or template in out or not row.get("script_paths"):
+            continue
+        try:
+            out[template] = db.active_script_approvals(template)
+        except Exception as exc:
+            logger.warning("script change lookup failed for a pending prompt: %r", exc)
+            out[template] = None
+    return out
+
+
+def _parse_ts(raw: object) -> datetime | None:
+    try:
+        return datetime.fromisoformat(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return None
 
 
 def _nearest_rule(pins: dict[str, str], rules: list[dict]) -> tuple[dict, dict[str, str]] | None:
@@ -2681,16 +2722,26 @@ def _nearest_rule(pins: dict[str, str], rules: list[dict]) -> tuple[dict, dict[s
     return (best[1], best[2]) if best else None
 
 
-def _script_change(template: str, pins: dict[str, str] | None) -> ScriptChange | None:
-    """How `pins` differ from the nearest active approve_script rule of `template`.
+def _script_change(
+    pins: dict[str, str] | None, rules: list[dict] | None, prompt_created_at: object = None
+) -> ScriptChange | None:
+    """How `pins` differ from the nearest earlier active approve_script rule (`rules`).
 
-    None when the prompt has no pins, no rule exists, nothing differs, or the lookup
-    fails: this runs on every /pending poll and must never break it.
+    Only rules created at or before the prompt are compared, so a later approval is never
+    blamed for the prompt's differences. None when the prompt has no pins, no eligible rule
+    exists, nothing differs, or anything goes wrong: this runs on every /pending poll and
+    must never break it.
     """
-    if not pins:
+    if not pins or not rules:
         return None
     try:
-        rules = db.active_script_approvals(template)
+        asked = _parse_ts(prompt_created_at)
+        if asked is not None:
+            rules = [
+                r
+                for r in rules
+                if (made := _parse_ts(r.get("created_at"))) is None or made <= asked
+            ]
         nearest = _nearest_rule(pins, rules) if rules else None
         if nearest is None:
             return None
@@ -2700,15 +2751,18 @@ def _script_change(template: str, pins: dict[str, str] | None) -> ScriptChange |
         removed = sorted(set(stored) - set(pins))
         if not (changed or added or removed):
             return None
+        changed, added, removed = (lst[:MAX_PENDING_PINS] for lst in (changed, added, removed))
         return ScriptChange(
             approval_id=int(rule["id"]),
             approved_at=rule.get("created_at"),
             changed=changed,
             added=added,
             removed=removed,
+            old_sha256={p: stored[p] for p in changed},
+            new_sha256={p: pins[p] for p in changed + added},
         )
     except Exception as exc:
-        logger.debug("script change lookup failed: %r", exc)
+        logger.warning("script change computation failed: %r", exc)
         return None
 
 
@@ -2961,10 +3015,12 @@ async def get_pending_route(body: GetPendingRequest) -> GetPendingResponse:
         row = db.get_pending_prompt(body.prompt_id)
         if row is None:
             raise HTTPException(status_code=404, detail=f"prompt {body.prompt_id} not found")
-        return GetPendingResponse(prompts=[_prompt_detail(row)])
+        rules = await asyncio.to_thread(_load_script_rules, [row])
+        return GetPendingResponse(prompts=[_prompt_detail(row, rules)])
     rows, total, total_t4 = db.list_pending_with_totals(include_resolved=body.include_resolved)
+    rules = await asyncio.to_thread(_load_script_rules, rows)
     return GetPendingResponse(
-        prompts=[_prompt_detail(r) for r in rows], total=total, total_t4=total_t4
+        prompts=[_prompt_detail(r, rules) for r in rows], total=total, total_t4=total_t4
     )
 
 
