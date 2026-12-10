@@ -1786,8 +1786,8 @@ class Persistence:
         return row_id
 
     def active_script_approvals(self, template: str) -> list[dict]:
-        """Non-revoked script approvals of `template` (id, pin_sha256, script_paths), newest
-        first; a rule matches only when its script_paths map equals the current pin's.
+        """Non-revoked script approvals of `template` (id, pin_sha256, script_paths, created_at),
+        newest first; a rule matches only when its script_paths map equals the current pin's.
 
         The cheap first step of the execution-time lookup (issue #153): the command is
         only hashed when this returns rows. A row whose source prompt is no longer
@@ -1795,7 +1795,7 @@ class Persistence:
         """
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id, pin_sha256, script_paths FROM script_approvals "  # noqa: S608
+                "SELECT id, pin_sha256, script_paths, created_at FROM script_approvals "  # noqa: S608
                 f"WHERE template = ? AND {_SCRIPT_ACTIVE_SQL} ORDER BY id DESC",
                 (template,),
             ).fetchall()
@@ -2185,7 +2185,7 @@ class Persistence:
                        command_tier, matched_rule_category, expires_at,
                        approve_token, approve_decision, approved_at, consumed_at,
                        created_at, detach, script_sha256, script_approval_sha256,
-                       untrusted_path_dirs
+                       untrusted_path_dirs, script_paths
                 FROM pending_prompts WHERE id = ?
                 """,
                 (prompt_id,),
@@ -2214,7 +2214,8 @@ class Persistence:
             SELECT id, raw_cmd, agent_id, cwd, normalized_template,
                    command_tier, matched_rule_category, expires_at,
                    approve_token, approve_decision, approved_at, consumed_at,
-                   created_at, detach, script_approval_sha256, untrusted_path_dirs
+                   created_at, detach, script_approval_sha256, untrusted_path_dirs,
+                   script_paths
             FROM pending_prompts
             {where}
             ORDER BY created_at DESC, id

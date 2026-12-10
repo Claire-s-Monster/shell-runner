@@ -144,6 +144,20 @@ class ClassifyResponse(BaseModel):
     banned: bool = False
 
 
+class ScriptChange(BaseModel):
+    """How a prompt's script pins differ from the nearest active approve_script rule."""
+
+    approval_id: int
+    approved_at: str | None = None
+    changed: list[str] = []
+    added: list[str] = []
+    removed: list[str] = []
+    # the earlier approval's SHA-256 of each changed path, and the prompt's SHA-256 of each
+    # changed or added path
+    old_sha256: dict[str, str] = {}
+    new_sha256: dict[str, str] = {}
+
+
 class PendingPromptDetail(BaseModel):
     """Full detail of a pending prompt, so an approver can see what they are
     deciding on before and after approving (issue #37).
@@ -176,6 +190,13 @@ class PendingPromptDetail(BaseModel):
     # (null when none, and when the command is not otherwise script-approvable); the banner
     # trusts them via POST /extra_path_dirs
     untrusted_path_dirs: list[str] | None = None
+    # the prompt's pinned {realpath: sha256} script map, and how it differs from the nearest
+    # active approve_script rule of the same template (null when unpinned / no difference)
+    # bounded (server MAX_PENDING_PINS) so /pending stays under the notifier's response cap;
+    # script_pins_omitted counts the pins left out
+    script_pins: dict[str, str] | None = None
+    script_pins_omitted: int = 0
+    script_change: ScriptChange | None = None
 
 
 class ApproveRequest(BaseModel):
