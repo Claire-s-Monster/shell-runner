@@ -154,6 +154,16 @@ _BAD_TOKEN_DETAIL = (
     "to the exact command/cwd/agent of the original prompt, and expire; "
     "request a fresh prompt)"
 )
+_MISSING_WAIT_SECRET_DETAIL = (
+    "approved, but this call did not carry the prompt's wait_secret: pass "
+    "wait_secret=<the value returned when the prompt was created> (on this re-issue and "
+    "on shell_wait). If your shell_execute tool has no wait_secret parameter, your MCP "
+    "client's tool list is stale: reconnect shell-runner (/mcp -> shell-runner -> Reconnect)."
+)
+_WAIT_NO_SECRET_HINT = (
+    " (no wait_secret was sent: pass the prompt's wait_secret; if shell_wait has no "
+    "wait_secret parameter, reconnect shell-runner via /mcp)"
+)
 
 _db_path = os.environ.get("SHELL_RUNNER_DB", str(DEFAULT_DB_PATH))
 db = Persistence(db_path=_db_path)
@@ -2088,6 +2098,8 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
         # #183: the token is bound to the prompt's creator by its wait_secret, not by the
         # self-asserted agent_id; same refusal as an unknown token.
         if peek is not None and not db.wait_secret_matches(peek["id"], req.wait_secret):
+            if not req.wait_secret:  # a valid token, the grant stays unspent: say what is missing
+                raise HTTPException(status_code=403, detail=_MISSING_WAIT_SECRET_DETAIL)
             peek = None
         if peek is None:
             raise HTTPException(status_code=403, detail=_BAD_TOKEN_DETAIL)
@@ -2283,7 +2295,8 @@ async def _execute_classified(
             wait_secret=req.wait_secret,
         )
     except WaitSecretError:  # the grant stays unspent; same refusal as an unknown token
-        raise HTTPException(status_code=403, detail=_BAD_TOKEN_DETAIL) from None
+        detail = _BAD_TOKEN_DETAIL if req.wait_secret else _MISSING_WAIT_SECRET_DETAIL
+        raise HTTPException(status_code=403, detail=detail) from None
     if consumed is not None:
         return await _execute_approved_command(
             req,
@@ -3682,7 +3695,9 @@ async def _wait_for_prompt(
         or row["agent_id"] != agent_id
         or not await asyncio.to_thread(db.wait_secret_matches, prompt_id, wait_secret)
     ):  # #183: agent_id is self-asserted; the capability is what binds the prompt to its creator
-        return _wait_error(None, not_yours, started, prompt_id=prompt_id)
+        # The hint depends on the request alone, never on whether the prompt exists.
+        hint = "" if wait_secret else _WAIT_NO_SECRET_HINT
+        return _wait_error(None, not_yours + hint, started, prompt_id=prompt_id)
 
     retry_after = _busy_check(agent_id, prompt_id)
     raw_cmd = row["raw_cmd"]
@@ -4026,17 +4041,21 @@ async def handle_mcp_post(request: Request) -> JSONResponse:
         )
 
     if method == "tools/call":
+        is_error = False
         try:
             result = await _dispatch_tool_call(request, params)
         except offload.OffloadTimeout:
             result = {"error": _CLASSIFY_TIMEOUT_DETAIL}
-        return JSONResponse(
-            content={
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps(result)}]},
-            }
-        )
+        except HTTPException as exc:
+            # A bare HTTP 4xx reaches an MCP client as a generic transport error; return the
+            # refusal text as the tool result so the agent reads the actual detail (#193).
+            # isError flags it as a failed call without changing the {error, status} body.
+            result = {"error": exc.detail, "status": exc.status_code}
+            is_error = True
+        tool_result: dict[str, Any] = {"content": [{"type": "text", "text": json.dumps(result)}]}
+        if is_error:
+            tool_result["isError"] = True
+        return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": tool_result})
 
     if method in ("notifications/initialized", "ping"):
         return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": {}})
