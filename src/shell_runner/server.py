@@ -2534,8 +2534,13 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
     banned = not _is_t0(cls) and await asyncio.to_thread(db.get_deny_ban, req.command) is not None
     if banned:
         decision_preview = "would_deny"
-    # issue #121: /execute refuses an unusable cwd, so preview the same refusal.
-    cwd_error = await asyncio.to_thread(validate_cwd, req.cwd)
+    # issue #121: /execute refuses an unusable cwd, so preview the same refusal. A T0 or
+    # banned denial is returned first by /execute, so it takes precedence and no cwd_error
+    # is reported. The lookup runs in the bounded pool: a stalled mount times out (503,
+    # fail closed) instead of hanging the request or tying up the shared executor.
+    cwd_error = None
+    if not (_is_t0(cls) or banned):
+        cwd_error = await offload.run_bounded(validate_cwd, req.cwd)
     if cwd_error is not None:
         decision_preview = "would_deny"
     return ClassifyResponse(

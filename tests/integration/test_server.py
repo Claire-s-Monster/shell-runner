@@ -234,6 +234,41 @@ def test_classify_cwd_that_is_a_file_would_deny(client: TestClient, tmp_path: Pa
     assert data["cwd_error"] is not None
 
 
+def test_classify_t0_command_with_bad_cwd_reports_no_cwd_error(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """T0 denial wins over the cwd refusal in /execute, so the preview omits cwd_error."""
+    resp = client.post(
+        "/classify",
+        json={
+            "command": "rm -rf /",
+            "cwd": str(tmp_path / "nope"),
+            "agent_id": "focused-ghc-ci-analyzer",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["decision_preview"] == "would_deny"
+    assert data["cwd_error"] is None
+
+
+def test_classify_cwd_lookup_timeout_fails_closed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled cwd lookup times out in the bounded pool (503) instead of hanging."""
+    import time
+
+    from shell_runner import server
+
+    monkeypatch.setenv("SHELL_RUNNER_CLASSIFY_TIMEOUT_S", "0.05")
+    monkeypatch.setattr(server, "validate_cwd", lambda _cwd: time.sleep(0.5))
+    resp = client.post(
+        "/classify",
+        json={"command": "ls /tmp", "cwd": "/tmp", "agent_id": "focused-ghc-ci-analyzer"},
+    )
+    assert resp.status_code == 503
+
+
 # ---------------------------------------------------------------------------
 # /approve_pending tests
 # ---------------------------------------------------------------------------
