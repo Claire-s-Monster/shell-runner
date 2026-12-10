@@ -6,6 +6,7 @@ creating shell_execute call received. Marked real_wait_secret: no test seam.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +124,111 @@ def test_the_tokenless_reissue_needs_the_secret_and_a_wrong_one_leaves_the_grant
     assert ran == ["pip install requests"]  # only the creator's re-issue ran it, once
     again = client.post("/execute", json={**body, "wait_secret": SECRET})
     assert again.json()["decision"] == "prompt_required"  # single use
+
+
+def _mcp(client: TestClient, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    resp = client.post(
+        "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+    )
+    assert resp.status_code == 200
+    return resp.json()["result"]
+
+
+def _call(client: TestClient, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    result = _mcp(client, "tools/call", {"name": name, "arguments": arguments})
+    return json.loads(result["content"][0]["text"])
+
+
+def test_tools_list_advertises_wait_secret() -> None:
+    tools = {t["name"]: t for t in _mcp(TestClient(app), "tools/list")["tools"]}
+    for name in ("shell_execute", "shell_wait"):
+        assert "wait_secret" in tools[name]["inputSchema"]["properties"]
+
+
+@pytest.fixture
+def fake_run(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    ran: list[str] = []
+
+    async def run(req: Any, *_a: Any, **_kw: Any) -> ExecuteResponse:
+        ran.append(req.command)
+        return ExecuteResponse(
+            decision="executed",
+            tier=4,
+            matched_rule=None,
+            exit_code=0,
+            stdout="",
+            stderr="",
+            stdout_full_path=None,
+            stderr_full_path=None,
+            duration_ms=0,
+            telemetry_id="t",
+        )
+
+    monkeypatch.setattr(srv, "_execute_approved_command", run)
+    return ran
+
+
+def test_mcp_reissue_with_the_secret_runs_and_without_it_says_what_is_missing(
+    tmp_path: Path, fake_run: list[str]
+) -> None:
+    client = TestClient(app)
+    args = {"command": "pip install requests", "cwd": str(tmp_path), "agent_id": "a1"}
+
+    first = _call(client, "shell_execute", args)
+    secret = first["prompt"]["wait_secret"]
+    pid = first["prompt"]["id"]
+    assert secret
+    assert srv.db.approve_prompt(prompt_id=pid, decision="approve_once", approver_agent_id="banner")
+
+    missing = _call(client, "shell_execute", args)  # the stale-tool-list case: no secret sent
+    assert missing["error"] == srv._MISSING_WAIT_SECRET_DETAIL
+    assert "wait_secret" in missing["error"]
+    assert "/mcp" in missing["error"]
+    wrong = _call(client, "shell_execute", {**args, "wait_secret": "guess"})
+    assert wrong["error"] == srv._BAD_TOKEN_DETAIL
+    row = srv.db.get_pending_prompt(pid)
+    assert row is not None
+    assert row["consumed_at"] is None  # the grant stays unspent
+    assert fake_run == []
+
+    good = _call(client, "shell_execute", {**args, "wait_secret": secret})
+    assert good["decision"] == "executed"
+    assert fake_run == ["pip install requests"]
+
+
+def test_the_token_run_without_the_secret_gets_the_missing_secret_detail(tmp_path: Path) -> None:
+    client = TestClient(app)
+    _pid, token = _approved_prompt(str(tmp_path))
+    body = {
+        "command": "echo approved",
+        "cwd": str(tmp_path),
+        "agent_id": "victim",
+        "approve_token": token,
+    }
+    assert client.post("/execute", json=body).json()["detail"] == srv._MISSING_WAIT_SECRET_DETAIL
+    wrong = client.post("/execute", json={**body, "wait_secret": "guess"})
+    assert wrong.json()["detail"] == srv._BAD_TOKEN_DETAIL
+    assert (
+        client.post("/execute", json={**body, "approve_token": "nope"}).json()["detail"]
+        == srv._BAD_TOKEN_DETAIL
+    )
+
+
+async def test_shell_wait_hints_only_when_no_secret_was_sent(tmp_path: Path) -> None:
+    pid, _ = _approved_prompt(str(tmp_path))
+    for prompt_id in (pid, "no-such-prompt"):  # the hint must not reveal which one exists
+        bare = await shell_wait_route(
+            ShellWaitRequest(prompt_id=prompt_id, agent_id="victim", wait_s=0)
+        )
+        assert bare.error == (
+            f"prompt {prompt_id} not found for this agent_id" + srv._WAIT_NO_SECRET_HINT
+        )
+        assert "wait_secret" in bare.error
+        assert "/mcp" in bare.error
+        wrong = await shell_wait_route(
+            ShellWaitRequest(prompt_id=prompt_id, agent_id="victim", wait_s=0, wait_secret="x")
+        )
+        assert wrong.error == f"prompt {prompt_id} not found for this agent_id"
 
 
 def test_execute_hands_the_secret_only_to_the_creating_call(tmp_path: Path) -> None:

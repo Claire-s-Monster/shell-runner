@@ -285,6 +285,9 @@ Other residual or deferred points:
   wrong secret is refused like an unknown token and leaves the grant unspent. The flow: the
   creating call keeps `prompt.wait_secret` and passes it on every re-issue that should run
   the approved command.
+- Troubleshooting (#193): after a deploy that changes tool schemas, reconnect shell-runner
+  in older sessions (`/mcp` -> shell-runner -> Reconnect); a stale tool list has no
+  `wait_secret` parameter, so the re-issue is refused with a hint naming the missing secret.
 - Pre-#183 reusable rules (`approve_template`, `approve_verb`, `approve_script`) recorded a
   self-asserted approver and stay in force; review them in the audit (`shell_audit
   mode=decisions`) and revoke what you do not recognise. Unspent one-run approvals
