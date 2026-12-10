@@ -3936,6 +3936,7 @@ async def handle_mcp_post(request: Request) -> JSONResponse:
         )
 
     if method == "tools/call":
+        is_error = False
         try:
             result = await _dispatch_tool_call(request, params)
         except offload.OffloadTimeout:
@@ -3943,14 +3944,13 @@ async def handle_mcp_post(request: Request) -> JSONResponse:
         except HTTPException as exc:
             # A bare HTTP 4xx reaches an MCP client as a generic transport error; return the
             # refusal text as the tool result so the agent reads the actual detail (#193).
+            # isError flags it as a failed call without changing the {error, status} body.
             result = {"error": exc.detail, "status": exc.status_code}
-        return JSONResponse(
-            content={
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps(result)}]},
-            }
-        )
+            is_error = True
+        tool_result: dict[str, Any] = {"content": [{"type": "text", "text": json.dumps(result)}]}
+        if is_error:
+            tool_result["isError"] = True
+        return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": tool_result})
 
     if method in ("notifications/initialized", "ping"):
         return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": {}})
