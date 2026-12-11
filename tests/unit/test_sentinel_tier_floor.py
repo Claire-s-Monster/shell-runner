@@ -72,15 +72,16 @@ def test_sentinel_on_low_tier_verb_is_raised_to_t3(tmp_path: Path) -> None:
     plain = classify(PLAIN_T1, str(tmp_path), AGENT)
     assert plain.command_tier in (Tier.AUTO_LOG, Tier.AUTO_CAPPED)
     cls = classify(LEAKY_LOW, str(tmp_path), AGENT)
-    assert template_has_sentinel(cls.template)
+    assert not template_has_sentinel(cls.template)
+    assert "embedded_substitution" in cls.normalizer_warnings
     assert cls.command_tier == Tier.APPROVE_ONCE
     assert cls.tier == Tier.APPROVE_ONCE
-    assert any("#117" in p and "sentinel" in p for p in cls.decision_path)
+    assert any(p.startswith("embedded_substitution") for p in cls.decision_path)
 
 
 def test_sentinel_on_t3_verb_unchanged(tmp_path: Path) -> None:
     cls = classify(LEAKY_ALREADY_T3, str(tmp_path), AGENT)
-    assert template_has_sentinel(cls.template)
+    assert "embedded_substitution" in cls.normalizer_warnings
     assert cls.command_tier == Tier.APPROVE_ONCE
     assert not any("#117" in p for p in cls.decision_path)
 
@@ -96,7 +97,7 @@ def test_raise_never_lowers_t0_t3_t4(tmp_path: Path, tier: Tier) -> None:
 
 def test_t4_sentinel_command_stays_t4(tmp_path: Path) -> None:
     cls = classify("sudo rm -rf x$FOO", str(tmp_path), "primary")
-    assert template_has_sentinel(cls.template)
+    assert "embedded_substitution" in cls.normalizer_warnings
     assert cls.command_tier in (Tier.DENY, Tier.ALWAYS_APPROVE)
 
 

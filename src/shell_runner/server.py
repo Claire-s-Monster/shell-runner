@@ -126,7 +126,7 @@ from .models import (
     ShellWaitRequest,
     ShellWaitResponse,
 )
-from .normalizer import describe_template_scope
+from .normalizer import EMBEDDED_SUBSTITUTION, describe_template_scope
 from .persistence import (
     DEFAULT_DB_PATH,
     CatalogWriter,
@@ -2905,6 +2905,11 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
                     "running a script file is never promotable: its content is not pinned "
                     "by a reusable approval (issue #95); only a one-shot approval, bound to "
                     "the script's sha256, is possible"
+                )
+            elif EMBEDDED_SUBSTITUTION in pending_cls.normalizer_warnings:
+                what = (
+                    "a variable or substitution inside a larger word is never promotable: "
+                    "a reusable approval would also match other commands (issue #117)"
                 )
             else:
                 what = "inline code (-c, source) is never promotable"
