@@ -499,7 +499,11 @@ DEFAULT_ENV_PASSTHROUGH = [
     "DBUS_SESSION_BUS_ADDRESS",
 ]
 
-DEFAULT_EXTRA_PATH = ["~/.pixi/bin", "~/.local/bin", "~/.cargo/bin"]
+# /opt/conda/bin last (issue #126): appended like the rest, so it never shadows /usr/bin
+# tools, and skipped when the dir does not exist. As a default it is also skipped unless
+# /opt/conda/bin and its parents are root-owned and not group/world-writable (_root_owned_chain).
+_OPT_CONDA_BIN = "/opt/conda/bin"
+DEFAULT_EXTRA_PATH = ["~/.pixi/bin", "~/.local/bin", "~/.cargo/bin", _OPT_CONDA_BIN]
 _FALLBACK_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
@@ -524,8 +528,12 @@ def _configured_extra_dirs() -> list[str]:
         if not entry:
             continue
         path = os.path.expanduser(entry)
-        if path not in dirs and os.path.isdir(path):
-            dirs.append(path)
+        if path in dirs or not os.path.isdir(path):
+            continue
+        if raw is None and path == _OPT_CONDA_BIN and not _root_owned_chain(path):
+            logger.debug("skipping default extra PATH dir %s: not root-owned or writable", path)
+            continue
+        dirs.append(path)
     return dirs
 
 
