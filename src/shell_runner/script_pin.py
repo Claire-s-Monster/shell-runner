@@ -581,13 +581,34 @@ _NODE_BUILTINS = frozenset(
 
 # Names that evaluate code or import by string (issue #123). Any use, call or not, counts:
 # `f = exec; f(...)` and `from importlib import import_module as im` must not slip through.
-_PY_STRING_IMPORT_NAMES = frozenset(
-    {"exec", "eval", "compile", "__import__", "import_module", "__builtins__"}
+_PY_LOADER_NAMES = frozenset({"run_module", "run_path", "exec_module", "load_module"}) | {
+    "spec_from_file_location"
+}
+# Reflection that can reach any of the above by a computed string.
+_PY_REFLECT_NAMES = frozenset({"getattr", "vars", "globals", "locals", "setattr"})
+_PY_STRING_IMPORT_NAMES = (
+    frozenset({"exec", "eval", "compile", "__import__", "import_module", "__builtins__"})
+    | _PY_LOADER_NAMES
+    | _PY_REFLECT_NAMES
 )
 # Attribute spellings: `.compile` alone is too common (`re.compile`), so it only counts
-# on `builtins`.
-_PY_STRING_IMPORT_ATTRS = frozenset({"exec", "eval", "__import__", "import_module"})
-_PY_STRING_IMPORT_RE = re.compile(r"\b(?:exec|eval|compile|__import__|import_module)\b")
+# when its base is not an imported `re`/`regex` (see `_is_string_import_ref`).
+_PY_STRING_IMPORT_ATTRS = (
+    frozenset({"exec", "eval", "__import__", "import_module", "__builtins__"})
+    | _PY_LOADER_NAMES
+    | {"__dict__", "__globals__"}
+)
+# String constants that name a risky thing outright (`getattr(b, "exec")`, `d["eval"]`).
+_PY_STRING_IMPORT_CONSTS = _PY_STRING_IMPORT_NAMES | {"builtins", "importlib", "runpy"}
+_PY_REGEX_MODULES = frozenset({"re", "regex"})
+# Text fallback for code the ast cannot see whole (unparseable, or rewritten by shell
+# expansion): substring match on purpose, so `__builtins__` and `evaluate` both count.
+_PY_TEXT_RISK_RE = re.compile(
+    r"exec|eval|__import__|import_module|builtins|getattr|setattr|vars|globals|locals"
+    r"|run_module|run_path|load_module|spec_from_file_location|(?<!re\.)(?<!regex\.)compile"
+)
+_PY_QUOTED_RE = re.compile(r"""'[^'\n]*'|"[^"\n]*\"""")
+_PY_SHELL_EXPANSION_RE = re.compile(r"[$`]")
 
 
 def _string_import_reason(refs: list[str]) -> str:
@@ -597,12 +618,65 @@ def _string_import_reason(refs: list[str]) -> str:
     )
 
 
-def _literal_string_import(call: ast.Call) -> str | None:
-    """The module name of a `__import__("m")` / `import_module("m")` call whose only
-    argument is a plain absolute string literal, else None."""
-    func = call.func
-    callee = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
-    if callee not in ("__import__", "import_module") or call.keywords or len(call.args) != 1:
+class _Bindings:
+    """What the names in a parsed snippet are bound to, as far as an ast walk can tell.
+
+    Used to trust a `__import__("m")` / `import_module("m")` callee only when it is verifiably
+    the real thing: the builtin, or the function imported from `importlib`.
+    """
+
+    def __init__(self, tree: ast.AST) -> None:
+        self.modules: dict[str, str] = {}  # local name -> module it was imported as
+        self.from_importlib: set[str] = set()  # `from importlib import import_module`
+        self.rebound: set[str] = set()  # names (re)defined by anything but those imports
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    self.modules[a.asname or a.name.split(".")[0]] = (
+                        a.name if a.asname else a.name.split(".")[0]
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                for a in node.names:
+                    if node.level == 0 and node.module == "importlib" and not a.asname:
+                        self.from_importlib.add(a.name)
+                    else:
+                        self.rebound.add(a.asname or a.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                self.rebound.add(node.name)
+            elif isinstance(node, ast.arg):
+                self.rebound.add(node.arg)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                self.rebound.add(node.id)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                self.rebound.add(node.name)
+
+    def is_module(self, node: ast.AST, names: frozenset[str]) -> bool:
+        """`node` is a plain name imported as one of the modules `names` and never rebound."""
+        return (
+            isinstance(node, ast.Name)
+            and node.id not in self.rebound
+            and self.modules.get(node.id) in names
+        )
+
+    def is_real_loader(self, func: ast.AST) -> bool:
+        if isinstance(func, ast.Name):
+            if func.id in self.rebound:
+                return False
+            return func.id == "__import__" or (
+                func.id == "import_module" and "import_module" in self.from_importlib
+            )
+        return (
+            isinstance(func, ast.Attribute)
+            and func.attr == "import_module"
+            and self.is_module(func.value, frozenset({"importlib"}))
+        )
+
+
+def _literal_string_import(call: ast.Call, bindings: _Bindings) -> str | None:
+    """The module name of a `__import__("m")` / `importlib.import_module("m")` call whose
+    callee is verifiably the real loader and whose only argument is a plain absolute string
+    literal, else None (an unverified callee is left to be flagged risky)."""
+    if call.keywords or len(call.args) != 1 or not bindings.is_real_loader(call.func):
         return None
     arg = call.args[0]
     if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value:
@@ -610,15 +684,23 @@ def _literal_string_import(call: ast.Call) -> str | None:
     return None
 
 
-def _is_string_import_ref(node: ast.AST) -> str | None:
+def _is_string_import_ref(node: ast.AST, bindings: _Bindings) -> str | None:
     """The risky name `node` refers to (exec, eval, import_module, ...), else None."""
     if isinstance(node, ast.Name) and node.id in _PY_STRING_IMPORT_NAMES:
         return node.id
     if isinstance(node, ast.Attribute):
         if node.attr in _PY_STRING_IMPORT_ATTRS:
             return node.attr
-        if node.attr == "compile" and isinstance(node.value, ast.Name):
-            return "compile" if node.value.id in ("builtins", "__builtins__") else None
+        # any `.compile` except on an imported regex module (`re.compile`); this also catches
+        # aliased builtins (`import builtins as b; b.compile`) and `__import__("builtins")`
+        if node.attr == "compile":
+            return None if bindings.is_module(node.value, _PY_REGEX_MODULES) else "compile"
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.strip() in _PY_STRING_IMPORT_CONSTS
+    ):
+        return node.value.strip()  # reflective lookup by name
     # a rename hides later calls (`import_module as im`); a plain name is seen at its uses
     if isinstance(node, ast.alias) and node.asname and node.name in _PY_STRING_IMPORT_NAMES:
         return node.name
@@ -639,6 +721,7 @@ def _scan_python(code: str) -> tuple[set[str], list[str]] | None:
         return None
     names: set[str] = set()
     risky: set[str] = set()
+    bindings = _Bindings(tree)
     resolved: set[int] = set()  # callee nodes of literal-string imports, handled as imports
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -646,11 +729,12 @@ def _scan_python(code: str) -> tuple[set[str], list[str]] | None:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             names.add(node.module)
             names.update(f"{node.module}.{a.name}" for a in node.names if a.name != "*")
-        elif isinstance(node, ast.Call) and (literal := _literal_string_import(node)):
+        elif isinstance(node, ast.Call) and (literal := _literal_string_import(node, bindings)):
             names.add(literal)
             resolved.add(id(node.func))
+            resolved.add(id(node.args[0]))  # the module name itself is not a reflective lookup
     for node in ast.walk(tree):
-        if id(node) not in resolved and (ref := _is_string_import_ref(node)):
+        if id(node) not in resolved and (ref := _is_string_import_ref(node, bindings)):
             risky.add(ref)
     return names, sorted(risky)
 
@@ -3374,12 +3458,16 @@ class _Analyzer:
     def inline_python(self, code: str, *, expanded: bool) -> None:
         scan = _scan_python(code)
         names = None if scan is None else scan[0]
-        if scan is None or expanded:
-            risky = sorted(set(_PY_STRING_IMPORT_RE.findall(code)))  # no ast to ask
-        else:
-            risky = scan[1]
-        if risky:  # issue #123: fail closed, one-time approval only
-            self.non_durable(_string_import_reason(risky))
+        # issue #123: fail closed, one-time approval only. Code the ast cannot see whole (it
+        # does not parse, or the shell rewrites it before python runs it) is never reusable.
+        if scan is None or expanded:  # no whole ast: a deliberately broad text scan instead
+            hits = sorted({m.group(0) for m in _PY_TEXT_RISK_RE.finditer(code)})
+            if expanded and _PY_SHELL_EXPANSION_RE.search(_PY_QUOTED_RE.sub("", code)):
+                hits.append("a shell expansion outside a string literal")  # may supply any code
+            if hits:
+                self.non_durable(_string_import_reason(hits))
+        if scan is not None and scan[1]:
+            self.non_durable(_string_import_reason(scan[1]))
         if (names is None or expanded) and _PY_IMPORT_RE.search(code):
             self.unpin("inline python code has an import that cannot be resolved statically")
         elif names and self.base_unknown:
