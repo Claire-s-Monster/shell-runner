@@ -1149,13 +1149,16 @@ def _restore_sentinels(
             continue
         if _SENTINEL_PREFIX in t:
             quoted = len(t) >= 2 and t[0] in ('"', "'") and t[0] == t[-1]
+            literal = quoted and t[0] == "'" and "'" not in t[1:-1]
             substituted[0] = False
             t = _SENTINEL_RE.sub(_embedded, t)
             if _SENTINEL_PREFIX in t:
                 return None
             # A quoted string is classified as one `<arg>`, which would collapse distinct
             # substitutions inside it, so those warn too (a URL inside quotes does not).
-            if not quoted or substituted[0]:
+            # A plain single-quoted string never expands (`awk '{print $1}'`): its `$..`
+            # is literal text, so it stays a normal `<arg>`.
+            if not quoted or (substituted[0] and not literal):
                 state.warn(EMBEDDED_SUBSTITUTION)
         out.append(t)
     return out
