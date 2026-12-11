@@ -793,8 +793,9 @@ its key match:
   or a path inside a trusted bin dir) emits no script reference for `approve_once`. For
   `approve_script` only, the head is resolved the way the spawned shell resolves it (the
   executor's child `PATH`) and pinned if the file is in one of the configured user tool
-  dirs (`SHELL_RUNNER_EXTRA_PATH`, default `~/.pixi/bin`, `~/.local/bin`, `~/.cargo/bin`)
-  and its realpath is a regular file outside `/usr`, `/bin`, `/sbin` and `/lib*`. System
+  dirs (`SHELL_RUNNER_EXTRA_PATH`, default `~/.pixi/bin`, `~/.local/bin`, `~/.cargo/bin`,
+  `/opt/conda/bin`; setting the variable replaces this whole list, so include any you
+  still want) and its realpath is a regular file outside `/usr`, `/bin`, `/sbin` and `/lib*`. System
   binaries (`ls`, `curl`, a `~/.local/bin` symlink to `/usr/bin/...`) and the server's own
   environment are never script-approvable. The `approve_once` pin and the classification
   are unchanged.
