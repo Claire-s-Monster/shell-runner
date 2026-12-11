@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from .executor import current_cwd_roots, trusted_bin_dirs
 from .monitor import is_credential_path
-from .shellprep import SENTINEL_PREFIX, prepare
+from .shellprep import SENTINEL_PREFIX, SENTINEL_SUFFIX, prepare, sentinel_name, sentinel_next_id
 
 # ---------------------------------------------------------------------------
 # Default safe domains for URL classification
@@ -600,8 +600,7 @@ def _preprocess_process_subst(
     """Replace <(...) and >(...) with shlex-safe sentinels mapping to <process_subst:INNER>."""
     result = cmd
     output: list[str] = []
-    existing_ids = (int(k.split("_")[-1]) for k in sentinel_map if k.startswith(_SENTINEL_PREFIX))
-    counter = [max(existing_ids, default=-1) + 1]
+    counter = [sentinel_next_id(sentinel_map)]
     i = 0
     while i < len(result):
         # Match <( or >(
@@ -620,8 +619,10 @@ def _preprocess_process_subst(
                 inner = _normalize_internal(
                     inner_cmd, cwd, env=env, safe_domains=safe_domains, depth=depth + 1
                 )
+                # The body's embedded substitutions / unparseable body taint the outer.
+                _inherit_embedded_warning(inner, state)
                 placeholder = f"<process_subst:{inner.template}>"
-                sentinel = f"{_SENTINEL_PREFIX}{counter[0]}"
+                sentinel = sentinel_name(counter[0])
                 counter[0] += 1
                 sentinel_map[sentinel] = placeholder
                 output.append(sentinel)
@@ -1007,24 +1008,13 @@ def _protect_variables(
         return cmd, sentinel_map
 
     # Start counter above any already-allocated sentinels
-    start = (
-        max(
-            (
-                int(k[len(_SENTINEL_PREFIX) :])
-                for k in sentinel_map
-                if k.startswith(_SENTINEL_PREFIX)
-            ),
-            default=-1,
-        )
-        + 1
-    )
-    counter = [start]
+    counter = [sentinel_next_id(sentinel_map)]
 
     def _make_sentinel(original: str) -> str:
         existing_key = next((k for k, v in sentinel_map.items() if v == original), None)
         if existing_key:
             return existing_key
-        sentinel = f"{_SENTINEL_PREFIX}{counter[0]}"
+        sentinel = sentinel_name(counter[0])
         counter[0] += 1
         sentinel_map[sentinel] = original
         return sentinel
@@ -1060,7 +1050,53 @@ def _protect_variables(
 #: The classifier floors such a command at T3 and makes it non-promotable (#117).
 EMBEDDED_SUBSTITUTION = "embedded_substitution"
 
-_SENTINEL_RE = re.compile(re.escape(_SENTINEL_PREFIX) + r"\d+")
+#: Warnings of a command returned raw with ``parse_ok=False`` because a masked part could
+#: not be restored; the classifier must never let a catalog rule auto-run such a command.
+UNNORMALIZABLE_WARNINGS = frozenset(
+    {"unrestorable_sentinel", "literal_sentinel", "oversized_substitution"}
+)
+
+_SENTINEL_RE = re.compile(re.escape(_SENTINEL_PREFIX) + r"\d+" + re.escape(SENTINEL_SUFFIX))
+
+#: A masked original that starts like this is a real substitution (not a plain URL).
+_SUBST_STARTS = ("$", "`", "<process_subst", "<heredoc")
+
+_MAX_NESTED_SENTINELS = 4
+
+
+def _expand_original(
+    original: str | None,
+    sentinel_map: dict[str, str],
+    state: _NormState,
+    level: int = 0,
+) -> str | None:
+    """Resolve sentinels nested inside a masked original (e.g. a URL host ``$HOST``).
+
+    None when one cannot be resolved (fail closed). Any nested restore taints the
+    command with ``embedded_substitution``: the nested part is not visible to the
+    token classifier, so the template must never be reusable.
+    """
+    if original is None:
+        return None
+    if _SENTINEL_PREFIX not in original:
+        return original
+    if level >= _MAX_NESTED_SENTINELS:
+        return None
+    ok = True
+
+    def _sub(m: re.Match[str]) -> str:
+        nonlocal ok
+        inner = _expand_original(sentinel_map.get(m.group(0)), sentinel_map, state, level + 1)
+        if inner is None:
+            ok = False
+            return m.group(0)
+        return inner
+
+    out = _SENTINEL_RE.sub(_sub, original)
+    if not ok or _SENTINEL_PREFIX in out:
+        return None
+    state.warn(EMBEDDED_SUBSTITUTION)
+    return out
 
 
 def _is_cmd_subst(original: str) -> bool:
@@ -1087,29 +1123,39 @@ def _restore_sentinels(
     rendered as ``<subshell:..>`` so a template can never wildcard it.
     """
 
+    substituted = [False]  # an embedded part is a real `$..` / backtick / `<(..)`
+
     def _embedded(m: re.Match[str]) -> str:
-        original = sentinel_map.get(m.group(0))
+        original = _expand_original(sentinel_map.get(m.group(0)), sentinel_map, state)
         if original is None:
             return m.group(0)  # unknown: left in place and rejected below
+        if original.startswith(_SUBST_STARTS):
+            substituted[0] = True
         if _is_cmd_subst(original):
             return _classify_token(original, cwd, env, safe_domains, state, depth)
         return original
 
     out: list[str] = []
     for t in tokens:
-        if t in sentinel_map:
-            out.append(sentinel_map[t])
-            continue
-        # Quoted whole-token sentinel: 'SENTINEL' or "SENTINEL"
-        if len(t) >= 2 and t[0] in ('"', "'") and t[0] == t[-1] and t[1:-1] in sentinel_map:
-            out.append(sentinel_map[t[1:-1]])
+        whole = sentinel_map.get(t)
+        if whole is None and len(t) >= 2 and t[0] in ('"', "'") and t[0] == t[-1]:
+            # Quoted whole-token sentinel: 'SENTINEL' or "SENTINEL"
+            whole = sentinel_map.get(t[1:-1])
+        if whole is not None:
+            expanded = _expand_original(whole, sentinel_map, state)
+            if expanded is None:
+                return None
+            out.append(expanded)
             continue
         if _SENTINEL_PREFIX in t:
             quoted = len(t) >= 2 and t[0] in ('"', "'") and t[0] == t[-1]
+            substituted[0] = False
             t = _SENTINEL_RE.sub(_embedded, t)
             if _SENTINEL_PREFIX in t:
                 return None
-            if not quoted:  # a whole quoted string is classified as one <arg> anyway
+            # A quoted string is classified as one `<arg>`, which would collapse distinct
+            # substitutions inside it, so those warn too (a URL inside quotes does not).
+            if not quoted or substituted[0]:
                 state.warn(EMBEDDED_SUBSTITUTION)
         out.append(t)
     return out
@@ -1169,6 +1215,10 @@ def _normalize_internal(
     # so downstream classifiers can match on the literal form.
     # Use a plain string check for "()" to avoid any regex backtracking concern.
     if "{" in cmd and "}" in cmd and "()" in cmd:
+        # The body is never normalized, so a substitution in it cannot back a reusable
+        # approval of the function name (#117): approve-once only.
+        if any(m in cmd for m in ("$", "`", "<(", ">(")):
+            state.warn(EMBEDDED_SUBSTITUTION)
         seg = Segment(
             template=cmd,
             verb=cmd.split("(")[0] if "(" in cmd else "",
@@ -1197,6 +1247,24 @@ def _normalize_internal(
     # With posix=False + punctuation_chars=True, shlex splits $ and : from words.
     # Pass sentinel_map so new sentinels don't clash with heredoc/process_subst ones.
     cmd, sentinel_map = _protect_variables(cmd, sentinel_map)
+    if len(cmd) > _MAX_REGEX_INPUT and ("$" in cmd or "`" in cmd):
+        # Too long to mask: the substitutions would reach shlex unprotected. Fail closed.
+        state.warn("oversized_substitution")
+        seg = Segment(
+            template=raw,
+            verb="",
+            operator_to_next=None,
+            is_subshell=False,
+            is_background=False,
+        )
+        return NormalizedCommand(
+            raw=raw,
+            template=raw,
+            segments=(seg,),
+            placeholders={},
+            parse_warnings=tuple(state.warnings),
+            parse_ok=False,
+        )
 
     # -------------------------------------------------------------------------
     # Step 2: Tokenize with shlex

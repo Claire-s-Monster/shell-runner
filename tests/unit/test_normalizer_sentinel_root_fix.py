@@ -47,12 +47,62 @@ def test_110_variable_path_variant_has_no_sentinel_and_stays_distinct() -> None:
     assert SENTINEL not in a
     assert SENTINEL not in b
     assert a != b
+    # the variable is restored in place (kept literally), never wildcarded
+    assert a == "python3 -I $S/preload_impact.py snapshot --out $S/old.jsonl"
+    assert b == "python3 -I $T/preload_impact.py snapshot --out $S/old.jsonl"
 
 
 def test_literal_sentinel_in_input_is_unnormalizable() -> None:
     result = normalize("echo __TKSENTINEL_0 $(date)", CWD, env=ENV)
     assert result.parse_ok is False
     assert "literal_sentinel" in result.parse_warnings
+
+
+def _warnings(command: str) -> tuple[str, ...]:
+    return normalize(command, CWD, env=ENV).parse_warnings
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "pre$(date)suffix"',
+        'echo "pre`date`suffix"',
+        "echo pre$(date)5",
+        "curl https://$HOST/x",
+        "cat <(echo pre$(date)suffix)",
+        "f(){ echo pre$(date)suffix; }; f",
+    ],
+)
+def test_embedded_substitutions_warn(command: str) -> None:
+    result = normalize(command, CWD, env=ENV)
+    assert SENTINEL not in result.template
+    assert result.parse_ok
+    assert "embedded_substitution" in result.parse_warnings
+
+
+def test_digit_after_substitution_is_not_part_of_the_sentinel() -> None:
+    # 11+ substitutions: `$(c)0` must not read as the sentinel for id 10
+    subs = " ".join(f"$(c{i})" for i in range(11))
+    result = normalize(f"echo {subs}0", CWD, env=ENV)
+    assert result.parse_ok
+    assert SENTINEL not in result.template
+    assert "<subshell:c10>0" in result.template or "<subshell:c10>" in result.template
+
+
+def test_oversized_command_with_substitution_is_unnormalizable() -> None:
+    result = normalize("echo $(date) " + "a" * 100_001, CWD, env=ENV)
+    assert result.parse_ok is False
+    assert "oversized_substitution" in result.parse_warnings
+
+
+@pytest.mark.parametrize("command", ["echo __TKSENTINEL_0__ $(date)"])
+def test_unnormalizable_command_never_auto_runs(command: str) -> None:
+    from shell_runner.catalog import Tier
+    from shell_runner.classifier import classify
+
+    cls = classify(command, CWD, "focused-code-modifier")
+    assert cls.non_promotable
+    assert cls.tier in (Tier.APPROVE_ONCE, Tier.DENY)
 
 
 def test_template_approval_cannot_match_a_different_substitution(tmp_path: Path) -> None:

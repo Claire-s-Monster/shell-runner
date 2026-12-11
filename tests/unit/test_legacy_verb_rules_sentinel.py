@@ -88,9 +88,16 @@ def test_post_normalizer_fix_state_does_not_promote(db: Persistence, tmp_path: P
     the verb lookup is reached; the old row's prompt template still has one. The
     exclusion must not depend on the current template."""
     _verb_row(db, tmp_path, _prompt(db, SENTINEL_TEMPLATE, tmp_path))
-    cls = classify("kill -9 x$FOO", str(tmp_path), AGENT)
+    # An embedded substitution is non-promotable on its own, so it cannot exercise the
+    # row exclusion; a promotable current command is needed to reach the verb lookup.
+    embedded = classify("kill -9 x$FOO", str(tmp_path), AGENT)
+    assert not template_has_sentinel(embedded.template)
+    assert embedded.non_promotable
+    cls = classify("kill -9 12345", str(tmp_path), AGENT)
     assert not template_has_sentinel(cls.template)
+    assert not cls.non_promotable
     assert not cls.path_guarded
+    assert _match(db, tmp_path) is None  # the legacy row is specifically excluded
     result = _apply_template_approval(cls, AGENT, str(tmp_path))
     assert not any(p.startswith("approved_") for p in result.decision_path)
     assert result.tier == cls.tier
