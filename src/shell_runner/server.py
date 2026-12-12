@@ -2897,8 +2897,9 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
         ):
             if pending_cls.non_durable_reason:
                 what = (
-                    f"non_durable: {pending_cls.non_durable_reason}; a command that loads code "
-                    "through environment variables is never promotable (issue #98)"
+                    f"non_durable: {pending_cls.non_durable_reason}; a command whose environment "
+                    "can redirect code loading or package-manager config is never promotable "
+                    "(issues #98, #116)"
                 )
             elif script_pin.runs_script(pending["raw_cmd"], pending["cwd"]):
                 what = (

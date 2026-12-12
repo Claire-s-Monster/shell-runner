@@ -1478,8 +1478,27 @@ _LOADER_ENV_VARS = frozenset(
     | {"R_PROFILE_USER", "R_PROFILE", "R_ENVIRON_USER", "R_ENVIRON", "PHPRC", "PHP_INI_SCAN_DIR"}
     | {"AWKPATH", "AWKLIBPATH", "BUN_OPTIONS", "R_LIBS", "R_LIBS_USER", "R_LIBS_SITE"}
     | {"PERL5DB", "TCLLIBPATH", "TCL_LIBRARY", "TK_LIBRARY"}
+    # Issue #116: environment roots that move package-manager config or the interpreter.
+    | {"VIRTUAL_ENV", "CONDA_PREFIX", "XDG_CONFIG_HOME"}
 )
-_LOADER_ENV_RE = re.compile(r"LUA_(?:INIT|PATH|CPATH)(?:_\d_\d)?")  # LUA_INIT_5_4, LUA_PATH_5_3
+# Issue #116: package-manager env vars can name a python, script shell, index, registry, cache or
+# config file, so every one is non-durable unless it is in _PM_ENV_BENIGN.  npm reads
+# npm_config_* case-insensitively.
+_LOADER_ENV_RE = re.compile(
+    r"LUA_(?:INIT|PATH|CPATH)(?:_\d_\d)?"  # LUA_INIT_5_4, LUA_PATH_5_3
+    r"|(?:UV|YARN|PNPM|PIP|COREPACK|PIXI)_\w+"
+    r"|(?i:npm_config_)\w+"
+)
+# Exempt from the prefix rule.  Each only changes output or interactivity and cannot name a
+# path, URL, registry, script, cache or config file.  Keep this list minimal; fail closed.
+_PM_ENV_BENIGN = frozenset(
+    {
+        "UV_NO_PROGRESS",  # hides the progress bar
+        "PIP_DISABLE_PIP_VERSION_CHECK",  # skips the self-update nag
+        "PIP_NO_INPUT",  # disables interactive prompts
+        "npm_config_loglevel",  # log verbosity only
+    }
+)
 _SAFE_PATH_REFS = frozenset({"$PATH", "${PATH}"})
 _WORLD_WRITABLE_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
 _PATH_REASON = "PATH contains a relative, empty, expanding, world-writable or cwd component"
@@ -1787,6 +1806,8 @@ _MAKE_ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)(\+|::?|\?|!)?=(.*)$", re.S)
 
 
 def _is_loader_var(name: str) -> bool:
+    if name in _PM_ENV_BENIGN or name.lower() == "npm_config_loglevel":
+        return False
     return name in _LOADER_ENV_VARS or _LOADER_ENV_RE.fullmatch(name) is not None
 
 
@@ -1801,7 +1822,7 @@ def loader_env_reason(assignment: str, cwd: str = "") -> str | None:
     append = name.endswith("+") and bool(eq)
     name = name.removesuffix("+") if append else name
     if _is_loader_var(name):
-        return f"{name} loads code through the environment"
+        return f"{name} can redirect code loading or package-manager config through the environment"
     if name == "HOME" and eq:  # `~` expands from HOME: the pin hashed a different file
         return "HOME is reassigned, which changes how `~` resolves"
     if name == "PATH" and eq and _unsafe_path_value(f"$PATH{value}" if append else value, cwd):

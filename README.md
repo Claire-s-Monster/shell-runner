@@ -665,7 +665,11 @@ For a reusable approval bound to the script's content, see `approve_script` belo
 - **Env-var code loaders are non-durable (#98).** A command that sets `BASH_ENV`, `ENV`,
   `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `NODE_OPTIONS`, `RUBYOPT`, `PERL5OPT`,
   `PERL5LIB`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_PATH`, `RUBYLIB`, `PYTHONUSERBASE`,
-  `GEM_PATH` or `LD_AUDIT`, or a `PATH` with a `.`, empty, relative, non-`$PATH` expanding
+  `GEM_PATH` or `LD_AUDIT`, or (#116) a package-manager variable (any `UV_*`, `YARN_*`,
+  `PNPM_*`, `PIP_*`, `COREPACK_*`, `PIXI_*`, `npm_config_*` (case-insensitive), or exactly
+  `VIRTUAL_ENV`, `CONDA_PREFIX`, `XDG_CONFIG_HOME`; only `UV_NO_PROGRESS`,
+  `PIP_DISABLE_PIP_VERSION_CHECK`, `PIP_NO_INPUT` and `npm_config_loglevel` are exempt),
+  or a `PATH` with a `.`, empty, relative, non-`$PATH` expanding
   (a single-quoted or backslash-escaped `$PATH` is a literal and counts as unsafe),
   `/tmp`, `/var/tmp`, `/dev/shm` or working-directory component, via an inline prefix,
   `env`, an earlier `export` / `declare -x` in the same line (`declare`, `typeset`,
