@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from .executor import current_cwd_roots, trusted_bin_dirs
 from .monitor import is_credential_path
-from .shellprep import SENTINEL_PREFIX, prepare
+from .shellprep import SENTINEL_PREFIX, SENTINEL_SUFFIX, prepare, sentinel_name, sentinel_next_id
 
 # ---------------------------------------------------------------------------
 # Default safe domains for URL classification
@@ -449,6 +449,23 @@ PATH_PLACEHOLDERS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 
+def _inherit_embedded_warning(inner: NormalizedCommand, state: _NormState) -> None:
+    """An embedded substitution (or unnormalizable body) inside a `$(..)` taints the outer."""
+    if EMBEDDED_SUBSTITUTION in inner.parse_warnings or not inner.parse_ok:
+        state.warn(EMBEDDED_SUBSTITUTION)
+
+
+def _has_subst(tok: str) -> bool:
+    """True when a token carries a (restored) `$VAR`, `$(..)`, backtick or `<(..)`."""
+    return (
+        _SENTINEL_PREFIX in tok
+        or "$" in tok
+        or "`" in tok
+        or "<subshell" in tok
+        or "<process_subst" in tok
+    )
+
+
 def _classify_token(
     tok: str,
     cwd: str,
@@ -487,6 +504,7 @@ def _classify_token(
         inner_normalized = _normalize_internal(
             inner_cmd, cwd, env=env, safe_domains=safe_domains, depth=depth + 1
         )
+        _inherit_embedded_warning(inner_normalized, state)
         if inner_normalized.segments and inner_normalized.segments[0].verb in _EXEC_UNSAFE_VERBS:
             return "<subshell_exec_unsafe>"
         return f"<subshell:{inner_normalized.template}>"
@@ -500,6 +518,7 @@ def _classify_token(
         inner_normalized = _normalize_internal(
             inner_cmd, cwd, env=env, safe_domains=safe_domains, depth=depth + 1
         )
+        _inherit_embedded_warning(inner_normalized, state)
         if inner_normalized.segments and inner_normalized.segments[0].verb in _EXEC_UNSAFE_VERBS:
             return "<subshell_exec_unsafe>"
         return f"<subshell:{inner_normalized.template}>"
@@ -536,7 +555,7 @@ def _classify_token(
         placeholder = classify_path(tok, cwd, env)
         # A $VAR / $(cmd) inside the path (already swapped for a sentinel) means the
         # real path is unknown: outside cwd/tmp it must not look like a plain path.
-        if _SENTINEL_PREFIX in tok and placeholder in ("<home_path>", "<abs_path>"):
+        if _has_subst(tok) and placeholder in ("<home_path>", "<abs_path>"):
             placeholder = "<var_path>"
         # Warn if path traversal was present
         if "../" in tok or tok.startswith(".."):
@@ -581,8 +600,7 @@ def _preprocess_process_subst(
     """Replace <(...) and >(...) with shlex-safe sentinels mapping to <process_subst:INNER>."""
     result = cmd
     output: list[str] = []
-    existing_ids = (int(k.split("_")[-1]) for k in sentinel_map if k.startswith(_SENTINEL_PREFIX))
-    counter = [max(existing_ids, default=-1) + 1]
+    counter = [sentinel_next_id(sentinel_map)]
     i = 0
     while i < len(result):
         # Match <( or >(
@@ -601,8 +619,10 @@ def _preprocess_process_subst(
                 inner = _normalize_internal(
                     inner_cmd, cwd, env=env, safe_domains=safe_domains, depth=depth + 1
                 )
+                # The body's embedded substitutions / unparseable body taint the outer.
+                _inherit_embedded_warning(inner, state)
                 placeholder = f"<process_subst:{inner.template}>"
-                sentinel = f"{_SENTINEL_PREFIX}{counter[0]}"
+                sentinel = sentinel_name(counter[0])
                 counter[0] += 1
                 sentinel_map[sentinel] = placeholder
                 output.append(sentinel)
@@ -757,7 +777,7 @@ def _refine_operand(
         and not tok.startswith("-")
         # a protected `$VAR`/`$(cmd)` is a sentinel word here: the real path is unknown,
         # so a writer (mkdir) must not read it as a cwd-relative name
-        and not (verb == "mkdir" and _SENTINEL_PREFIX in tok)
+        and not (verb == "mkdir" and _has_subst(tok))
     ):
         classified = classify_path("./" + tok, cwd, env)
         state.record(classified, tok)
@@ -988,24 +1008,13 @@ def _protect_variables(
         return cmd, sentinel_map
 
     # Start counter above any already-allocated sentinels
-    start = (
-        max(
-            (
-                int(k[len(_SENTINEL_PREFIX) :])
-                for k in sentinel_map
-                if k.startswith(_SENTINEL_PREFIX)
-            ),
-            default=-1,
-        )
-        + 1
-    )
-    counter = [start]
+    counter = [sentinel_next_id(sentinel_map)]
 
     def _make_sentinel(original: str) -> str:
         existing_key = next((k for k, v in sentinel_map.items() if v == original), None)
         if existing_key:
             return existing_key
-        sentinel = f"{_SENTINEL_PREFIX}{counter[0]}"
+        sentinel = sentinel_name(counter[0])
         counter[0] += 1
         sentinel_map[sentinel] = original
         return sentinel
@@ -1037,6 +1046,124 @@ def _protect_variables(
     return modified, sentinel_map
 
 
+#: Warning raised when a `$VAR` / `$(..)` / backtick / `<(..)` sits inside a larger word.
+#: The classifier floors such a command at T3 and makes it non-promotable (#117).
+EMBEDDED_SUBSTITUTION = "embedded_substitution"
+
+#: Warnings of a command returned raw with ``parse_ok=False`` because a masked part could
+#: not be restored; the classifier must never let a catalog rule auto-run such a command.
+UNNORMALIZABLE_WARNINGS = frozenset(
+    {"unrestorable_sentinel", "literal_sentinel", "oversized_substitution"}
+)
+
+_SENTINEL_RE = re.compile(re.escape(_SENTINEL_PREFIX) + r"\d+" + re.escape(SENTINEL_SUFFIX))
+
+#: A masked original that starts like this is a real substitution (not a plain URL).
+_SUBST_STARTS = ("$", "`", "<process_subst", "<heredoc")
+
+_MAX_NESTED_SENTINELS = 4
+
+
+def _expand_original(
+    original: str | None,
+    sentinel_map: dict[str, str],
+    state: _NormState,
+    level: int = 0,
+) -> str | None:
+    """Resolve sentinels nested inside a masked original (e.g. a URL host ``$HOST``).
+
+    None when one cannot be resolved (fail closed). Any nested restore taints the
+    command with ``embedded_substitution``: the nested part is not visible to the
+    token classifier, so the template must never be reusable.
+    """
+    if original is None:
+        return None
+    if _SENTINEL_PREFIX not in original:
+        return original
+    if level >= _MAX_NESTED_SENTINELS:
+        return None
+    ok = True
+
+    def _sub(m: re.Match[str]) -> str:
+        nonlocal ok
+        inner = _expand_original(sentinel_map.get(m.group(0)), sentinel_map, state, level + 1)
+        if inner is None:
+            ok = False
+            return m.group(0)
+        return inner
+
+    out = _SENTINEL_RE.sub(_sub, original)
+    if not ok or _SENTINEL_PREFIX in out:
+        return None
+    state.warn(EMBEDDED_SUBSTITUTION)
+    return out
+
+
+def _is_cmd_subst(original: str) -> bool:
+    """True for a masked `$(..)` or backtick command substitution."""
+    return (original.startswith("$(") and original.endswith(")")) or (
+        len(original) >= 2 and original[0] == "`" and original[-1] == "`"
+    )
+
+
+def _restore_sentinels(
+    tokens: list[str],
+    sentinel_map: dict[str, str],
+    cwd: str,
+    env: dict[str, str],
+    safe_domains: frozenset[str],
+    state: _NormState,
+    depth: int,
+) -> list[str] | None:
+    """Restore every sentinel in ``tokens``; None when any would survive (fail closed).
+
+    A whole-token sentinel (optionally quoted) is replaced by the original text so the
+    token classifier handles it. A sentinel embedded in a larger token is replaced in
+    place; an embedded command substitution is classified (its body included) and
+    rendered as ``<subshell:..>`` so a template can never wildcard it.
+    """
+
+    substituted = [False]  # an embedded part is a real `$..` / backtick / `<(..)`
+
+    def _embedded(m: re.Match[str]) -> str:
+        original = _expand_original(sentinel_map.get(m.group(0)), sentinel_map, state)
+        if original is None:
+            return m.group(0)  # unknown: left in place and rejected below
+        if original.startswith(_SUBST_STARTS):
+            substituted[0] = True
+        if _is_cmd_subst(original):
+            return _classify_token(original, cwd, env, safe_domains, state, depth)
+        return original
+
+    out: list[str] = []
+    for t in tokens:
+        whole = sentinel_map.get(t)
+        if whole is None and len(t) >= 2 and t[0] in ('"', "'") and t[0] == t[-1]:
+            # Quoted whole-token sentinel: 'SENTINEL' or "SENTINEL"
+            whole = sentinel_map.get(t[1:-1])
+        if whole is not None:
+            expanded = _expand_original(whole, sentinel_map, state)
+            if expanded is None:
+                return None
+            out.append(expanded)
+            continue
+        if _SENTINEL_PREFIX in t:
+            quoted = len(t) >= 2 and t[0] in ('"', "'") and t[0] == t[-1]
+            literal = quoted and t[0] == "'" and "'" not in t[1:-1]
+            substituted[0] = False
+            t = _SENTINEL_RE.sub(_embedded, t)
+            if _SENTINEL_PREFIX in t:
+                return None
+            # A quoted string is classified as one `<arg>`, which would collapse distinct
+            # substitutions inside it, so those warn too (a URL inside quotes does not).
+            # A plain single-quoted string never expands (`awk '{print $1}'`): its `$..`
+            # is literal text, so it stays a normal `<arg>`.
+            if not quoted or (substituted[0] and not literal):
+                state.warn(EMBEDDED_SUBSTITUTION)
+        out.append(t)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Core internal normalizer (with depth tracking for recursion)
 # ---------------------------------------------------------------------------
@@ -1063,6 +1190,25 @@ def _normalize_internal(
     # Shared preprocessing (also used by write_targets): line continuations (bash joins
     # them with no space), comments, ANSI-C quotes, heredoc bodies, newline separators.
     prepared = prepare(command)
+    # A literal sentinel in the user's own text could be confused with a real one at
+    # restore time (#117): refuse to build a template for it.
+    if depth == 0 and _SENTINEL_PREFIX in command:
+        state.warn("literal_sentinel")
+        seg = Segment(
+            template=command,
+            verb="",
+            operator_to_next=None,
+            is_subshell=False,
+            is_background=False,
+        )
+        return NormalizedCommand(
+            raw=command,
+            template=command,
+            segments=(seg,),
+            placeholders={},
+            parse_warnings=tuple(state.warnings),
+            parse_ok=False,
+        )
     for warning in prepared.warnings:
         state.warn(warning)
     cmd = prepared.text
@@ -1072,6 +1218,10 @@ def _normalize_internal(
     # so downstream classifiers can match on the literal form.
     # Use a plain string check for "()" to avoid any regex backtracking concern.
     if "{" in cmd and "}" in cmd and "()" in cmd:
+        # The body is never normalized, so a substitution in it cannot back a reusable
+        # approval of the function name (#117): approve-once only.
+        if any(m in cmd for m in ("$", "`", "<(", ">(")):
+            state.warn(EMBEDDED_SUBSTITUTION)
         seg = Segment(
             template=cmd,
             verb=cmd.split("(")[0] if "(" in cmd else "",
@@ -1100,6 +1250,24 @@ def _normalize_internal(
     # With posix=False + punctuation_chars=True, shlex splits $ and : from words.
     # Pass sentinel_map so new sentinels don't clash with heredoc/process_subst ones.
     cmd, sentinel_map = _protect_variables(cmd, sentinel_map)
+    if len(cmd) > _MAX_REGEX_INPUT and ("$" in cmd or "`" in cmd):
+        # Too long to mask: the substitutions would reach shlex unprotected. Fail closed.
+        state.warn("oversized_substitution")
+        seg = Segment(
+            template=raw,
+            verb="",
+            operator_to_next=None,
+            is_subshell=False,
+            is_background=False,
+        )
+        return NormalizedCommand(
+            raw=raw,
+            template=raw,
+            segments=(seg,),
+            placeholders={},
+            parse_warnings=tuple(state.warnings),
+            parse_ok=False,
+        )
 
     # -------------------------------------------------------------------------
     # Step 2: Tokenize with shlex
@@ -1144,18 +1312,27 @@ def _normalize_internal(
     # A sentinel may appear inside quotes (e.g. 'SENTINEL') because the URL
     # was inside a quoted string; strip surrounding quotes before lookup and
     # re-wrap the restored value in the original quote style if needed.
-    def _restore_token(t: str) -> str:
-        if t in sentinel_map:
-            return sentinel_map[t]
-        # Check for quoted sentinel: 'SENTINEL' or "SENTINEL"
-        if len(t) >= 2 and t[0] in ('"', "'") and t[0] == t[-1]:
-            inner = t[1:-1]
-            if inner in sentinel_map:
-                # Return the original (unquoted) form — classify_token handles it
-                return sentinel_map[inner]
-        return t
-
-    tokens = [_restore_token(t) for t in tokens]
+    restored = _restore_sentinels(tokens, sentinel_map, cwd, env, safe_domains, state, depth)
+    if restored is None:
+        # Fail closed (#117): a sentinel that cannot be restored must never reach a
+        # template, so the command is unnormalizable and gets no approvable template.
+        state.warn("unrestorable_sentinel")
+        seg = Segment(
+            template=raw,
+            verb="",
+            operator_to_next=None,
+            is_subshell=False,
+            is_background=False,
+        )
+        return NormalizedCommand(
+            raw=raw,
+            template=raw,
+            segments=(seg,),
+            placeholders={},
+            parse_warnings=tuple(state.warnings),
+            parse_ok=False,
+        )
+    tokens = restored
 
     # -------------------------------------------------------------------------
     # Step 3: Split into segments

@@ -24,9 +24,27 @@ and callers must then treat the command as unparseable (fail closed).
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 SENTINEL_PREFIX = "__TKSENTINEL_"
+#: Terminator so a literal digit after a sentinel can never extend its id (`$(a)5`).
+SENTINEL_SUFFIX = "__"
+
+
+def sentinel_name(n: int) -> str:
+    """The unambiguous masking sentinel for id ``n``."""
+    return f"{SENTINEL_PREFIX}{n}{SENTINEL_SUFFIX}"
+
+
+def sentinel_next_id(keys: Iterable[str]) -> int:
+    """One above the highest sentinel id among ``keys`` (0 when none)."""
+    ids = (
+        int(k[len(SENTINEL_PREFIX) : -len(SENTINEL_SUFFIX)])
+        for k in keys
+        if k.startswith(SENTINEL_PREFIX) and k.endswith(SENTINEL_SUFFIX)
+    )
+    return max(ids, default=-1) + 1
 
 
 def template_has_sentinel(template: str) -> bool:
@@ -506,7 +524,7 @@ class _Scanner:
     # -- heredocs --------------------------------------------------------------
 
     def _sentinel(self) -> str:
-        name = f"{SENTINEL_PREFIX}{self.sentinel_next}"
+        name = sentinel_name(self.sentinel_next)
         self.sentinel_next += 1
         self.sentinels[name] = "<heredoc>"
         return name

@@ -23,34 +23,24 @@ def _template(command: str) -> str:
     return normalize(command, CWD, env=ENV).template
 
 
-_XFAIL = pytest.mark.xfail(strict=True, reason="#117 step 2: embedded sentinel restore")
-
 LEAK_CASES = [
-    pytest.param(
-        "export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus",
-        id="a_dbus",
-        marks=_XFAIL,
-    ),
+    pytest.param("export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus", id="a_dbus"),
     pytest.param("ls $ENV/bin/", id="a_var_prefix_path"),
-    pytest.param("export PATH=$CONDA_PREFIX/bin:$PATH", id="a_path_colon", marks=_XFAIL),
+    pytest.param("export PATH=$CONDA_PREFIX/bin:$PATH", id="a_path_colon"),
     pytest.param("http_code=$(cat status.txt)", id="a_assign_cmdsubst"),
     pytest.param(
-        'declare -A urls=(["source"]="https://example.com/a.tar.gz")',
-        id="a_assoc_array_url",
-        marks=_XFAIL,
+        'declare -A urls=(["source"]="https://example.com/a.tar.gz")', id="a_assoc_array_url"
     ),
-    pytest.param("echo pre$(date)suffix", id="a_prefix_suffix", marks=_XFAIL),
+    pytest.param("echo pre$(date)suffix", id="a_prefix_suffix"),
     pytest.param("x=<(cat f)", id="a_procsubst_assign"),
     pytest.param("curl https://example.com/$V", id="a_url_with_var"),
-    pytest.param("tool --opt=$VAR", id="a_flag_eq_var", marks=_XFAIL),
-    pytest.param(
-        'for d in a b; do TARGETS="$TARGETS $d"; done', id="b_quoted_loop_concat", marks=_XFAIL
-    ),
-    pytest.param(
-        'PATH="$HOME/.local/bin:$PATH" node --test x.test.ts',
-        id="b_quoted_path_colon",
-        marks=_XFAIL,
-    ),
+    pytest.param("tool --opt=$VAR", id="a_flag_eq_var"),
+    pytest.param('for d in a b; do TARGETS="$TARGETS $d"; done', id="b_quoted_loop_concat"),
+    pytest.param('PATH="$HOME/.local/bin:$PATH" node --test x.test.ts', id="b_quoted_path_colon"),
+    pytest.param("S=/tmp/s && python3 -I $S/pre.py snapshot --out $S/old.jsonl", id="110_s_path"),
+    pytest.param("echo $(a)/x/$(b)", id="two_substs_in_one_token"),
+    pytest.param("echo `date`suffix", id="backtick_embedded"),
+    pytest.param("echo $(date)5 $(a)$(b)", id="digit_after_sentinel"),
     pytest.param("tee out.md << 'EOF'\nsee ```code``` and `x`\nEOF", id="c_heredoc_quoted_delim"),
     pytest.param("tee out.md << EOF\nsee ```code``` and `x`\nEOF", id="c_heredoc_unquoted_delim"),
     pytest.param("echo $HOME", id="ctrl_whole_token_var"),

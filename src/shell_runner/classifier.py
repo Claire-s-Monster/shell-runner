@@ -25,7 +25,7 @@ from .catalog import (
     Tier,
     compiled_for,
 )
-from .normalizer import Segment, normalize
+from .normalizer import EMBEDDED_SUBSTITUTION, UNNORMALIZABLE_WARNINGS, Segment, normalize
 from .shellprep import template_has_sentinel
 
 # ---------------------------------------------------------------------------
@@ -515,6 +515,32 @@ def classify(
             non_promotable=True,
             non_durable_reason=reason,
             decision_path=(*result.decision_path, f"non_durable: {reason}; approve_once only"),
+        )
+        result = _require_approval(result)
+    if EMBEDDED_SUBSTITUTION in result.normalizer_warnings:
+        # issue #117 step 2: a `$VAR` / `$(..)` inside a larger word is restored into the
+        # template, but a reusable approval of that shape would still be a blanket one for
+        # the word's substitution, so it never auto-executes and is approve-once only.
+        result = replace(
+            result,
+            non_promotable=True,
+            decision_path=(
+                *result.decision_path,
+                "embedded_substitution: masked part inside a larger word; approve_once only",
+            ),
+        )
+        result = _require_approval(result)
+    unnormalizable = [w for w in result.normalizer_warnings if w in UNNORMALIZABLE_WARNINGS]
+    if unnormalizable:
+        # issue #117: the raw command is the template, so a catalog rule (e.g. `echo`)
+        # would classify text whose masked part was never classified: never auto-run.
+        result = replace(
+            result,
+            non_promotable=True,
+            decision_path=(
+                *result.decision_path,
+                f"{unnormalizable[0]}: command not normalizable; approve_once only",
+            ),
         )
         result = _require_approval(result)
     if template_has_sentinel(result.template):

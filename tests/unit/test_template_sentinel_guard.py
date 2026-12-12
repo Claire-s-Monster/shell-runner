@@ -83,11 +83,17 @@ def test_helper() -> None:
     assert not template_has_sentinel("")
 
 
-def test_leaky_command_really_produces_sentinel_template(tmp_path: Path) -> None:
+def test_embedded_substitution_no_longer_leaks_but_is_never_promotable(tmp_path: Path) -> None:
+    """#117 step 2: the template is restored (no sentinel), and distinct per substitution;
+    the step 1 guards stay as defence in depth through the non_promotable floor."""
+    templates = set()
     for command in (LEAKY, LEAKY_EVIL, UNGUARDED_LEAKY):
         cls = classify(command, str(tmp_path), AGENT)
-        assert template_has_sentinel(cls.template)
+        assert not template_has_sentinel(cls.template)
+        assert cls.non_promotable
         assert cls.command_tier >= Tier.APPROVE_ONCE
+        templates.add(cls.template)
+    assert len(templates) == 3
     assert not classify(UNGUARDED_LEAKY, str(tmp_path), AGENT).path_guarded
 
 
@@ -120,8 +126,7 @@ def test_approve_template_on_sentinel_template_downgrades(
 def test_sentinel_row_inserted_via_raw_sql_is_not_matched(
     client: TestClient, db: Persistence, tmp_path: Path
 ) -> None:
-    template = classify(LEAKY, str(tmp_path), AGENT).template
-    assert template == classify(LEAKY_EVIL, str(tmp_path), AGENT).template
+    template = f"kill <n> pre{SENTINEL_PREFIX}0suffix"
     with sqlite3.connect(db.db_path) as conn:
         conn.execute(
             "INSERT INTO template_approvals (template, agent_id, approved_tier, approved_at) "
@@ -174,7 +179,7 @@ def test_apply_template_approval_never_verb_promotes_sentinel_template(
     """Direct call with an unguarded leaky command, so the verb path is really reached."""
     _insert_verb_rule(db, tmp_path)
     cls = classify(UNGUARDED_LEAKY, str(tmp_path), AGENT)
-    assert template_has_sentinel(cls.template)
+    assert cls.non_promotable
     assert not cls.path_guarded
     assert db.match_verb_approval("kill", str(tmp_path.resolve()), AGENT).tier == 2
 
