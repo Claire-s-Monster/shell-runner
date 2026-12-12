@@ -1822,7 +1822,7 @@ def loader_env_reason(assignment: str, cwd: str = "") -> str | None:
     append = name.endswith("+") and bool(eq)
     name = name.removesuffix("+") if append else name
     if _is_loader_var(name):
-        return f"{name} loads code through the environment"
+        return f"{name} can redirect code loading or package-manager config through the environment"
     if name == "HOME" and eq:  # `~` expands from HOME: the pin hashed a different file
         return "HOME is reassigned, which changes how `~` resolves"
     if name == "PATH" and eq and _unsafe_path_value(f"$PATH{value}" if append else value, cwd):
