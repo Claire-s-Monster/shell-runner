@@ -434,7 +434,7 @@ def _grant(client: TestClient, command: str, cwd: Path) -> None:
 def test_rule_for_npm_install_is_blocked_after_an_edit(
     client: TestClient, proj: Path, edit: str
 ) -> None:
-    _write(proj, "package-lock.json", "v1\n")
+    _write(proj, "package-lock.json", '{"lockfileVersion": 3}\n')
     _grant(client, "npm install", proj)
     assert _preview(client, "npm install", proj) == "would_execute"
     _write(proj, edit, "changed: yes\n")
@@ -851,3 +851,283 @@ def test_config_target_is_resolved_with_realpath(proj: Path) -> None:
     names = _names("yarn build", proj)
     assert names["real/y.js"] == script_pin.MISSING
     assert "y.js" not in names
+
+
+# --- review round 2 (#211) ------------------------------------------------------------------
+
+
+def test_ordinary_npmrc_is_pinned_but_does_not_block_reuse(proj: Path) -> None:
+    _write(proj, ".npmrc", "registry=https://r/\nfund=false\n")
+    for command in ("npm install", "npm run build"):
+        assert not _plan(command, proj).blocks_reuse, command
+        assert not _plan(command, proj).non_durable, command
+        assert _names(command, proj)[".npmrc"] != script_pin.MISSING, command
+
+
+def test_ancestor_npmrc_relative_target_is_pinned_from_config_dir_and_package_dir(
+    proj: Path,
+) -> None:
+    member = _member(proj)
+    _write(proj, ".npmrc", "script-shell=./sh/x.sh\n")
+    for command in ("npm run build", "npm install"):
+        names = _names(command, member)
+        assert names["../../sh/x.sh"] == script_pin.MISSING, command  # next to the .npmrc
+        assert names["sh/x.sh"] == script_pin.MISSING, command  # the lifecycle process cwd
+    _write(member, "sh/x.sh", "#!/bin/sh\n")
+    assert _plan("npm run build", member).blocks_reuse
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npm install -g lodash",
+        "npm i --global lodash",
+        "npm i --location=global lodash",
+        "npm i --location global lodash",
+        "npm i -gD lodash",
+        "pnpm add -g x",
+        "pnpm add --global x",
+        "bun add -g x",
+        "bun add --global x",
+        "npm uninstall -g x",
+    ],
+)
+def test_global_install_is_non_durable(proj: Path, command: str) -> None:
+    plan = _plan(command, proj)
+    assert not plan.unpinnable, command
+    assert plan.non_durable, command
+
+
+def test_local_location_install_stays_durable(proj: Path) -> None:
+    assert _plan("npm i --location=project lodash", proj).non_durable == []
+
+
+LOCAL_LOCKFILES = [
+    pytest.param(
+        "npm install",
+        "package-lock.json",
+        json.dumps({"packages": {"node_modules/a": {"resolved": "file:../a"}}}),
+        id="npm-resolved-file",
+    ),
+    pytest.param(
+        "npm install",
+        "package-lock.json",
+        json.dumps({"packages": {"node_modules/a": {"resolved": "pkgs/a", "link": True}}}),
+        id="npm-link-entry",
+    ),
+    pytest.param(
+        "npm ci",
+        "npm-shrinkwrap.json",
+        json.dumps({"dependencies": {"a": {"version": "file:../a"}}}),
+        id="shrinkwrap-version-file",
+    ),
+    pytest.param(
+        "npm install",
+        "package-lock.json",
+        json.dumps({"packages": {"": {"dependencies": {"a": "link:../a"}}}}),
+        id="npm-dependency-spec",
+    ),
+    pytest.param(
+        "yarn install", "yarn.lock", '"a@file:../a":\n  version "1.0.0"\n', id="yarn-file"
+    ),
+    pytest.param("yarn install", "yarn.lock", "a@portal:../a:\n  version: 1\n", id="yarn-portal"),
+    pytest.param(
+        "pnpm install",
+        "pnpm-lock.yaml",
+        "importers:\n  .:\n    dependencies:\n      a:\n        version: link:../a\n",
+        id="pnpm-link",
+    ),
+    pytest.param(
+        "bun install", "bun.lock", '{"packages": {"a": ["a@file:../a", {},],},}\n', id="bun-file"
+    ),
+]
+
+
+@pytest.mark.parametrize(("command", "lockfile", "text"), LOCAL_LOCKFILES)
+def test_lockfile_resolving_to_local_code_is_non_durable(
+    proj: Path, command: str, lockfile: str, text: str
+) -> None:
+    _write(proj, lockfile, text)
+    plan = _plan(command, proj)
+    assert not plan.unpinnable, command
+    assert plan.non_durable, command
+
+
+def test_unparseable_json_lockfile_is_non_durable(proj: Path) -> None:
+    _write(proj, "package-lock.json", "{not json")
+    assert _plan("npm install", proj).non_durable
+
+
+def test_registry_lockfile_stays_durable(proj: Path) -> None:
+    lock = {
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "p", "bin": {"x": "./b.js"}},
+            "node_modules/a": {"resolved": "https://r/a.tgz", "version": "1.0.0"},
+        },
+    }
+    _write(proj, "package-lock.json", json.dumps(lock))
+    _write(proj, "yarn.lock", 'a@^1:\n  version "1"\n  resolved "https://r/a.tgz"\n')
+    _write(proj, "pnpm-lock.yaml", "lockfileVersion: 9\npackages:\n  a@1:\n    resolution: {}\n")
+    for command in ("npm install", "yarn install", "pnpm install"):
+        assert _plan(command, proj).non_durable == [], command
+
+
+def test_run_family_ignores_a_local_lockfile(proj: Path) -> None:
+    _write(proj, "yarn.lock", '"a@file:../a":\n')
+    assert _plan("yarn build", proj).non_durable == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npm i https://x.example/p.tgz",
+        "npm i http://x.example/p",
+        "npm i git+https://github.com/a/b.git",
+        "npm i git://x.example/y",
+        "npm i github:a/b",
+        "npm i a/b",
+        "npm i a/b#main",
+        "npm i name@https://x.example/y",
+        "npm i name@git+ssh://git@x.example/y.git",
+        "pnpm add https://x.example/y.tgz",
+        "yarn add a/b#v1",
+        "bun add github:a/b",
+    ],
+)
+def test_remote_or_git_positional_is_non_durable(proj: Path, command: str) -> None:
+    plan = _plan(command, proj)
+    assert not plan.unpinnable, command
+    assert plan.non_durable, command
+
+
+@pytest.mark.parametrize("command", ["npm i 'https://x.example/p.tgz?x=1'", "npm i a?b=1"])
+def test_remote_url_with_a_query_is_never_reusable(proj: Path, command: str) -> None:
+    plan = _plan(command, proj)
+    assert plan.unpinnable or plan.non_durable, command
+
+
+@pytest.mark.parametrize("command", ["pnpm build", "pnpm install"])
+@pytest.mark.parametrize(
+    "yaml",
+    ["  pnpmfile: evil.cjs\n", "  packages:\n    - 'a'\n", "# c\n\n   catalog:\n     e: ./x\n"],
+)
+def test_indented_pnpm_workspace_root_is_unpinnable(proj: Path, command: str, yaml: str) -> None:
+    _write(proj, "pnpm-workspace.yaml", yaml)
+    assert _unpinnable(command, proj), yaml
+
+
+@pytest.mark.parametrize(
+    "rc",
+    [
+        'preload = ["./p.ts"]\n',
+        "[install]\nregistry = 'x'\n\npreload = ['./p.ts']\n",
+        "preload='a'\n",
+    ],
+)
+def test_bunfig_preload_makes_bun_install_unpinnable(proj: Path, rc: str) -> None:
+    _write(proj, "bunfig.toml", rc)
+    assert _unpinnable("bun install", proj), rc
+    assert _unpinnable("bun add x", proj), rc
+
+
+def test_ancestor_bunfig_preload_makes_bun_install_unpinnable(proj: Path) -> None:
+    _write(proj, "bunfig.toml", 'preload = ["./p.ts"]\n')
+    assert _unpinnable("bun install", _member(proj))
+
+
+def test_bunfig_without_preload_stays_pinnable(proj: Path) -> None:
+    _write(proj, "bunfig.toml", "[install]\nregistry = 'https://r/'\n")
+    assert not _unpinnable("bun install", proj)
+    assert not _plan("bun install", proj).non_durable
+
+
+ABBREVIATIONS = [
+    ("npm uninst x", "npm uninstall x"),
+    ("npm unin x", "npm uninstall x"),
+    ("npm inst x", "npm install x"),
+    ("npm rem x", "npm remove x"),
+    ("npm exe ./e.js", "npm exec ./e.js"),
+    ("npm tes", "npm test"),
+    ("npm star", "npm start"),
+    ("npm ru build", "npm run build"),
+    ("npm run-s build", "npm run-script build"),
+]
+
+
+@pytest.mark.parametrize(("short", "full"), ABBREVIATIONS)
+def test_npm_abbreviations_pin_like_the_full_command(proj: Path, short: str, full: str) -> None:
+    _write(proj, "e.js", "1\n")
+    assert set(_names(short, proj)) == set(_names(full, proj))
+    assert _plan(short, proj).blocks_reuse == _plan(full, proj).blocks_reuse
+
+
+def test_npm_uninstall_abbreviation_with_a_local_positional_is_non_durable(proj: Path) -> None:
+    assert _plan("npm uninst ../x", proj).non_durable
+
+
+@pytest.mark.parametrize("command", ["npm ini", "npm cre x", "npm expl x", "npm ed x"])
+def test_npm_exec_like_abbreviations_are_unpinnable(proj: Path, command: str) -> None:
+    assert _unpinnable(command, proj), command
+
+
+def test_directory_config_target_is_unpinnable(proj: Path) -> None:
+    (proj / "hooks").mkdir()
+    _write(proj, ".npmrc", "script-shell=./hooks\n")
+    assert _unpinnable("npm run build", proj)
+    _write(proj, ".npmrc", "registry=https://r/\n")
+    _write(proj, ".yarnrc.yml", "yarnPath: hooks\n")
+    assert _unpinnable("yarn build", proj)
+    _write(proj, "pnpm-workspace.yaml", "pnpmfile: hooks\n")
+    assert _unpinnable("pnpm build", proj)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["npm install --prefix sub.json", "pnpm install -C sub.json", "yarn install --cwd sub.json"],
+)
+def test_suffix_named_directory_is_the_project_directory(proj: Path, command: str) -> None:
+    _write(proj, "sub.json/package.json", PKG)
+    names = _names(command, proj)
+    assert "sub.json/package.json" in names
+    lockfile = next(
+        n for n in names if n.endswith(("package-lock.json", "pnpm-lock.yaml", "yarn.lock"))
+    )
+    assert lockfile.startswith("sub.json/"), names
+    assert "sub.json/.npmrc" in names or "sub.json/.yarnrc.yml" in names
+
+
+def test_manifest_file_named_with_a_json_suffix_is_still_a_file(proj: Path) -> None:
+    _write(proj, "sub/other.json", PKG)
+    names = _names("npm install --prefix sub/other.json", proj)
+    assert "sub/other.json" in names
+    assert "sub/package-lock.json" in names
+
+
+def test_anchor_at_home_without_git_is_unpinnable(
+    proj: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = proj / "h"
+    _write(home, "package.json", PKG)
+    monkeypatch.setenv("HOME", str(home))
+    assert _unpinnable("npm install", home)
+    assert _unpinnable("npm run build", home)
+
+
+def test_anchor_at_home_with_git_is_pinnable(proj: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = proj / "h"
+    _write(home, "package.json", PKG)
+    (home / ".git").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    names = _names("npm install", home)
+    assert ".npmrc" in names
+    assert "../.npmrc" not in names
+
+
+def test_walk_never_pins_home_or_above(proj: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    member = _member(proj)
+    monkeypatch.setenv("HOME", str(proj / "pkgs"))
+    names = _names("npm install", member)
+    assert "../.npmrc" not in names
+    assert "../../.npmrc" not in names
+    assert ".npmrc" in names

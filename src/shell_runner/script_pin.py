@@ -2561,7 +2561,7 @@ def _pnpm_workspace(text: str) -> _PnpmWorkspace | None:
     if text.startswith("﻿"):
         return None
     pnpmfile: str | None = None
-    packages = local = started = False
+    packages = local = started = seen_key = False
     section = ""
     for raw in text.splitlines():
         body = raw.strip()
@@ -2575,6 +2575,9 @@ def _pnpm_workspace(text: str) -> _PnpmWorkspace | None:
             started = True
             continue
         started = True
+        if not seen_key and raw[0] == " ":
+            return None  # an indented first key sets the document's indent: not scanned
+        seen_key = True
         if body.startswith(("<<", "? ")):
             return None
         if raw[0] != " " and not body.startswith("-"):  # a top-level key
@@ -2599,15 +2602,20 @@ def _pnpm_workspace(text: str) -> _PnpmWorkspace | None:
 
 def _pm_ancestors(anchor: str, home: str) -> list[str] | None:
     """`anchor` and its ancestors up to the first one holding `.git` (a file or directory),
-    stopping before `home` or at the filesystem root; None when none is reached in time."""
+    stopping before `home` (never including it) or at the filesystem root; None when none is
+    reached in time, or when the anchor is `home` or one of its ancestors without a `.git`."""
     out: list[str] = []
     cur = anchor
+    home_root = home.rstrip("/") + "/"
     for _ in range(_PM_MAX_LEVELS):
         if out and cur == home:
-            return out
+            return out  # reached $HOME from below: never pin it or anything above
+        has_git = os.path.lexists(posixpath.join(cur, ".git"))
+        if not out and not has_git and home_root.startswith(cur.rstrip("/") + "/"):
+            return None  # the anchor is $HOME or above it, with no repository root
         out.append(cur)
         parent = posixpath.dirname(cur)
-        if os.path.lexists(posixpath.join(cur, ".git")) or parent == cur:
+        if has_git or parent == cur:
             return out
         cur = parent
     return out if cur == home else None
@@ -2626,9 +2634,26 @@ def _local_spec(spec: object) -> bool:
     return isinstance(spec, str) and spec.strip().lower().startswith(_LOCAL_SPEC_PREFIXES)
 
 
+_REMOTE_SPEC_RE = re.compile(
+    r"^(?:[a-z][a-z0-9+.-]*://|(?:https?|git|ssh|github|gitlab|bitbucket|gist|git\+[a-z]+):)", re.I
+)
+
+
+def _remote_spec(spec: str) -> bool:
+    """A URL or git spec (scheme, `#ref`, `.git`): its payload is fetched, not pinned."""
+    return _REMOTE_SPEC_RE.match(spec) is not None or "#" in spec or spec.lower().endswith(".git")
+
+
+def _github_shorthand(arg: str) -> bool:
+    """`user/repo` or `name@user/repo`: npm fetches it from GitHub (`@scope/x` and an
+    `alias@npm:@scope/x` spec carry a scope or a scheme, so they do not match)."""
+    return "/" in arg and ":" not in arg and not arg.startswith("@")
+
+
 def _local_positional(arg: str) -> bool:
-    """Whether an install argument names local code: a path, file:/link: spec (also behind a
-    `name@` alias), `.`, or a tarball."""
+    """Whether an install argument names code that is not bound by a pin: a local path,
+    file:/link: spec (also behind a `name@` alias), `.`, a tarball, or a remote URL / git /
+    GitHub spec."""
     arg = arg.strip()
     at = arg.find("@", 1)
     spec = arg[at + 1 :] if at > 0 else arg
@@ -2637,7 +2662,85 @@ def _local_positional(arg: str) -> bool:
         or _local_spec(spec)
         or spec in (".", "..")
         or spec.lower().endswith(_LOCAL_ARCHIVE_SUFFIXES)
+        or _remote_spec(arg)
+        or _remote_spec(spec)
+        or _github_shorthand(arg)
     )
+
+
+_LOCKFILE_LOCAL_RE = re.compile(
+    r"(?<![\w.-])(?:file|link|portal|patch|git\+file):|\btype:\s*directory\b|\bdirectory:",
+    re.I,
+)
+_LOCKFILE_SPEC_KEYS = frozenset({"resolved", "version"})
+
+
+def _walk_lockfile(node: object, in_deps: bool) -> bool:
+    """Whether a parsed package-lock/shrinkwrap names local code: a `file:`/`link:` resolved or
+    version, a `link: true` entry, or a local spec in a dependency-like position."""
+    if isinstance(node, dict):
+        if node.get("link") is True:
+            return True
+        return any(
+            (name in _LOCKFILE_SPEC_KEYS and _local_spec(child))
+            or _walk_lockfile(child, in_deps or name in _PKG_DEP_KEYS)
+            for name, child in node.items()
+        )
+    if isinstance(node, list):
+        return any(_walk_lockfile(child, in_deps) for child in node)
+    return in_deps and _local_spec(node)
+
+
+def _lockfile_local(name: str, data: bytes) -> bool | None:
+    """Whether a lockfile resolves a dependency to local code the package.json does not name;
+    None when it cannot be read (a JSON lockfile that does not parse)."""
+    if not data.strip():
+        return False
+    if name.endswith(".json"):
+        try:
+            return _walk_lockfile(json.loads(data), False)
+        except (ValueError, RecursionError):
+            return None
+    return _LOCKFILE_LOCAL_RE.search(data.decode("utf-8", "replace")) is not None
+
+
+def _is_global_install(args: list[str]) -> bool:
+    """Whether `-g`/`--global`/`--location=global` (also inside a short cluster such as `-gD`)
+    is among the options; the payload then goes to the global prefix, which no pin covers."""
+    for i, a in enumerate(args):
+        name, eq, val = a.partition("=")
+        if name in ("--global", "-g"):
+            return not (eq and val == "false")
+        if name == "--location":
+            nxt = val if eq else (args[i + 1] if i + 1 < len(args) else "")
+            if nxt == "global":
+                return True
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 2 and "g" in a[1:]:
+            return True
+    return False
+
+
+_NPM_ABBREV_RUN = _NPM_RUN | {"run-script"}
+_NPM_ABBREV_EXEC = frozenset({"exec"})
+_NPM_ABBREV_NAMES = _NPM_INSTALL | _NPM_ABBREV_RUN | _PM_EXEC_LIKE["npm"] | _NPM_ABBREV_EXEC
+
+
+def _npm_command(sub: str) -> str | None:
+    """npm accepts any unique prefix of a command name (`uninst`, `exe`, `tes`). The exact name
+    for a known one, else the canonical command the prefix may mean; None when it may be an
+    exec-like command (unpinnable). A prefix of install-family names is read as an install."""
+    if sub in _NPM_ABBREV_NAMES or not sub or sub.startswith("-"):
+        return sub
+    hits = {n for n in _NPM_ABBREV_NAMES if n.startswith(sub)}
+    if not hits:
+        return sub
+    if hits & _PM_EXEC_LIKE["npm"] or (hits & _NPM_ABBREV_EXEC and hits - _NPM_ABBREV_EXEC):
+        return None
+    if hits & _NPM_INSTALL:
+        return "install"
+    if hits & _NPM_ABBREV_EXEC:
+        return "exec"
+    return "run" if hits & {"run", "run-script"} else min(hits)
 
 
 def _walk_local_specs(node: object, label: str, in_deps: bool, out: list[str]) -> None:
@@ -3100,6 +3203,8 @@ class _Analyzer:
         self.sourced = False
         self.bare_head = False
         self.cur_head = ""  # the command word of the interpreter being analyzed
+        # package directories whose lifecycle processes run in them (relative config paths)
+        self.pm_package_dirs: list[str] = []
 
     # -- helpers --
     def unpin(self, reason: str) -> None:
@@ -4104,10 +4209,17 @@ class _Analyzer:
         for v in values:
             if not _literal(v):
                 self.unpin("manifest/project directory is not a literal path")
-            elif v.endswith((".toml", ".json")):
+            elif v.endswith((".toml", ".json")) and not self.names_directory(v):
                 self.add_file(v, script=False)
             else:
                 self._ref(v, "search", names)
+
+    def names_directory(self, value: str) -> bool:
+        """Whether a literal option value (a directory whose name may end in .json/.toml)
+        is a directory under the cwd or any cd base."""
+        return any(
+            _is_directory(p) for p in _ref_paths(ScriptRef(value, tuple(self.bases)), self.cwd)
+        )
 
     def runner(self, tool: str, args: list[str], depth: int) -> None:
         if tool == "pixi":
@@ -4227,6 +4339,14 @@ class _Analyzer:
             sub = "install"  # a bare `yarn` / `pnpm` installs
         if sub is None:
             return
+        if tool == "npm":
+            full = _npm_command(sub)
+            if full is None:
+                self.unpin(
+                    f"npm {sub} may abbreviate a command that runs code that cannot be pinned"
+                )
+                return
+            sub = full
         if (
             checked
             and sub in _PM_RUN_BIN
@@ -4287,6 +4407,10 @@ class _Analyzer:
         if any(n in every and not (eq and v == "false") for n, eq, v in flags):
             self.unpin(f"{tool} {sub} runs in every workspace package")
             return
+        if _is_global_install(head):
+            self.non_durable(
+                f"{tool} {sub} -g/--global installs into the global prefix, not the project"
+            )
         value = _NPM_VALUE if tool == "npm" else _PM_VALUE
         dirs = [v for _, v in _scan_flag_values(args, _PM_DIR_FLAGS, value, whole=True)]
         select = {"npm": frozenset({"-w", "--workspace"}), "pnpm": _PNPM_SELECT}.get(tool)
@@ -4329,9 +4453,8 @@ class _Analyzer:
             if dirs:
                 for d in dirs:
                     target = os.path.realpath(os.path.join(real, os.path.expanduser(d)))
-                    out.append(
-                        posixpath.dirname(target) if d.endswith((".toml", ".json")) else target
-                    )
+                    is_file = d.endswith((".toml", ".json")) and not _is_directory(target)
+                    out.append(posixpath.dirname(target) if is_file else target)
             else:
                 out.append(self.package_root(real))
             out.extend(os.path.realpath(os.path.join(real, m)) for m in members)
@@ -4361,6 +4484,7 @@ class _Analyzer:
         plain = (*_PM_CONFIG_FILES.get(tool, ()), *(_PM_LOCKFILES[tool] if install else ()))
         if tool == "bun" and not install:
             return
+        self.pm_package_dirs = self.pm_anchors(dirs, members)
         for level in self.pm_levels(dirs, members):
             for name in plain:
                 self.emit(ScriptRef(posixpath.join(level, name), (), required=False, script=False))
@@ -4369,6 +4493,7 @@ class _Analyzer:
             self.pm_config_targets(tool, level, install=install)
             if install:
                 self.pm_local_deps(level)
+                self.pm_lockfile_local(tool, level)
 
     def pm_levels(self, dirs: list[str], members: list[str]) -> list[str]:
         """Every anchor with its ancestors up to the repository root (the first directory
@@ -4386,17 +4511,23 @@ class _Analyzer:
 
     def pm_script(self, path: str) -> None:
         """Pin a file the package manager executes: a script once it exists, so a rule over a
-        project without it stays reusable but is blocked as soon as it appears (MISSING -> file)."""
+        project without it stays reusable but is blocked as soon as it appears (MISSING -> file).
+        A directory is loaded as a module through an entry point that is not modelled."""
+        if _is_directory(path):
+            self.unpin(f"{path} is a directory the package manager would load as a module")
+            return
         self.emit(ScriptRef(path, (), required=False, script=_is_regular(path)))
 
     def pm_config_targets(self, tool: str, level: str, *, install: bool) -> None:
         """Pin the files a project config file makes the package manager execute."""
         for name in _PM_CONFIG_FILES.get(tool, ()):
-            if name == "bunfig.toml":
-                continue
             data = _read_capped(posixpath.join(level, name))
             if data is None:
                 self.unpin(f"{name} is too large to scan for the files it executes")
+                continue
+            if name == "bunfig.toml":
+                if _BUNFIG_PRELOAD_RE.search(data.decode("utf-8", "replace")):
+                    self.unpin("bunfig.toml preloads files that cannot be pinned (#127)")
                 continue
             try:
                 text = data.decode("utf-8")
@@ -4411,12 +4542,21 @@ class _Analyzer:
                 self.yarnrc_targets(level, name, text)
 
     def pin_target(self, level: str, name: str, target: str) -> None:
-        """Pin a file named by the config file `name` as a script (MISSING while absent)."""
+        """Pin a file named by the config file `name` as a script (MISSING while absent).
+
+        A relative path is pinned against the config file's directory and against every package
+        directory the lifecycle process may run in (an ancestor config is read from a member),
+        since which one the tool resolves it against depends on the key."""
         path = _config_target(level, target) if _literal(target) else None
         if path is None:
             self.unpin(f"{name} names {target!r}, which is not a literal path")
-        else:
-            self.pm_script(path)
+            return
+        self.pm_script(path)
+        if os.path.isabs(os.path.expanduser(target)):
+            return
+        for package_dir in self.pm_package_dirs:
+            if package_dir != level and (other := _config_target(package_dir, target)):
+                self.pm_script(other)
 
     def yarnrc_targets(self, level: str, name: str, text: str) -> None:
         targets = _yarnrc_paths(text) if name == ".yarnrc.yml" else _yarn1_paths(text)
@@ -4477,6 +4617,21 @@ class _Analyzer:
             )
         if install and ws.local_catalog:
             self.non_durable("pnpm-workspace.yaml catalog names a local path: an install runs it")
+
+    def pm_lockfile_local(self, tool: str, level: str) -> None:
+        """A lockfile that resolves a dependency to a local path or link builds code the
+        package.json does not name: approve once. An unreadable or oversize one is the same
+        (JSON lockfiles that do not parse), or unpinnable (too large to scan)."""
+        for name in _PM_LOCKFILES[tool]:
+            data = _read_capped(posixpath.join(level, name))
+            if data is None:
+                self.unpin(f"{name} is too large to scan for local dependencies")
+                continue
+            found = _lockfile_local(name, data)
+            if found is None:
+                self.non_durable(f"{name} cannot be parsed, so its resolved sources are unknown")
+            elif found:
+                self.non_durable(f"{name} resolves a dependency to local code: an install runs it")
 
     def pm_local_deps(self, level: str) -> None:
         """An install builds file:/link: dependencies from local code, and a workspace root
