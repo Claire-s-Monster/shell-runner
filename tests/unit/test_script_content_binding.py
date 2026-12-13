@@ -824,10 +824,15 @@ def test_uv_npm_yarn_pin_their_manifests(tmp_path: Path) -> None:
         str(script.resolve()),
     }
     package = _write(tmp_path, "pkg/package.json", "{}")
-    assert _pin("npm run build", tmp_path / "pkg").sha256 == _sha(package)
-    assert _pin("npm test", tmp_path / "pkg").sha256 == _sha(package)
-    assert _pin("yarn build", tmp_path / "pkg").sha256 == _sha(package)
-    assert _pin("npm --prefix pkg run build", tmp_path).sha256 == _sha(package)
+    # #116: the project config companions (.npmrc, .yarnrc.yml, ...) are pinned as missing too,
+    # so the pin is a digest over the path map rather than the manifest hash alone
+    for command, cwd in (
+        ("npm run build", tmp_path / "pkg"),
+        ("npm test", tmp_path / "pkg"),
+        ("yarn build", tmp_path / "pkg"),
+        ("npm --prefix pkg run build", tmp_path),
+    ):
+        assert _pin(command, cwd).paths[str(package.resolve())] == _sha(package), command
     assert classify("npm --prefix $P run b", str(tmp_path), AGENT).script_unpinnable
 
 
@@ -948,7 +953,8 @@ def test_directory_changing_wrappers_fail_closed(tmp_path: Path, command: str) -
 )
 def test_package_manager_exec_forms_are_pinned(tmp_path: Path, command: str) -> None:
     script = _write(tmp_path, "x.sh")
-    assert _pin(command, tmp_path).sha256 == _sha(script)
+    # `yarn run` also pins the project config companions (#116), so check the script's own entry
+    assert _pin(command, tmp_path).paths[str(script.resolve())] == _sha(script)
     assert classify(command, str(tmp_path), AGENT).non_promotable is True
 
 
