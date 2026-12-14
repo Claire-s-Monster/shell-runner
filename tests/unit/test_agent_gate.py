@@ -350,7 +350,21 @@ BAD_DETECTED = {
     "detected_at_int": '[repos."o/r"]\ndetected_at = 5\n',
     "bad_slug": '[repos."noslash"]\ndetected_at = "t"\n',
     "repos_not_table": 'repos = "x"\n',
+    "version_only_no_repos": "version = 1\n",
 }
+
+
+def test_detected_empty_repos_table_is_valid(gate: Path) -> None:
+    _write(gate / "detected.toml", "version = 1\n[repos]\n")
+    state = agent_gate.current_state()
+    assert state.detected_error is None
+    assert state.detected == frozenset()
+
+
+def test_evaluate_denies_push_when_detected_corrupt_cold_start(gate: Path, tmp_path: Path) -> None:
+    _write(gate / "detected.toml", '[repos."o/')
+    cls = _cls("git push origin feat", tmp_path)
+    _assert_gate(cls, agent_gate.CATEGORY_CONFIG)
 
 
 @pytest.mark.parametrize("text", BAD_DETECTED.values(), ids=BAD_DETECTED.keys())

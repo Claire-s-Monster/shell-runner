@@ -225,7 +225,9 @@ def _parse_detected(path: Path) -> frozenset[str] | None:
     _check_keys(data, _DETECTED_TOP_KEYS, "top level")
     if "version" in data:  # absent only in older files that hold just [repos]
         _check_version(data)
-    repos = data.get("repos", {})
+    if "repos" not in data:  # a file without [repos] would silently drop every detected repo
+        raise PolicyError("missing required table [repos]")
+    repos = data["repos"]
     if not isinstance(repos, dict):
         raise PolicyError("[repos] must be a table")
     slugs: set[str] = set()
@@ -1675,6 +1677,12 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None
             CATEGORY_CONFIG,
             f"agent gate policy is invalid, so every push is refused ({ctx.any_push}); "
             f"{state.policy_error}",
+        )
+    if state.detected_error is not None and ctx.any_push:
+        return GateVerdict(
+            CATEGORY_CONFIG,
+            f"agent gate detected repos are unknown, so every push is refused ({ctx.any_push}); "
+            f"{state.detected_error}",
         )
     return None
 
