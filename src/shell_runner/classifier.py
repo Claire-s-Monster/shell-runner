@@ -467,7 +467,8 @@ def classify(
     env: dict[str, str] | None = None,
 ) -> ClassificationResult:
     """Classify a command: catalog rules first, the agent gate (agent_gate.py: T0 on
-    gate-dir writes and pushes to development/main), then user rules files (rules.py).
+    gate-dir writes, pushes to development/main and history-writing git verbs in
+    deny-protected repos), then user rules files (rules.py).
 
     A rules-file deny (config deny pattern, deny-mode protected write, or a
     rules config error -- fail closed) forces DENY unless the catalog already

@@ -18,6 +18,12 @@ refuses, on every repo:
 * agent_gate_config_error: policy.toml is invalid, so every push is refused; or the gate
   itself raised, so the command is refused.
 
+PR3 adds agent_gate_protected_commit: a git command that writes history / the index
+(commit, merge, rebase, reset, checkout, ...) in a repo that has a mode = "deny"
+[[protected]] entry, in a repo whose slug cannot be determined while a deny rule exists,
+and in every repo while policy.toml is invalid. The slug is read in-process (resolve_slugs:
+no subprocess, no network).
+
 FAIL CLOSED: evaluate() never raises and never passes on an error. Like rules.py this is
 best-effort shell parsing (an accident guardrail, not a sandbox); see README "Agent gate".
 
@@ -25,6 +31,8 @@ Public API:
     gate_dir() -> Path
     current_state() -> GateState
     evaluate(command, cwd, env=None) -> GateVerdict | None
+    deny_repos(policy) -> frozenset[str]
+    resolve_slugs(git_dir) -> frozenset[str] | None
 """
 
 from __future__ import annotations
@@ -59,6 +67,7 @@ DETECTED_FILE = "detected.toml"
 CATEGORY_WRITE = "agent_gate_write"
 CATEGORY_PUSH = "agent_gate_push"
 CATEGORY_CONFIG = "agent_gate_config_error"
+CATEGORY_PROTECTED_COMMIT = "agent_gate_protected_commit"
 
 PROTECTED_BRANCHES = frozenset({"main", "development"})
 
@@ -357,6 +366,13 @@ class _Ctx:
     gate_name: str
     findings: dict[str, str] = field(default_factory=dict)
     any_push: str | None = None
+    deny_repos: frozenset[str] = frozenset()  # repos with a mode = "deny" [[protected]] entry
+    policy_error: str | None = None  # policy.toml is invalid
+
+    @property
+    def commit_gated(self) -> bool:
+        """Protected git verbs can be refused: a deny rule exists or the policy is invalid."""
+        return bool(self.deny_repos) or self.policy_error is not None
 
     def hit(self, category: str, reason: str) -> None:
         self.findings.setdefault(category, reason)
@@ -590,6 +606,7 @@ _PUSH_CFG_RE = re.compile(r"^(?:push\.default|remote\..+\.(?:push|mirror))=", re
 class _GitInvocation:
     c_dirs: list[str] = field(default_factory=list)
     git_dir: str | None = None
+    work_tree: str | None = None
     configs: list[str] = field(default_factory=list)
     config_envs: list[str] = field(default_factory=list)  # --config-env name=ENVVAR
     sub: str | None = None
@@ -605,6 +622,8 @@ def _record_git_opt(inv: _GitInvocation, name: str, value: str) -> None:
         inv.config_envs.append(value)
     elif name == "--git-dir":
         inv.git_dir = value
+    elif name == "--work-tree":
+        inv.work_tree = value
 
 
 def _parse_git(args: list[str]) -> _GitInvocation:
@@ -1073,43 +1092,219 @@ def _alias_bodies(
     return [b for cfg in cfgs for b in cfg.get_all(f"alias.{name}")]
 
 
+@dataclass(frozen=True)
+class _AliasResult:
+    reason: str | None = None  # a shell alias, a push, or an alias that cannot be read
+    verb: str | None = None  # the protected verb the alias resolves to
+
+
+def _alias_body_reason(sub: str, name: str, text: str) -> str | None:
+    if text.startswith("!"):
+        return f"git {sub}: alias.{name} is a shell alias ({text!r})"
+    if _PUSH_HINT_RE.search(text):
+        return f"git {sub}: alias.{name} = {text!r} runs push"
+    return None
+
+
 def _alias_reason(
     inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
-) -> str | None:
-    """A non-builtin subcommand that is (through aliases) a shell alias or a push."""
+) -> _AliasResult:
+    """A non-builtin subcommand that is (through aliases) a shell alias or a push, or that
+    resolves to a protected verb (commit, merge, ...)."""
     sub = (inv.sub or "").lower()
     if sub in _GIT_BUILTINS:
-        return None
+        return _AliasResult()
     override = _config_override(inv, genv)
     if override and not _command_line_aliases(inv.configs).get(sub):
         # per-invocation config (env / --config-env) may define the alias: not readable here
-        return f"git {sub}: not a builtin, and {override} may define its alias"
+        return _AliasResult(f"git {sub}: not a builtin, and {override} may define its alias")
     git_dir = inv.git_dir if inv.git_dir is not None else genv.get("GIT_DIR")
     git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
     if git_dirs is None:
-        return f"git {sub}: not a builtin, and the repo holding its aliases is not known"
+        return _AliasResult(
+            f"git {sub}: not a builtin, and the repo holding its aliases is not known"
+        )
     try:
         cfgs = [git_config.load(gd, follow_includes=True) for gd in git_dirs or [None]]
     except git_config.GitConfigError as exc:
-        return f"git {sub}: not a builtin, and git config cannot be read ({exc})"
+        return _AliasResult(f"git {sub}: not a builtin, and git config cannot be read ({exc})")
     cmdline = _command_line_aliases(inv.configs)
     todo: list[str] = [sub]
     seen: set[str] = set()
+    verb: str | None = None
     while todo and len(seen) < _MAX_ALIAS_DEPTH:
         name = todo.pop()
         seen.add(name)
         for body in _alias_bodies(name, cmdline, cfgs):
             text = body.strip()
-            if text.startswith("!"):
-                return f"git {sub}: alias.{name} is a shell alias ({text!r})"
-            if _PUSH_HINT_RE.search(text):
-                return f"git {sub}: alias.{name} = {text!r} runs push"
-            first = _parse_git(text.split()).sub
-            if first and first.lower() not in _GIT_BUILTINS and first.lower() not in seen:
-                todo.append(first.lower())
+            reason = _alias_body_reason(sub, name, text)
+            if reason:
+                return _AliasResult(reason, verb)
+            parsed = _parse_git(text.split())
+            verb = verb or _protected_verb(parsed.sub, parsed.args)
+            first = (parsed.sub or "").lower()
+            if first and first not in _GIT_BUILTINS and first not in seen:
+                todo.append(first)
     if todo:
-        return f"git {sub}: alias chain too deep to follow"
+        return _AliasResult(f"git {sub}: alias chain too deep to follow", verb)
+    return _AliasResult(None, verb)
+
+
+# --- protected git verbs (agent-gate PR3) -------------------------------------
+
+_COMMIT_HINT = "use mcp-git git_merge/git_rebase (reviewed-tip exemption)"
+# git verbs that write history / the index / the work tree, in every form
+_PROTECTED_VERBS = frozenset(
+    {
+        "commit", "merge", "rebase", "cherry-pick", "am", "apply", "reset", "checkout",
+        "switch", "restore", "update-ref", "symbolic-ref", "revert", "pull", "commit-tree",
+        "read-tree", "update-index", "fast-import",
+    }
+)  # fmt: skip
+_PROTECTED_SUB_VERBS = {"stash": frozenset({"pop", "apply"}), "worktree": frozenset({"add"})}
+_PROTECTED_VERB_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(_PROTECTED_VERBS)) + r"|stash\s+(?:pop|apply)|worktree\s+add)\b"
+)
+# the GitHub remote URL forms mcp-git recognises (mcp_server_git.identity.resolve)
+_GITHUB_URL_RE = re.compile(
+    r"^(?:https?://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|git@)"
+    r"github\.com(?::\d+(?=/))?[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_URL_REWRITE_SUFFIXES = (".insteadof", ".pushinsteadof")
+_CMDLINE_CONFIG_PREFIXES = ("url.", "remote.", "include.", "includeif.")
+
+
+def deny_repos(policy: Policy) -> frozenset[str]:
+    """Slugs of the repos with a mode = "deny" [[protected]] entry (flag entries, [gated]
+    and detected.toml do not count)."""
+    return frozenset(p.repo for p in policy.protected if p.mode == "deny")
+
+
+def _slug_from_url(url: str) -> str | None:
+    match = _GITHUB_URL_RE.match(url.strip())
+    return normalize_slug(f"{match.group(1)}/{match.group(2)}") if match else None
+
+
+def _remote_slugs(cfg: git_config.GitConfig) -> frozenset[str]:
+    """GitHub slugs of every remote.<name>.url / .pushurl value (others are skipped)."""
+    slugs = {
+        _slug_from_url(value)
+        for key, value in cfg.entries
+        if key.startswith("remote.") and key.rpartition(".")[2] in ("url", "pushurl")
+    }
+    return frozenset(s for s in slugs if s is not None)
+
+
+def _rewrites_urls(cfg: git_config.GitConfig) -> bool:
+    return any(k.startswith("url.") and k.endswith(_URL_REWRITE_SUFFIXES) for k, _ in cfg.entries)
+
+
+def resolve_slugs(git_dir: Path | None) -> frozenset[str] | None:
+    """The "owner/repo" GitHub slugs of every remote url / pushurl of the repo with git dir
+    `git_dir`, pooled (mcp-git parity), read in-process from its (and the global) git
+    config: no subprocess, no network, no local refs. Non-GitHub urls are skipped.
+
+    None means UNKNOWN: no git dir, a bare repo, any url.<base>.insteadOf / pushInsteadOf,
+    any include / includeIf, a config that cannot be read, or no remote url that parses
+    as a GitHub URL (an empty pool)."""
+    if git_dir is None:
+        return None
+    try:
+        cfg = git_config.load(git_dir, follow_includes=False)
+    except git_config.GitConfigError:
+        return None
+    bare = cfg.get("core.bare")
+    if cfg.includes or _rewrites_urls(cfg) or (bare is not None and git_config.is_true(bare)):
+        return None
+    return _remote_slugs(cfg) or None
+
+
+def _protected_verb(sub: str | None, args: list[str]) -> str | None:
+    """The protected verb a git subcommand (with its arguments) is, e.g. "commit",
+    "stash pop"; None for read-only and non-history verbs."""
+    name = (sub or "").lower()
+    if name in _PROTECTED_VERBS:
+        return name
+    first = args[0].lower() if args else ""
+    if first in _PROTECTED_SUB_VERBS.get(name, ()):
+        return f"{name} {first}"
     return None
+
+
+def _cmdline_config_unknown(inv: _GitInvocation, genv: _GitEnv) -> bool:
+    """Per-invocation config that can change where a remote points (or add includes)."""
+    if inv.config_envs:
+        return True
+    for key in (
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+    ):
+        if genv.get(key) is not None:
+            return True
+    return any(c.lower().startswith(_CMDLINE_CONFIG_PREFIXES) for c in inv.configs)
+
+
+def _protected_git_dirs(
+    inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
+) -> list[Path | None] | None:
+    """The git dir of every repo the command may write (None inside: no repo found; None
+    overall: not statically known). An explicit git dir wins; otherwise a --work-tree /
+    GIT_WORK_TREE adds the repo holding it to the one found from the directory."""
+    git_dir = inv.git_dir if inv.git_dir is not None else (genv.get("GIT_DIR") or None)
+    git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
+    if git_dirs is None or git_dir is not None:
+        return git_dirs
+    work_tree = inv.work_tree if inv.work_tree is not None else (genv.get("GIT_WORK_TREE") or None)
+    if work_tree is None:
+        return git_dirs
+    if _is_dynamic(work_tree):
+        return None
+    extra: list[Path | None] = []
+    for d in dirs or []:
+        repo = d
+        for c in inv.c_dirs:
+            repo = os.path.join(repo, _expand_one(c, ctx))
+        extra.append(_git_dir_for_work_dir(os.path.join(repo, _expand_one(work_tree, ctx))))
+    return [*git_dirs, *extra]
+
+
+def _commit_reason(
+    verb: str, inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
+) -> str | None:
+    """Why the protected `verb` is refused here (None: allowed)."""
+    if ctx.policy_error is not None:
+        return (
+            f"git {verb} refused: agent gate policy is invalid ({ctx.policy_error}); {_COMMIT_HINT}"
+        )
+    if not ctx.deny_repos:
+        return None
+    git_dirs = _protected_git_dirs(inv, genv, dirs, ctx)
+    if not git_dirs or _cmdline_config_unknown(inv, genv):
+        pools: list[frozenset[str] | None] = [None]
+    else:
+        pools = [resolve_slugs(gd) for gd in git_dirs]
+    for pool in pools:
+        if pool is None:
+            return f"git {verb} with unknown repo while deny rules exist; {_COMMIT_HINT}"
+        hit = sorted(pool & ctx.deny_repos)
+        if hit:
+            return f"git {verb} in protected repo {hit[0]}; {_COMMIT_HINT}"
+    return None
+
+
+def _check_non_push(inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx) -> None:
+    alias = _alias_reason(inv, genv, dirs, ctx)
+    if alias.reason:
+        ctx.any_push = ctx.any_push or f"git {inv.sub} (alias)"
+        ctx.hit(CATEGORY_PUSH, alias.reason)
+    verb = _protected_verb(inv.sub, inv.args) or alias.verb
+    if verb:
+        why = _commit_reason(verb, inv, genv, dirs, ctx)
+        if why:
+            ctx.hit(CATEGORY_PROTECTED_COMMIT, why)
 
 
 def _clean(word: str) -> str:
@@ -1141,10 +1336,7 @@ def _check_git(
     prefix = {m.group(1): m.group(2) for w in words[:gi] if (m := _ASSIGN_RE.match(w))}
     genv = _GitEnv(prefix, session, ctx.env)
     if inv.sub != "push":
-        alias = _alias_reason(inv, genv, dirs, ctx)
-        if alias:
-            ctx.any_push = ctx.any_push or f"git {inv.sub} (alias)"
-            ctx.hit(CATEGORY_PUSH, alias)
+        _check_non_push(inv, genv, dirs, ctx)
         return
     ctx.any_push = ctx.any_push or "git push"
     if any(w.rsplit("/", 1)[-1] in ("xargs", "parallel") for w in words[:gi]):
@@ -1504,6 +1696,11 @@ def _hints_push(text: str) -> bool:
     return bool(_GIT_HINT_RE.search(text) and _PUSH_HINT_RE.search(text))
 
 
+def _hints_protected(text: str, ctx: _Ctx) -> bool:
+    """`text` may run a protected git verb and the gate would refuse one."""
+    return bool(ctx.commit_gated and _GIT_HINT_RE.search(text) and _PROTECTED_VERB_RE.search(text))
+
+
 def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
     """Fallback for text that cannot be analysed: any sign of a gate write or push denies."""
     if ctx.mentions(command):
@@ -1511,6 +1708,11 @@ def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
     if _hints_push(command):
         ctx.any_push = ctx.any_push or "git push (unparsed)"
         ctx.hit(CATEGORY_PUSH, f"command {why} and may run git push")
+    if _hints_protected(command, ctx):
+        ctx.hit(
+            CATEGORY_PROTECTED_COMMIT,
+            f"command {why} and may run a git commit/merge/rebase; {_COMMIT_HINT}",
+        )
     if _API_REFS_RE.search(command) and _PROTECTED_REF_RE.search(command):
         ctx.any_push = ctx.any_push or "GitHub API ref write (unparsed)"
         ctx.hit(CATEGORY_PUSH, f"command {why} and may write a main/development ref")
@@ -1564,7 +1766,11 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
     for w in words:
         if any(m in w for m in _SUBST_MARKERS):
             texts += _find_substitutions(w, quotes=False)[0]
-        elif runs_words and any(c.isspace() for c in w) and _hints_push(w):
+        elif (
+            runs_words
+            and any(c.isspace() for c in w)
+            and (_hints_push(w) or _hints_protected(w, ctx))
+        ):
             texts.append(w)
     return list(dict.fromkeys(texts))
 
@@ -1663,13 +1869,22 @@ def _hidden_scan(command: str, visible: str, ctx: _Ctx) -> None:
     if _hints_push(command) and not _PUSH_HINT_RE.search(visible):
         ctx.any_push = ctx.any_push or "git push (hidden)"
         ctx.hit(CATEGORY_PUSH, "git push in a heredoc or other text that is not analysed")
+    if _hints_protected(command, ctx) and not _PROTECTED_VERB_RE.search(visible):
+        ctx.hit(
+            CATEGORY_PROTECTED_COMMIT,
+            "git commit/merge/rebase in a heredoc or other text that is not analysed; "
+            + _COMMIT_HINT,
+        )
 
 
 def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None:
     state = current_state()
     ctx = _make_ctx(cwd, env, Path(state.gate_dir))
+    if state.policy is not None:
+        ctx.deny_repos = deny_repos(state.policy)
+    ctx.policy_error = state.policy_error
     _scan_command(command, [ctx.cwd], ctx, 0)
-    for category in (CATEGORY_WRITE, CATEGORY_PUSH):
+    for category in (CATEGORY_WRITE, CATEGORY_PUSH, CATEGORY_PROTECTED_COMMIT):
         if category in ctx.findings:
             return GateVerdict(category, ctx.findings[category])
     if state.policy_error is not None and ctx.any_push:
