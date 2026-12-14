@@ -564,6 +564,50 @@ def test_uv_pip_install_of_registry_specs_is_durable(pyenv: Path, command: str) 
     assert _durable(command, pyenv), (command, _plan(command, pyenv))
 
 
+WILDCARD_SPECS = [
+    "pkg==1.2.*",
+    "pkg!=1.*",
+    "'pkg==1.2.*'",
+    '"pkg==1.2.*"',
+    "pkg[extra]==1.*",
+    "'pkg[extra, more]==1.2.*'",
+    "'pkg>=1,!=1.5.*'",
+    "'pkg==1!2.*'",
+]
+BAD_WILDCARD_SPECS = [
+    "pkg*",
+    "'pkg>=1.*'",
+    "'*'",
+    "'pkg==*'",
+    "'pkg===1.*'",
+    "'pkg==1.*.3'",
+    "'p*kg==1'",
+]
+
+
+@pytest.mark.parametrize("installer", ["uv pip install", "pip install", "python -m pip install"])
+@pytest.mark.parametrize("spec", WILDCARD_SPECS)
+def test_pep440_wildcard_version_is_a_registry_spec(pyenv: Path, installer: str, spec: str) -> None:
+    command = f"{installer} {spec}"
+    baseline = f"{installer} pkg==1.2"
+    plan, base = _plan(command, pyenv), _plan(baseline, pyenv)
+    assert not plan.unpinnable, (command, plan)
+    assert bool(plan.non_durable) == bool(base.non_durable), command
+    pin = script_pin.compute_pin(command, str(pyenv))
+    base_pin = script_pin.compute_pin(baseline, str(pyenv))
+    assert (pin is None) == (base_pin is None), command
+    if pin is not None and base_pin is not None:
+        assert pin.paths == base_pin.paths, command
+
+
+@pytest.mark.parametrize("installer", ["uv pip install", "pip install"])
+@pytest.mark.parametrize("spec", BAD_WILDCARD_SPECS)
+def test_wildcard_outside_a_version_part_is_still_unpinnable(
+    pyenv: Path, installer: str, spec: str
+) -> None:
+    assert _unpinnable(f"{installer} {spec}", pyenv), (installer, spec)
+
+
 def test_uv_pip_install_pins_uv_toml(pyenv: Path) -> None:
     assert _names("uv pip install requests", pyenv)["uv.toml"] == script_pin.MISSING
 

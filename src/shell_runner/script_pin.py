@@ -2522,6 +2522,9 @@ _REQ_MAX_FILES = 32  # requirements files followed per command
 _PY_ARCHIVE_SUFFIXES = (".whl", ".tar.gz", ".tgz", ".zip", ".tar", ".tar.bz2", ".tar.xz", ".egg")
 _PY_SCHEME_RE = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
 _PY_EXTRAS_RE = re.compile(r"\[[\w,.\- ]*\]")
+# PEP 440 prefix matching: `==1.2.*` / `!=1.*` (a trailing `.*` after a release, only for `==`
+# and `!=`; not `===`, `>=`, a bare `*` or `==*`).
+_PY_WILDCARD_RE = re.compile(r"((?<![=!<>~])[=!]=\s*[\w!+\-]+(?:\.[\w!+\-]+)*)\.\*(?=[\s,;)]|$)")
 _PY_LOCAL_TOOL_KEYS = frozenset({"path", "directory", "editable", "git", "url", "workspace"})
 _UV_INDEX_KEYS = frozenset({"index-url", "extra-index-url", "default-index", "url", "index"})
 _LOCK_LOCAL_SOURCES = frozenset({"path", "directory", "editable", "virtual"})
@@ -2545,7 +2548,7 @@ def _py_spec_local(spec: str) -> bool:
 
 def _spec_literal(spec: str) -> bool:
     """Like `_literal`, but a requirement may carry `[extras]` and a URL its `?query`."""
-    plain = _PY_EXTRAS_RE.sub("", spec)
+    plain = _PY_WILDCARD_RE.sub(r"\1", _PY_EXTRAS_RE.sub("", spec))
     if "?" in plain and "://" not in plain:
         return False
     return _literal(plain.replace("?", ""))
