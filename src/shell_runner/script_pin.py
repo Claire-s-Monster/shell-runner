@@ -80,6 +80,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -2337,12 +2338,438 @@ _NPM_RUN = frozenset(
 )
 _PM_VALUE = _NODE_PM_VALUES["yarn"] | _NODE_PM_VALUES["pnpm"] | {"--prefix"}
 _PM_NON_RUN = frozenset(
-    {"install", "i", "add", "remove", "rm", "init", "config", "cache", "info", "why", "list"}
-    | {"ls", "upgrade", "up", "link", "unlink", "pack", "publish", "version", "versions"}
+    {"remove", "rm", "init", "config", "cache", "info", "why", "list", "ls", "unlink", "versions"}
     | {"outdated", "audit", "global", "workspaces", "login", "logout", "owner", "team", "tag"}
-    | {"bin", "autoclean", "check", "import", "licenses", "node", "set", "plugin", "dlx", "exec"}
-    | {"create", "dedupe", "prune", "fetch", "rebuild", "store", "update", "env", "patch", "root"}
+    | {"bin", "autoclean", "check", "licenses", "node", "set", "plugin", "dlx", "exec"}
+    | {"create", "prune", "fetch", "store", "env", "patch", "root"}
 )
+# Subcommands that fetch dependencies and run package.json lifecycle scripts (#116): they pin
+# package.json, the lockfile and the project config like a run, and a local file:/link: dependency
+# makes them non-durable. A bare `yarn` / `pnpm` is an install.
+_PM_INSTALL = frozenset(
+    {"install", "i", "ci", "add", "rebuild", "pack", "publish", "version", "update", "up"}
+    | {"upgrade", "dedupe", "link", "import", "patch-commit", "install-test", "it", "rb"}
+    | {"remove", "rm", "uninstall", "un", "prune", "fetch"}
+)
+_NPM_INSTALL = _PM_INSTALL | frozenset(
+    {"in", "ins", "inst", "insta", "instal", "isnt", "isntall", "clean-install", "cit"}
+    | {"install-ci-test", "udpate", "ddp", "find-dupes", "ln", "r", "unlink"}
+)
+# subcommands that run arbitrary code (create-* packages, a shell, an editor) and are unpinnable
+_PM_EXEC_LIKE = {
+    "npm": frozenset({"init", "create", "innit", "explore", "edit"}),
+    "yarn": frozenset({"create"}),
+    "pnpm": frozenset({"create", "recursive", "m", "multi"}),
+    "bun": frozenset({"create", "pm"}),
+}
+_BUN_INSTALL = _PM_INSTALL - {"upgrade"}
+# options that swap the shell, node binary or config file a lifecycle script runs with
+_PM_CONFIG_FLAGS = frozenset(
+    {"--script-shell", "--shell-mode", "--node-options", "--userconfig", "--globalconfig"}
+    | {"--use-yarnrc", "--config", "--npmrc"}
+)
+_PM_DIR_FLAGS = frozenset({"--prefix", "--cwd", "--dir", "-C"})
+_PM_CONFIG_FILES = {
+    "npm": (".npmrc",),
+    "yarn": (".yarnrc.yml", ".yarnrc", ".npmrc"),
+    "pnpm": (".npmrc", "pnpm-workspace.yaml"),
+    "bun": ("bunfig.toml",),
+}
+_PM_SCRIPT_FILES = {"pnpm": (".pnpmfile.cjs", ".pnpmfile.mjs")}
+_PM_LOCKFILES = {
+    "npm": ("package-lock.json", "npm-shrinkwrap.json"),
+    "yarn": ("yarn.lock",),
+    "pnpm": ("pnpm-lock.yaml",),
+    "bun": ("bun.lock", "bun.lockb"),
+}
+_PKG_DEP_KEYS = frozenset(
+    {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
+    | {"bundledDependencies", "bundleDependencies", "overrides", "resolutions"}
+    | {"patchedDependencies"}
+)
+_LOCAL_SPEC_PREFIXES = ("file:", "link:", "portal:", "git+file:", "./", "../", "/", "~/")
+_LOCAL_ARCHIVE_SUFFIXES = (".tgz", ".tar.gz", ".tar")
+_PM_MAX_LEVELS = 8  # ancestor directories (the anchor included) searched for the repository root
+_NPMRC_PATH_KEYS = frozenset({"script-shell", "onload-script", "git", "shell"})
+_NPMRC_REFUSED_KEYS = frozenset({"globalconfig", "userconfig", "prefix"})
+_NODE_OPTION_FLAGS = frozenset({"--require", "-r", "--import", "--loader", "--experimental-loader"})
+_NODE_OPTION_PATH_PREFIXES = ("./", "../", "/", "~/")
+_YAML_KEY_RE = re.compile(
+    r"""^(?P<key>"[^"]*"|'[^']*'|[^\s:#'"&*!|>{\[][^:#]*?)\s*:(?:\s+(?P<val>.*))?$"""
+)
+_YARN1_PATH_RE = re.compile(r"""^\s*yarn-path\s+("[^"]*"|'[^']*'|\S+)\s*$""")
+
+
+def _yaml_scalar(value: str) -> str | None:
+    """A plain or simply quoted YAML scalar; None for anything the subset refuses
+    (anchor, alias, tag, flow collection, block scalar, escapes, unterminated quote)."""
+    value = value.strip()
+    if not value or value.startswith("#"):
+        return ""
+    if value[0] in "&*!|>{[%@`":
+        return None
+    if value[0] in "\"'":
+        end = value.find(value[0], 1)
+        if end < 0 or "\\" in value[:end]:
+            return None
+        rest = value[end + 1 :].strip()
+        return value[1:end] if not rest or rest.startswith("#") else None
+    return value.split(" #")[0].strip()
+
+
+def _yarnrc_paths(text: str) -> list[str] | None:
+    """Literal `yarnPath` and `plugins` path values of a .yarnrc.yml (a line-regex YAML subset).
+
+    None (unpinnable) for multiple documents, tabs, anchors/aliases/merge keys, flow or block
+    scalars, or a `yarnPath`/`plugins` value that is not a plain scalar or block list.
+    """
+    if text.startswith("﻿"):
+        return None  # a BOM hides the first key from a line scan but not from the YAML parser
+    paths: list[str] = []
+    in_plugins = False
+    started = False
+    seen_key = False
+    for raw in text.splitlines():
+        if "\t" in raw:
+            return None
+        body = raw.strip()
+        if not body or body.startswith("#"):
+            continue
+        if raw.startswith(("---", "...", "%")):
+            if raw.startswith("---") and not started and not raw[3:].strip():
+                started = True
+                continue
+            return None
+        started = True
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not seen_key and indent:
+            return None  # an indented first key sets the document's indent: not scanned
+        seen_key = True
+        is_item = body == "-" or body.startswith("- ")
+        if indent == 0 and not is_item:
+            in_plugins = False
+        if is_item:
+            indent += 1  # a list item is never a top-level key
+            body = body[1:].strip()
+            if not body:
+                continue
+        if body.startswith("<<") or body.startswith("? "):
+            return None
+        match = _YAML_KEY_RE.match(body)
+        if match is None:
+            scalar = _yaml_scalar(body)
+            if scalar is None:
+                return None
+            if in_plugins and scalar:
+                paths.append(scalar)
+            continue
+        key = match["key"].strip("\"'")
+        value = _yaml_scalar(match["val"] or "")
+        if value is None:
+            return None
+        if indent == 0 and key == "yarnPath":
+            if not value:
+                return None
+            paths.append(value)
+        elif indent == 0 and key == "plugins":
+            if value:
+                return None
+            in_plugins = True
+        elif in_plugins and key == "path":
+            if not value:
+                return None
+            paths.append(value)
+    return paths
+
+
+def _yarn1_paths(text: str) -> list[str]:
+    """The `yarn-path` value of a classic .yarnrc."""
+    found = (_YARN1_PATH_RE.match(line) for line in text.splitlines())
+    return [m[1].strip("\"'") for m in found if m]
+
+
+def _npmrc_entries(text: str) -> list[tuple[str, str]] | None:
+    """(key, value) of every `key=value` line of an .npmrc (ini: `;`/`#` comments, quoted values).
+
+    Keys are lower-cased with `_` as `-`. None for a section header or a quote the line scan
+    cannot follow (unterminated, or with an escape).
+    """
+    out: list[tuple[str, str]] = []
+    for raw in text.removeprefix("﻿").splitlines():
+        line = raw.strip()
+        if not line or line[0] in ";#":
+            continue
+        if line[0] == "[":
+            return None
+        key, eq, value = line.partition("=")
+        if not eq:
+            continue
+        value = value.strip()
+        if value[:1] in ("'", '"'):
+            end = value.find(value[0], 1)
+            if end < 0 or "\\" in value[:end]:
+                return None
+            value = value[1:end]
+        else:
+            value = re.split(r"[;#]", value, maxsplit=1)[0].strip()
+        out.append((key.strip().lower().replace("_", "-").removesuffix("[]"), value))
+    return out
+
+
+def _node_option_targets(value: str) -> list[str] | None:
+    """The files `--require/-r/--import/--loader/--experimental-loader` of a node-options value
+    name (`--flag=x` and `--flag x`); None when the value cannot be split."""
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return None
+    out: list[str] = []
+    i = 0
+    while i < len(words):
+        name, eq, target = words[i].partition("=")
+        i += 1
+        if name not in _NODE_OPTION_FLAGS:
+            continue
+        if not eq:
+            target = words[i] if i < len(words) else ""
+            i += 1
+        out.append(target)
+    return out
+
+
+@dataclass(frozen=True)
+class _PnpmWorkspace:
+    pnpmfile: str | None = None
+    packages: bool = False
+    local_catalog: bool = False
+
+
+def _catalog_value_local(body: str) -> bool | None:
+    """Whether a line under `catalog:`/`catalogs:` carries a local spec; None if unparseable."""
+    item = body[1:].strip() if body.startswith("-") else body
+    match = _YAML_KEY_RE.match(item)
+    scalar = _yaml_scalar(match["val"] or "" if match else item)
+    return None if scalar is None else _local_spec(scalar)
+
+
+def _pnpm_workspace(text: str) -> _PnpmWorkspace | None:
+    """A line scan of pnpm-workspace.yaml for `pnpmfile:`, `packages:` and local catalog specs.
+
+    None for a BOM, tabs, extra documents, anchors/aliases/merge keys, or a flow/block value of
+    `pnpmfile`/`catalog`/`catalogs` that the scan cannot follow.
+    """
+    if text.startswith("﻿"):
+        return None
+    pnpmfile: str | None = None
+    packages = local = started = seen_key = False
+    section = ""
+    for raw in text.splitlines():
+        body = raw.strip()
+        if "\t" in raw:
+            return None
+        if not body or body.startswith("#"):
+            continue
+        if raw.startswith(("---", "...", "%")):
+            if not (raw.startswith("---") and not started and not raw[3:].strip()):
+                return None
+            started = True
+            continue
+        started = True
+        if not seen_key and raw[0] == " ":
+            return None  # an indented first key sets the document's indent: not scanned
+        seen_key = True
+        if body.startswith(("<<", "? ")):
+            return None
+        if raw[0] != " " and not body.startswith("-"):  # a top-level key
+            match = _YAML_KEY_RE.match(body)
+            section = match["key"].strip("\"'") if match else ""
+            packages = packages or section == "packages"
+            if match is None or section not in ("pnpmfile", "catalog", "catalogs"):
+                continue
+            value = _yaml_scalar(match["val"] or "")
+            if value is None or (section == "pnpmfile" and not value):
+                return None
+            if section == "pnpmfile":
+                pnpmfile = value
+            local = local or _local_spec(value)
+        elif section in ("catalog", "catalogs"):
+            found = _catalog_value_local(body)
+            if found is None:
+                return None
+            local = local or found
+    return _PnpmWorkspace(pnpmfile, packages, local)
+
+
+def _pm_ancestors(anchor: str, home: str) -> list[str] | None:
+    """`anchor` and its ancestors up to the first one holding `.git` (a file or directory),
+    stopping before `home` (never including it) or at the filesystem root; None when none is
+    reached in time, or when the anchor is `home` or one of its ancestors without a `.git`."""
+    out: list[str] = []
+    cur = anchor
+    home_root = home.rstrip("/") + "/"
+    for _ in range(_PM_MAX_LEVELS):
+        if out and cur == home:
+            return out  # reached $HOME from below: never pin it or anything above
+        has_git = os.path.lexists(posixpath.join(cur, ".git"))
+        if not out and not has_git and home_root.startswith(cur.rstrip("/") + "/"):
+            return None  # the anchor is $HOME or above it, with no repository root
+        out.append(cur)
+        parent = posixpath.dirname(cur)
+        if has_git or parent == cur:
+            return out
+        cur = parent
+    return out if cur == home else None
+
+
+def _config_target(level: str, target: str) -> str | None:
+    """A config-named path made absolute with its directory part resolved physically (a
+    symlinked directory or `link/..` points where the OS would); None when it names no file."""
+    head, tail = posixpath.split(posixpath.join(level, os.path.expanduser(target)))
+    if tail in ("", ".", ".."):
+        return None
+    return posixpath.join(os.path.realpath(head), tail)
+
+
+def _local_spec(spec: object) -> bool:
+    return isinstance(spec, str) and spec.strip().lower().startswith(_LOCAL_SPEC_PREFIXES)
+
+
+_REMOTE_SPEC_RE = re.compile(
+    r"^(?:[a-z][a-z0-9+.-]*://|(?:https?|git|ssh|github|gitlab|bitbucket|gist|git\+[a-z]+):)", re.I
+)
+
+
+def _remote_spec(spec: str) -> bool:
+    """A URL or git spec (scheme, `#ref`, `.git`): its payload is fetched, not pinned."""
+    return _REMOTE_SPEC_RE.match(spec) is not None or "#" in spec or spec.lower().endswith(".git")
+
+
+def _github_shorthand(arg: str) -> bool:
+    """`user/repo` or `name@user/repo`: npm fetches it from GitHub (`@scope/x` and an
+    `alias@npm:@scope/x` spec carry a scope or a scheme, so they do not match)."""
+    return "/" in arg and ":" not in arg and not arg.startswith("@")
+
+
+def _local_positional(arg: str) -> bool:
+    """Whether an install argument names code that is not bound by a pin: a local path,
+    file:/link: spec (also behind a `name@` alias), `.`, a tarball, or a remote URL / git /
+    GitHub spec."""
+    arg = arg.strip()
+    at = arg.find("@", 1)
+    spec = arg[at + 1 :] if at > 0 else arg
+    return (
+        _local_spec(arg)
+        or _local_spec(spec)
+        or spec in (".", "..")
+        or spec.lower().endswith(_LOCAL_ARCHIVE_SUFFIXES)
+        or _remote_spec(arg)
+        or _remote_spec(spec)
+        or _github_shorthand(arg)
+    )
+
+
+_LOCKFILE_LOCAL_RE = re.compile(
+    r"(?<![\w.-])(?:file|link|portal|patch|git\+file):|\btype:\s*directory\b|\bdirectory:",
+    re.I,
+)
+_LOCKFILE_SPEC_KEYS = frozenset({"resolved", "version"})
+
+
+def _walk_lockfile(node: object, in_deps: bool) -> bool:
+    """Whether a parsed package-lock/shrinkwrap names local code: a `file:`/`link:` resolved or
+    version, a `link: true` entry, or a local spec in a dependency-like position."""
+    if isinstance(node, dict):
+        if node.get("link") is True:
+            return True
+        return any(
+            (name in _LOCKFILE_SPEC_KEYS and _local_spec(child))
+            or _walk_lockfile(child, in_deps or name in _PKG_DEP_KEYS)
+            for name, child in node.items()
+        )
+    if isinstance(node, list):
+        return any(_walk_lockfile(child, in_deps) for child in node)
+    return in_deps and _local_spec(node)
+
+
+def _lockfile_local(name: str, data: bytes) -> bool | None:
+    """Whether a lockfile resolves a dependency to local code the package.json does not name;
+    None when it cannot be read (a JSON lockfile that does not parse)."""
+    if not data.strip():
+        return False
+    if name.endswith(".json"):
+        try:
+            return _walk_lockfile(json.loads(data), False)
+        except (ValueError, RecursionError):
+            return None
+    return _LOCKFILE_LOCAL_RE.search(data.decode("utf-8", "replace")) is not None
+
+
+def _is_global_install(args: list[str]) -> bool:
+    """Whether `-g`/`--global`/`--location=global` (also inside a short cluster such as `-gD`)
+    is among the options; the payload then goes to the global prefix, which no pin covers."""
+    for i, a in enumerate(args):
+        name, eq, val = a.partition("=")
+        if name in ("--global", "-g"):
+            return not (eq and val == "false")
+        if name == "--location":
+            nxt = val if eq else (args[i + 1] if i + 1 < len(args) else "")
+            if nxt == "global":
+                return True
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 2 and "g" in a[1:]:
+            return True
+    return False
+
+
+_NPM_ABBREV_RUN = _NPM_RUN | {"run-script"}
+_NPM_ABBREV_EXEC = frozenset({"exec"})
+_NPM_ABBREV_NAMES = _NPM_INSTALL | _NPM_ABBREV_RUN | _PM_EXEC_LIKE["npm"] | _NPM_ABBREV_EXEC
+
+
+def _npm_command(sub: str) -> str | None:
+    """npm accepts any unique prefix of a command name (`uninst`, `exe`, `tes`). The exact name
+    for a known one, else the canonical command the prefix may mean; None when it may be an
+    exec-like command (unpinnable). A prefix of install-family names is read as an install."""
+    if sub in _NPM_ABBREV_NAMES or not sub or sub.startswith("-"):
+        return sub
+    hits = {n for n in _NPM_ABBREV_NAMES if n.startswith(sub)}
+    if not hits:
+        return sub
+    if hits & _PM_EXEC_LIKE["npm"] or (hits & _NPM_ABBREV_EXEC and hits - _NPM_ABBREV_EXEC):
+        return None
+    if hits & _NPM_INSTALL:
+        return "install"
+    if hits & _NPM_ABBREV_EXEC:
+        return "exec"
+    return "run" if hits & {"run", "run-script"} else min(hits)
+
+
+def _walk_local_specs(node: object, label: str, in_deps: bool, out: list[str]) -> None:
+    if isinstance(node, dict):
+        for name, child in node.items():
+            _walk_local_specs(child, f"{label} {name!r}", in_deps or name in _PKG_DEP_KEYS, out)
+    elif isinstance(node, list):
+        for i, child in enumerate(node):
+            _walk_local_specs(child, f"{label}[{i}]", in_deps, out)
+    elif in_deps and _local_spec(node):
+        out.append(f"{label} is {node!r}: an install runs its local code")
+
+
+def _pkg_install_risks(data: bytes) -> list[str] | None:
+    """Why an install of this package.json is not repeatable: a local-path spec (file:, link:,
+    portal:, git+file:, ./, ../, /, ~/) in any dependency-like position, or a `workspaces`
+    field (member manifests are not modelled). None when it is not a JSON object."""
+    try:
+        pkg = json.loads(data)
+        if not isinstance(pkg, dict):
+            return None
+        out: list[str] = []
+        for name, child in pkg.items():
+            _walk_local_specs(child, name, name in _PKG_DEP_KEYS or name == "pnpm", out)
+    except (ValueError, RecursionError):
+        return None
+    if "workspaces" in pkg:
+        out.append("has a `workspaces` field: the member manifests are not modelled")
+    return out
 
 
 _PM_EXEC = frozenset({"exec", "dlx", "x", "node"})
@@ -2352,7 +2779,11 @@ _EXEC_VALUE = frozenset(
 )
 _BUN_VALUE = _BUN_LONG_VALUE | {"-r", "-d", "-l", "-c", "-e", "-p", "--eval", "--print"}
 _BUN_UNPIN = frozenset({"--cwd", "--config", "-c", "--env-file", "--tsconfig-override"})
-_BUN_PASSIVE = (_PM_NON_RUN - {"exec"}) | {"build", "pm", "repl", "upgrade", "completions", "help"}
+_BUN_PASSIVE = (
+    (_PM_NON_RUN - {"exec"})
+    | (_PM_INSTALL - _BUN_INSTALL)
+    | {"build", "pm", "repl", "upgrade", "completions", "help"}
+)
 # bun/deno options accepted before the subcommand or script; any other one fails closed
 _BUN_FLAGS = frozenset(
     {"--watch", "--hot", "--smol", "--bun", "-b", "--silent", "--no-install", "--prefer-offline"}
@@ -2772,6 +3203,8 @@ class _Analyzer:
         self.sourced = False
         self.bare_head = False
         self.cur_head = ""  # the command word of the interpreter being analyzed
+        # package directories whose lifecycle processes run in them (relative config paths)
+        self.pm_package_dirs: list[str] = []
 
     # -- helpers --
     def unpin(self, reason: str) -> None:
@@ -3776,10 +4209,17 @@ class _Analyzer:
         for v in values:
             if not _literal(v):
                 self.unpin("manifest/project directory is not a literal path")
-            elif v.endswith((".toml", ".json")):
+            elif v.endswith((".toml", ".json")) and not self.names_directory(v):
                 self.add_file(v, script=False)
             else:
                 self._ref(v, "search", names)
+
+    def names_directory(self, value: str) -> bool:
+        """Whether a literal option value (a directory whose name may end in .json/.toml)
+        is a directory under the cwd or any cd base."""
+        return any(
+            _is_directory(p) for p in _ref_paths(ScriptRef(value, tuple(self.bases)), self.cwd)
+        )
 
     def runner(self, tool: str, args: list[str], depth: int) -> None:
         if tool == "pixi":
@@ -3895,8 +4335,18 @@ class _Analyzer:
             self.unpin(f"unrecognised {tool} option before the subcommand or script")
             return
         sub, rest, got = _split_runner(args, value, collect)
+        if sub is None and tool in ("yarn", "pnpm"):
+            sub = "install"  # a bare `yarn` / `pnpm` installs
         if sub is None:
             return
+        if tool == "npm":
+            full = _npm_command(sub)
+            if full is None:
+                self.unpin(
+                    f"npm {sub} may abbreviate a command that runs code that cannot be pinned"
+                )
+                return
+            sub = full
         if (
             checked
             and sub in _PM_RUN_BIN
@@ -3914,6 +4364,14 @@ class _Analyzer:
                 return
             members.append(rest[0])
             sub, rest = rest[1], rest[2:]
+        if sub in _PM_EXEC_LIKE.get(tool, ()):
+            self.unpin(f"{tool} {sub} runs code that cannot be pinned")
+            return
+        installs = sub in (_NPM_INSTALL if tool == "npm" else _PM_INSTALL)
+        installs = installs or (tool == "npm" and sub == "audit" and "fix" in rest)
+        if installs:
+            self.pm_install(tool, args, sub, rest, members)
+            return
         runs = sub in _NPM_RUN if tool == "npm" else sub not in _PM_NON_RUN
         if runs and tool == "npm":
             selected = self.npm_trailing(args, sub, rest)
@@ -3925,11 +4383,270 @@ class _Analyzer:
             if not self.pnpm_select(args, rest, sub, members):
                 return
         if runs:
-            self.manifest([v for _, v in got], ("package.json",))
+            dirs = [v for _, v in got]
+            self.manifest(dirs, ("package.json",))
             for member in members:
                 self.workspace_member(member)
+            self.pm_companions(tool, dirs, members, install=False)
         if sub in _PM_EXEC or (tool != "npm" and runs) or sub in _PM_RUN_BIN:
             self.pm_inner(sub, rest, depth)
+
+    def pm_install(
+        self, tool: str, args: list[str], sub: str, rest: list[str], members: list[str]
+    ) -> None:
+        """An install-family subcommand: package.json, lockfile, config and local-dep scan.
+
+        Lifecycle script bodies are not parsed (same as `npm run`); `--ignore-scripts` still pins.
+        """
+        head = args[: args.index("--")] if "--" in args else args
+        flags = [a.partition("=") for a in head if a.startswith("-")]
+        if any(n in _PM_CONFIG_FLAGS or n.startswith("--config.") for n, _, _ in flags):
+            self.unpin(f"{tool} {sub} option replaces the shell, node binary or config file")
+            return
+        every = {"npm": _NPM_ALL_WORKSPACES, "pnpm": _PNPM_RECURSIVE}.get(tool, frozenset())
+        if any(n in every and not (eq and v == "false") for n, eq, v in flags):
+            self.unpin(f"{tool} {sub} runs in every workspace package")
+            return
+        if _is_global_install(head):
+            self.non_durable(
+                f"{tool} {sub} -g/--global installs into the global prefix, not the project"
+            )
+        value = _NPM_VALUE if tool == "npm" else _PM_VALUE
+        dirs = [v for _, v in _scan_flag_values(args, _PM_DIR_FLAGS, value, whole=True)]
+        select = {"npm": frozenset({"-w", "--workspace"}), "pnpm": _PNPM_SELECT}.get(tool)
+        if select:
+            members.extend(v for _, v in _scan_flag_values(args, select, value, whole=True))
+        self.manifest(dirs, ("package.json",))
+        for member in members:
+            self.workspace_member(member)
+        self.install_positionals(rest, value)
+        self.pm_companions(tool, dirs, members, install=True)
+
+    def install_positionals(self, rest: list[str], value: frozenset[str]) -> None:
+        """A local path/file:/link:/tarball install argument builds local code: non-durable;
+        a positional that is not literal cannot be classified: unpinnable."""
+        i = 0
+        while i < len(rest):
+            word = rest[i]
+            i += 1
+            if word == "--":
+                self.check_positionals(rest[i:])
+                return
+            if word.startswith("-") and word != "-":
+                i += 1 if word in value else 0  # `--flag value`; `--flag=value` is one word
+            else:
+                self.check_positionals([word])
+
+    def check_positionals(self, words: list[str]) -> None:
+        for word in words:
+            if not _literal(word):
+                self.unpin(f"install argument {word!r} is not a literal package spec or path")
+            elif _local_positional(word):
+                self.non_durable(f"install argument {word!r} installs local code")
+
+    def pm_anchors(self, dirs: list[str], members: list[str]) -> list[str]:
+        """Directories holding the package.json a package-manager command works on."""
+        roots = [self.cwd, *(os.path.join(self.cwd, os.path.expanduser(b)) for b in self.bases)]
+        out: list[str] = []
+        for root in roots:
+            real = os.path.realpath(root)
+            if dirs:
+                for d in dirs:
+                    target = os.path.realpath(os.path.join(real, os.path.expanduser(d)))
+                    is_file = d.endswith((".toml", ".json")) and not _is_directory(target)
+                    out.append(posixpath.dirname(target) if is_file else target)
+            else:
+                out.append(self.package_root(real))
+            out.extend(os.path.realpath(os.path.join(real, m)) for m in members)
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def package_root(start: str) -> str:
+        """The nearest directory at or above `start` holding a package.json (else `start`)."""
+        cur = start
+        while not _is_regular(os.path.join(cur, "package.json")):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return start
+            cur = parent
+        return cur
+
+    def pm_companions(
+        self, tool: str, dirs: list[str], members: list[str], *, install: bool
+    ) -> None:
+        """Pin the project config (and, for an install, lockfile) files next to package.json.
+
+        A missing companion is pinned as MISSING, so creating one later changes the pin. Files
+        the config names (yarnPath, plugins, pnpmfile) are pinned as scripts.
+        """
+        if self.base_unknown:
+            return  # manifest() already made the command unpinnable
+        plain = (*_PM_CONFIG_FILES.get(tool, ()), *(_PM_LOCKFILES[tool] if install else ()))
+        if tool == "bun" and not install:
+            return
+        self.pm_package_dirs = self.pm_anchors(dirs, members)
+        for level in self.pm_levels(dirs, members):
+            for name in plain:
+                self.emit(ScriptRef(posixpath.join(level, name), (), required=False, script=False))
+            for name in _PM_SCRIPT_FILES.get(tool, ()):
+                self.pm_script(posixpath.join(level, name))
+            self.pm_config_targets(tool, level, install=install)
+            if install:
+                self.pm_local_deps(level)
+                self.pm_lockfile_local(tool, level)
+
+    def pm_levels(self, dirs: list[str], members: list[str]) -> list[str]:
+        """Every anchor with its ancestors up to the repository root (the first directory
+        holding `.git`, else just before $HOME): a workspace root above a member configures it.
+        No such stop within _PM_MAX_LEVELS directories makes the command unpinnable."""
+        home = os.path.realpath(os.path.expanduser("~"))
+        out: list[str] = []
+        for anchor in self.pm_anchors(dirs, members):
+            chain = _pm_ancestors(anchor, home)
+            if chain is None:
+                self.unpin(f"no repository root within {_PM_MAX_LEVELS} directories above {anchor}")
+                return []
+            out.extend(chain)
+        return list(dict.fromkeys(out))
+
+    def pm_script(self, path: str) -> None:
+        """Pin a file the package manager executes: a script once it exists, so a rule over a
+        project without it stays reusable but is blocked as soon as it appears (MISSING -> file).
+        A directory is loaded as a module through an entry point that is not modelled."""
+        if _is_directory(path):
+            self.unpin(f"{path} is a directory the package manager would load as a module")
+            return
+        self.emit(ScriptRef(path, (), required=False, script=_is_regular(path)))
+
+    def pm_config_targets(self, tool: str, level: str, *, install: bool) -> None:
+        """Pin the files a project config file makes the package manager execute."""
+        for name in _PM_CONFIG_FILES.get(tool, ()):
+            data = _read_capped(posixpath.join(level, name))
+            if data is None:
+                self.unpin(f"{name} is too large to scan for the files it executes")
+                continue
+            if name == "bunfig.toml":
+                if _BUNFIG_PRELOAD_RE.search(data.decode("utf-8", "replace")):
+                    self.unpin("bunfig.toml preloads files that cannot be pinned (#127)")
+                continue
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                self.unpin(f"{name} is not valid UTF-8")
+                continue
+            if name == ".npmrc":
+                self.npmrc_targets(tool, level, text)
+            elif name == "pnpm-workspace.yaml":
+                self.pnpm_workspace_targets(level, text, install=install)
+            else:
+                self.yarnrc_targets(level, name, text)
+
+    def pin_target(self, level: str, name: str, target: str) -> None:
+        """Pin a file named by the config file `name` as a script (MISSING while absent).
+
+        A relative path is pinned against the config file's directory and against every package
+        directory the lifecycle process may run in (an ancestor config is read from a member),
+        since which one the tool resolves it against depends on the key."""
+        path = _config_target(level, target) if _literal(target) else None
+        if path is None:
+            self.unpin(f"{name} names {target!r}, which is not a literal path")
+            return
+        self.pm_script(path)
+        if os.path.isabs(os.path.expanduser(target)):
+            return
+        for package_dir in self.pm_package_dirs:
+            if package_dir != level and (other := _config_target(package_dir, target)):
+                self.pm_script(other)
+
+    def yarnrc_targets(self, level: str, name: str, text: str) -> None:
+        targets = _yarnrc_paths(text) if name == ".yarnrc.yml" else _yarn1_paths(text)
+        if targets is None:
+            self.unpin(f"{name} is not in the supported YAML subset")
+            return
+        for target in targets:
+            self.pin_target(level, name, target)
+
+    def npmrc_targets(self, tool: str, level: str, text: str) -> None:
+        """Files an .npmrc makes npm/yarn/pnpm execute: script-shell, onload-script, git, shell,
+        node-options loaders (and pnpmfile for pnpm); config-file redirection is unpinnable."""
+        entries = _npmrc_entries(text)
+        if entries is None:
+            self.unpin(".npmrc is not in the supported ini subset")
+            return
+        for key, value in entries:
+            if key in _NPMRC_REFUSED_KEYS:
+                self.unpin(f".npmrc sets {key}, which redirects the configuration")
+            elif key == "node-options":
+                self.node_options(level, value)
+            elif key in _NPMRC_PATH_KEYS:
+                self.exec_key(level, key, value)
+            elif tool == "pnpm" and key in ("pnpmfile", "global-pnpmfile"):
+                self.pin_target(level, ".npmrc", value)
+
+    def exec_key(self, level: str, key: str, value: str) -> None:
+        """script-shell/shell/git run a program (a bare name is looked up on PATH);
+        onload-script is a module path."""
+        if not value:
+            return
+        if not _literal(value):
+            self.unpin(f".npmrc {key} is {value!r}, which is not a literal path")
+        elif key == "onload-script" or "/" in value or value.startswith("."):
+            self.pin_target(level, ".npmrc", value)
+
+    def node_options(self, level: str, value: str) -> None:
+        targets = _node_option_targets(value)
+        if targets is None:
+            self.unpin(f".npmrc node-options {value!r} cannot be split into words")
+            return
+        for target in targets:
+            if _literal(target) and target.startswith(_NODE_OPTION_PATH_PREFIXES):
+                self.pin_target(level, ".npmrc", target)
+            else:
+                self.unpin(f".npmrc node-options preloads {target!r}, which is not a literal path")
+
+    def pnpm_workspace_targets(self, level: str, text: str, *, install: bool) -> None:
+        ws = _pnpm_workspace(text)
+        if ws is None:
+            self.unpin("pnpm-workspace.yaml is not in the supported YAML subset")
+            return
+        if ws.pnpmfile is not None:
+            self.pin_target(level, "pnpm-workspace.yaml", ws.pnpmfile)
+        if install and ws.packages:
+            self.non_durable(
+                "pnpm-workspace.yaml lists packages: member manifests are not modelled"
+            )
+        if install and ws.local_catalog:
+            self.non_durable("pnpm-workspace.yaml catalog names a local path: an install runs it")
+
+    def pm_lockfile_local(self, tool: str, level: str) -> None:
+        """A lockfile that resolves a dependency to a local path or link builds code the
+        package.json does not name: approve once. An unreadable or oversize one is the same
+        (JSON lockfiles that do not parse), or unpinnable (too large to scan)."""
+        for name in _PM_LOCKFILES[tool]:
+            data = _read_capped(posixpath.join(level, name))
+            if data is None:
+                self.unpin(f"{name} is too large to scan for local dependencies")
+                continue
+            found = _lockfile_local(name, data)
+            if found is None:
+                self.non_durable(f"{name} cannot be parsed, so its resolved sources are unknown")
+            elif found:
+                self.non_durable(f"{name} resolves a dependency to local code: an install runs it")
+
+    def pm_local_deps(self, level: str) -> None:
+        """An install builds file:/link: dependencies from local code, and a workspace root
+        installs members that are not modelled: approve once only."""
+        path = posixpath.join(level, "package.json")
+        self.emit(ScriptRef(path, (), required=False, script=False))
+        data = _read_capped(path)
+        if data is None:
+            self.unpin("package.json is too large to scan for local dependencies")
+        elif data:
+            found = _pkg_install_risks(data)
+            if found is None:
+                self.unpin("package.json is not a JSON object, so its dependencies are unknown")
+            for reason in found or ():
+                self.non_durable(f"package.json {reason}")
 
     def npm_trailing(
         self, args: list[str], sub: str, rest: list[str]
@@ -4075,6 +4792,12 @@ class _Analyzer:
             return None
         if sub == "exec":
             self.unpin("bun exec runs a shell command that cannot be pinned")
+            return None
+        if sub in _PM_EXEC_LIKE["bun"]:
+            self.unpin(f"bun {sub} runs code that cannot be pinned")
+            return None
+        if sub in _BUN_INSTALL:
+            self.node_pm("bun", args, depth)
             return None
         if sub in _BUN_PASSIVE:
             return None

@@ -633,6 +633,77 @@ For a reusable approval bound to the script's content, see `approve_script` belo
     workspace names are not resolved to directories. npm `--prefix DIR` pins the manifest
     by a search in DIR (instead of the upward search) and also requires `DIR/package.json`
     to exist.
+  - **Install family (#116).** `npm install|i|ci|add|rebuild|pack|publish|version|update|up|
+    upgrade|dedupe|link|import` (and the npm aliases), the same yarn/pnpm subcommands, a bare
+    `yarn` / `pnpm`, and `bun install|add|...` run package.json lifecycle scripts and fetch
+    what the lockfile names. They pin `package.json` and the lockfile (npm `package-lock.json`
+    and `npm-shrinkwrap.json`, yarn `yarn.lock`, pnpm `pnpm-lock.yaml`, bun `bun.lock` and
+    `bun.lockb`; a missing one is pinned as missing). `--ignore-scripts` still pins. The
+    project directory is chosen like a run (`--prefix`/`--cwd`/`--dir`/`-C`, `-w`, `--filter`;
+    non-literal values and whole-workspace flags are unpinnable). The family also covers
+    `install-test|it|rb|remove|rm|uninstall|un|prune|fetch` (pnpm), npm `uninstall|un|rm|r|
+    remove|unlink|prune` and `npm audit fix`, and yarn `remove`; pnpm `recursive|m|multi`
+    are unpinnable. **Non-durable (approve once only)**, `npm run` is not affected:
+    - a local spec in any dependency-like position of `package.json` (values under any key
+      named `dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`,
+      `bundledDependencies`, `overrides`, `resolutions`, `patchedDependencies`, or anywhere
+      under a top-level `pnpm` object) starting `file:`, `link:`, `portal:`, `git+file:`,
+      `./`, `../`, `/` or `~/` (`scripts`, `main`, ... are not scanned);
+    - a local positional argument: a path, `.`, a tarball (`.tgz`, `.tar.gz`, `.tar`), or a
+      `file:`/`link:`/`portal:` spec, also behind a `name@` alias (`npm i ../evil`,
+      `pnpm add link:../e`, `yarn add name@file:../x`). A non-literal argument (`$X`) is
+      unpinnable; registry names and versions (`lodash`, `@scope/x@^1`) stay durable;
+    - a `workspaces` field in `package.json`, or a `packages:` list in `pnpm-workspace.yaml`:
+      member manifests are not modelled, so a workspace-root install is approve-once;
+    - a `catalog:`/`catalogs:` entry in `pnpm-workspace.yaml` with a local spec;
+    - a lockfile that resolves to local code: a `file:`/`link:`/`portal:`/`patch:` source (or a
+      `link: true` entry) in `package-lock.json`/`npm-shrinkwrap.json`, found by a JSON parse,
+      or in `yarn.lock`/`pnpm-lock.yaml`/`bun.lock`/`bun.lockb`, found by a line regex; a JSON
+      lockfile that does not parse is non-durable too, an oversize one is unpinnable;
+    - a remote positional: any URL (`https:`, `git+ssh:`, ...), `#ref`, `.git` or GitHub
+      `user/repo` spec (the payload is fetched, not pinned);
+    - `-g`/`--global`/`--location=global`: the payload goes to the global prefix.
+
+    npm accepts any unique prefix of a command name: a prefix of an install-family name
+    (`uninst`, `inst`) is pinned as an install, one of `exec`/run names (`exe`, `tes`, `ru`)
+    like that command, and one of an exec-like name (`ini`, `cre`, `expl`, `ex`) is unpinnable.
+
+    An unparseable `package.json` is unpinnable. Lifecycle script bodies
+    (`postinstall: node x.js`) are not parsed, as for `npm run`: only `package.json` is pinned.
+  - **Exec-like subcommands** that run arbitrary code are unpinnable: `npm init|create|innit|
+    explore|edit`, `yarn create`, `pnpm create`, `bun create`, `bun pm ...`.
+  - **Project config companions.** Run and install commands also pin, in the directory
+    holding `package.json` (and each selected member) **and every ancestor up to the
+    repository root**: npm `.npmrc`; yarn `.yarnrc.yml`, `.yarnrc`, `.npmrc`; pnpm `.npmrc`,
+    `pnpm-workspace.yaml`, `.pnpmfile.cjs`, `.pnpmfile.mjs`; bun (install) `bunfig.toml`
+    (a `preload` key in it, at any level, makes the command unpinnable: #127);
+    installs also pin each level's lockfile and `package.json`. Missing ones are pinned as
+    missing. The walk goes up from each anchor to and including the first directory with a
+    `.git` (file or directory), stops before `$HOME` (never pinning it or anything above) and
+    at the filesystem root, and covers at most 8 levels; with no stop in that range, or with an
+    anchor that is `$HOME` or above it and has no `.git`, the command is unpinnable. Files these
+    configs name are pinned as scripts (never reusable by rules; a path is resolved with the
+    directory part's `realpath`; a relative path is pinned against the config file's directory
+    and against each package directory, since the lifecycle process runs there; a directory
+    target is unpinnable):
+    - `.yarnrc.yml` `yarnPath:` / `plugins:` paths, `yarn-path` in `.yarnrc`; a BOM or an
+      indented first key makes `.yarnrc.yml` unpinnable;
+    - every `.npmrc` (any tool; ini, `;`/`#` comments, quoted values): `script-shell`,
+      `onload-script`, `git` and `shell` (path-like values; bare names are PATH lookups);
+      `node-options` loaders (`--require`/`-r`/`--import`/`--loader`/`--experimental-loader`,
+      `--flag=x` or `--flag x`: literal paths are pinned, bare module names and non-literal
+      values are unpinnable); `pnpmfile=` / `global-pnpmfile=` for pnpm. `globalconfig`,
+      `userconfig` and `prefix` are unpinnable, as is a non-literal exec value or an
+      unparseable file (section headers, bad quotes);
+    - `pnpm-workspace.yaml` top-level `pnpmfile:` (literal path pinned, otherwise unpinnable;
+      a BOM or an indented first key makes it unpinnable, as for `.yarnrc.yml`).
+
+    A non-literal value, an oversize file, or a config outside the supported subset (anchors,
+    aliases, flow or block scalars, several documents) is unpinnable. Rules approved for
+    npm/yarn/pnpm before this change lack the companions in their stored map and prompt once
+    to be re-approved. Residual: user and global config (`~/.npmrc`, `~/.yarnrc.yml`),
+    configuration above the repository root or `$HOME`, `catalog` entries and `packages` of a
+    run (only installs are made non-durable), and lifecycle script bodies are not pinned.
   - **uv path-valued options.** `--python`/`-p` and `--with` whose value looks like a path
     (contains `/`, or starts with `.` or `~`) pin that file; a directory or missing path is
     unpinnable. `--find-links`/`-f` and `--with-editable` treat any value as a path.
@@ -751,7 +822,9 @@ For a reusable approval bound to the script's content, see `approve_script` belo
   `go build -toolexec` and `go test -exec` (the latter is refused as `go test`; the others
   keep their previous outcome), `npx`/`bunx <pkg>` package code, `$HOME` startup files (`~/.cshrc`,
   `~/.Rprofile`), and dynamic loading the literal scans cannot see; deep config modelling
-  (`bunfig.toml`, `.Renviron`, php.ini contents beyond the checks above) is tracked in #127.
+  (`bunfig.toml`, `.Renviron`, php.ini contents beyond the checks above) is tracked in #127;
+  for `bun install`/`bun add` a `preload` key in any `bunfig.toml` on the ancestor walk is
+  unpinnable (literal preload targets are not pinned as scripts).
   Deno config discovery is not modelled (#128): an upward-discovered `deno.json`/`deno.jsonc`
   and the import map it names are not pinned (an import map can redirect a local import for
   `deno run`/`deno eval`), and `deno lint` with `lint.plugins` in the config runs plugin code

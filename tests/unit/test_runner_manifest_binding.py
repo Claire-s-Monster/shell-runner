@@ -82,8 +82,15 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 def _project(root: Path, name: str, manifest: str, text: str = "v1\n") -> Path:
     directory = root / name
     directory.mkdir(parents=True, exist_ok=True)
+    (directory / ".git").mkdir(exist_ok=True)  # a repository root: the ancestor walk stops here
     (directory / manifest).write_text(text)
     return directory
+
+
+def _expected_pins(command: str, manifest: str, *projects: Path) -> set[str]:
+    """The manifest paths a rule stores; npm also pins the project .npmrc (#116, as missing)."""
+    names = [manifest, ".npmrc"] if command.startswith("npm") else [manifest]
+    return {str((p / n).resolve()) for p in projects for n in names}
 
 
 def _preview(client: TestClient, command: str, cwd: Path) -> str:
@@ -140,7 +147,7 @@ def test_template_rule_follows_the_manifest(
     proj = _project(tmp_path, "a", manifest)
     _grant(client, command, proj, "approve_template")
     stored = json.loads(_rows(db, "template_approvals")[0]["manifest_pins"])
-    assert set(stored) == {str((proj / manifest).resolve())}
+    assert set(stored) == _expected_pins(command, manifest, proj)
 
     assert _preview(client, command, proj) == "would_execute"
     assert _execute(client, command, proj)["decision"] == "executed"
@@ -184,7 +191,7 @@ def test_global_template_prompts_in_another_project_then_merges(
 
     _grant(client, command, proj_b, "approve_template_global")
     stored = json.loads(_rows(db, "template_approvals")[0]["manifest_pins"])
-    assert set(stored) == {str((proj / manifest).resolve()) for proj in (proj_a, proj_b)}
+    assert set(stored) == _expected_pins(command, manifest, proj_a, proj_b)
     assert _preview(client, command, proj_a) == "would_execute"
     assert _preview(client, command, proj_b) == "would_execute"
     assert _execute(client, command, proj_a)["decision"] == "executed"
@@ -218,9 +225,8 @@ def test_verb_rule_follows_the_manifest(
 ) -> None:
     proj = _project(tmp_path, "a", manifest)
     _grant(client, command, proj, "approve_verb")
-    assert set(json.loads(_rows(db, "verb_approvals")[0]["manifest_pins"])) == {
-        str((proj / manifest).resolve())
-    }
+    stored = json.loads(_rows(db, "verb_approvals")[0]["manifest_pins"])
+    assert set(stored) == _expected_pins(command, manifest, proj)
     assert _preview(client, command, proj) == "would_execute"
     assert _execute(client, command, proj)["decision"] == "executed"
 
@@ -257,10 +263,8 @@ def test_verb_rule_prompts_in_a_nested_project_then_covers_both(
     _grant(client, command, inner, "approve_verb")
     rows = _rows(db, "verb_approvals")
     assert len(rows) == 2
-    assert {k for row in rows for k in json.loads(row["manifest_pins"])} == {
-        str((outer / manifest).resolve()),
-        str((inner / manifest).resolve()),
-    }
+    stored = {k for row in rows for k in json.loads(row["manifest_pins"])}
+    assert stored == _expected_pins(command, manifest, outer, inner)
     assert _preview(client, command, outer) == "would_execute"
     assert _preview(client, command, inner) == "would_execute"
 
