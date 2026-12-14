@@ -220,9 +220,58 @@ def test_dynamic_git_dir_is_unknown(prot: Path) -> None:
     _denied("GIT_DIR=$D git commit -m x", prot)
 
 
-def test_explicit_git_dir_beats_work_tree(prot: Path, tmp_path: Path) -> None:
+def test_explicit_git_dir_does_not_hide_a_protected_work_tree(prot: Path, tmp_path: Path) -> None:
     other = _remote_repo(tmp_path / "other", "git@github.com:x/y.git")
-    _allowed(f"git --git-dir={other}/.git --work-tree={prot} commit -m x", other)
+    _denied(f"git --git-dir={other}/.git --work-tree={prot} checkout -f main", other)
+    _denied(f"GIT_DIR={other}/.git GIT_WORK_TREE={prot} git reset --hard", other)
+    _allowed(f"git --git-dir={other}/.git --work-tree={other} commit -m x", other)
+
+
+def test_ref_and_stash_writes_denied(prot: Path) -> None:
+    for form in (
+        "branch -f main HEAD",
+        "branch -D feat",
+        "branch -M new",
+        "branch --delete feat",
+        "branch --del feat",
+        "branch -fd x",
+        "tag -f v1",
+        "tag -d v1",
+        "tag --delete v1",
+        "stash branch b",
+        "stash drop",
+        "stash clear",
+    ):
+        _denied(f"git {form}", prot)
+    for form in ("branch", "branch -a", "branch -vv", "branch newbr", "tag", "tag v2", "tag -l"):
+        _allowed(f"git {form}", prot)
+
+
+def test_worktree_config_and_home_env_are_unknown(prot: Path, tmp_path: Path) -> None:
+    other = _remote_repo(tmp_path / "other", "git@github.com:x/y.git")
+    assert "unknown repo" in _denied("git -c extensions.worktreeConfig=true commit -m x", other)
+    assert "unknown repo" in _denied(f"HOME={tmp_path} git commit -m x", other)
+    assert "unknown repo" in _denied(f"XDG_CONFIG_HOME={tmp_path} git commit -m x", other)
+    _git("config", "extensions.worktreeConfig", "true", cwd=other)
+    assert "unknown repo" in _denied("git commit -m x", other)
+
+
+def test_included_alias_via_dash_c_is_refused(prot: Path) -> None:
+    v = _verdict("git -c include.path=/tmp/x ci -m x", prot)
+    assert v is not None
+
+
+def test_config_changed_earlier_in_the_command(prot: Path, tmp_path: Path) -> None:
+    other = _remote_repo(tmp_path / "other", "git@github.com:x/y.git")
+    for cmd in (
+        "git config remote.origin.url https://github.com/o/r && git commit -m x",
+        "git remote set-url origin https://github.com/o/r; git commit -m x",
+        "echo '[remote \"origin\"]' > .git/config; git commit -m x",
+    ):
+        assert "unknown repo" in _denied(cmd, other), cmd
+    v = _verdict("git config alias.zz commit && git zz -m x", other)
+    assert v is not None
+    _allowed("git config user.name t", other)
 
 
 def test_work_tree_option(prot: Path, tmp_path: Path) -> None:
@@ -578,6 +627,14 @@ def test_heredoc_with_git_commit(prot: Path) -> None:
     cmd = "cat <<EOF\ngit commit -m x\nEOF"
     v = _verdict(cmd, prot)
     assert v is not None and v.category == CAT
+
+
+def test_heredoc_commit_beside_a_visible_one(tmp_path: Path, prot: Path) -> None:
+    other = _remote_repo(tmp_path / "other", "git@github.com:x/y.git")
+    cmd = "git commit -m x\ncat <<EOF\ngit commit -m y\nEOF"
+    v = _verdict(cmd, other)
+    assert v is not None and v.category == CAT
+    _allowed("git commit -m x", other)
 
 
 def test_unterminated_quote_with_git_commit(prot: Path) -> None:

@@ -368,6 +368,7 @@ class _Ctx:
     any_push: str | None = None
     deny_repos: frozenset[str] = frozenset()  # repos with a mode = "deny" [[protected]] entry
     policy_error: str | None = None  # policy.toml is invalid
+    config_touched: str | None = None  # an earlier part of the command may change git config
 
     @property
     def commit_gated(self) -> bool:
@@ -1115,9 +1116,15 @@ def _alias_reason(
     if sub in _GIT_BUILTINS:
         return _AliasResult()
     override = _config_override(inv, genv)
+    if not override and _cmdline_config_unknown(inv, genv):
+        override = "per-invocation config (include / HOME / ...)"  # may include alias files
     if override and not _command_line_aliases(inv.configs).get(sub):
         # per-invocation config (env / --config-env) may define the alias: not readable here
         return _AliasResult(f"git {sub}: not a builtin, and {override} may define its alias")
+    if ctx.config_touched and not _command_line_aliases(inv.configs).get(sub):
+        return _AliasResult(
+            f"git {sub}: not a builtin, and {ctx.config_touched} may define its alias"
+        )
     git_dir = inv.git_dir if inv.git_dir is not None else genv.get("GIT_DIR")
     git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
     if git_dirs is None:
@@ -1161,9 +1168,23 @@ _PROTECTED_VERBS = frozenset(
         "read-tree", "update-index", "fast-import",
     }
 )  # fmt: skip
-_PROTECTED_SUB_VERBS = {"stash": frozenset({"pop", "apply"}), "worktree": frozenset({"add"})}
+_PROTECTED_SUB_VERBS = {
+    "stash": frozenset({"pop", "apply", "branch", "drop", "clear"}),
+    "worktree": frozenset({"add"}),
+}
+# branch / tag write forms: force, delete, move, copy (plain list and create forms are not)
+_REF_WRITE_LONG = {
+    "branch": frozenset({"--force", "--delete", "--move", "--copy"}),
+    "tag": frozenset({"--force", "--delete"}),
+}
+_REF_WRITE_SHORT = {"branch": "fdDmMcC", "tag": "fd"}
 _PROTECTED_VERB_RE = re.compile(
-    r"\b(?:" + "|".join(sorted(_PROTECTED_VERBS)) + r"|stash\s+(?:pop|apply)|worktree\s+add)\b"
+    r"\b(?:"
+    + "|".join(sorted(_PROTECTED_VERBS))
+    + r"|stash\s+(?:pop|apply|branch|drop|clear)|worktree\s+add"
+    + r"|branch\s+(?:-[A-Za-z]*[fdDmMcC]|--[fdmc]\w*)"
+    + r"|tag\s+(?:-[A-Za-z]*[fd]|--[fd]\w*)"
+    + r")\b"
 )
 # the GitHub remote URL forms mcp-git recognises (mcp_server_git.identity.resolve)
 _GITHUB_URL_RE = re.compile(
@@ -1172,7 +1193,29 @@ _GITHUB_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_REWRITE_SUFFIXES = (".insteadof", ".pushinsteadof")
-_CMDLINE_CONFIG_PREFIXES = ("url.", "remote.", "include.", "includeif.")
+_CMDLINE_CONFIG_PREFIXES = ("url.", "remote.", "include.", "includeif.", "extensions.")
+_GIT_CONFIG_ENV = (
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG",
+    "GIT_CONFIG_NOSYSTEM",
+)
+
+
+def genv_config_unknown(genv: _GitEnv) -> bool:
+    """Git's environment picks other config files / values than the gate process reads:
+    a GIT_CONFIG_* variable, or a HOME / XDG_CONFIG_HOME that differs from the process's."""
+    if any(genv.get(key) is not None for key in _GIT_CONFIG_ENV):
+        return True
+    # command-scoped (`HOME=x git ...`, `export HOME=x; git ...`): the request env is the
+    # gate's own environment by contract, so only these sources can diverge from it
+    return any(
+        source.get(key) is not None and source[key] != genv.request.get(key, os.environ.get(key))
+        for source in (genv.prefix, genv.session)
+        for key in ("HOME", "XDG_CONFIG_HOME")
+    )
 
 
 def deny_repos(policy: Policy) -> frozenset[str]:
@@ -1215,7 +1258,13 @@ def resolve_slugs(git_dir: Path | None) -> frozenset[str] | None:
     except git_config.GitConfigError:
         return None
     bare = cfg.get("core.bare")
-    if cfg.includes or _rewrites_urls(cfg) or (bare is not None and git_config.is_true(bare)):
+    worktree_cfg = cfg.get("extensions.worktreeconfig")  # config.worktree is not read here
+    if (
+        cfg.includes
+        or _rewrites_urls(cfg)
+        or (bare is not None and git_config.is_true(bare))
+        or (worktree_cfg is not None and git_config.is_true(worktree_cfg))
+    ):
         return None
     return _remote_slugs(cfg) or None
 
@@ -1229,21 +1278,29 @@ def _protected_verb(sub: str | None, args: list[str]) -> str | None:
     first = args[0].lower() if args else ""
     if first in _PROTECTED_SUB_VERBS.get(name, ()):
         return f"{name} {first}"
+    if name in _REF_WRITE_LONG:
+        for a in args:
+            if a == "--":
+                break
+            # git accepts unambiguous abbreviations (--del, --forc): match any prefix
+            long_hit = (
+                a.startswith("--")
+                and len(a) > 2
+                and any(w.startswith(a.lower().split("=", 1)[0]) for w in _REF_WRITE_LONG[name])
+            )
+            if long_hit or (
+                a.startswith("-")
+                and not a.startswith("--")
+                and any(c in _REF_WRITE_SHORT[name] for c in a[1:])
+            ):
+                return f"{name} {a}"
     return None
 
 
 def _cmdline_config_unknown(inv: _GitInvocation, genv: _GitEnv) -> bool:
     """Per-invocation config that can change where a remote points (or add includes)."""
-    if inv.config_envs:
+    if inv.config_envs or genv_config_unknown(genv):
         return True
-    for key in (
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-    ):
-        if genv.get(key) is not None:
-            return True
     return any(c.lower().startswith(_CMDLINE_CONFIG_PREFIXES) for c in inv.configs)
 
 
@@ -1255,8 +1312,9 @@ def _protected_git_dirs(
     GIT_WORK_TREE adds the repo holding it to the one found from the directory."""
     git_dir = inv.git_dir if inv.git_dir is not None else (genv.get("GIT_DIR") or None)
     git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
-    if git_dirs is None or git_dir is not None:
+    if git_dirs is None:
         return git_dirs
+    # an explicit git dir does not stop --work-tree from writing a different repo's files
     work_tree = inv.work_tree if inv.work_tree is not None else (genv.get("GIT_WORK_TREE") or None)
     if work_tree is None:
         return git_dirs
@@ -1282,7 +1340,7 @@ def _commit_reason(
     if not ctx.deny_repos:
         return None
     git_dirs = _protected_git_dirs(inv, genv, dirs, ctx)
-    if not git_dirs or _cmdline_config_unknown(inv, genv):
+    if not git_dirs or _cmdline_config_unknown(inv, genv) or ctx.config_touched:
         pools: list[frozenset[str] | None] = [None]
     else:
         pools = [resolve_slugs(gd) for gd in git_dirs]
@@ -1337,6 +1395,9 @@ def _check_git(
     genv = _GitEnv(prefix, session, ctx.env)
     if inv.sub != "push":
         _check_non_push(inv, genv, dirs, ctx)
+        if (inv.sub or "").lower() in ("config", "remote") and not ctx.config_touched:
+            # later git commands in this command line see aliases / remotes changed here
+            ctx.config_touched = f"an earlier `git {inv.sub}` in this command"
         return
     ctx.any_push = ctx.any_push or "git push"
     if any(w.rsplit("/", 1)[-1] in ("xargs", "parallel") for w in words[:gi]):
@@ -1821,6 +1882,19 @@ def _prefix_env(raw_words: list[str]) -> dict[str, str]:
     return out
 
 
+_GIT_CONFIG_FILES = frozenset({"config", ".gitconfig", "gitconfig", "config.worktree"})
+
+
+def _note_config_write(cp: CommandPaths, ctx: _Ctx) -> None:
+    """Remember a write to a git config file (redirect, tee, sed -i, cp, ...): git commands
+    later in the same command line may see different aliases / remotes."""
+    if ctx.config_touched or cp.verb == "git":
+        return
+    paths = [*cp.writes, *cp.redirects]
+    if any(p.rstrip("/").rsplit("/", 1)[-1] in _GIT_CONFIG_FILES for p in paths):
+        ctx.config_touched = f"an earlier write to a git config file ({cp.verb})"
+
+
 def _scan_command(
     command: str,
     dirs: list[str] | None,
@@ -1850,6 +1924,7 @@ def _scan_command(
         _check_write(cp0, shell_words, roots, dirs is None, ctx)  # as written (~, $HOME forms)
         if raw_words != shell_words:
             _check_write(cp, raw_words, roots, dirs is None, ctx)  # known variables substituted
+        _note_config_write(cp, ctx)
         _check_git(words, dirs, session, ctx)
         _check_gh(words, ctx)
         _check_api(words, roots, ctx)
@@ -1869,7 +1944,11 @@ def _hidden_scan(command: str, visible: str, ctx: _Ctx) -> None:
     if _hints_push(command) and not _PUSH_HINT_RE.search(visible):
         ctx.any_push = ctx.any_push or "git push (hidden)"
         ctx.hit(CATEGORY_PUSH, "git push in a heredoc or other text that is not analysed")
-    if _hints_protected(command, ctx) and not _PROTECTED_VERB_RE.search(visible):
+    # more protected verbs in the raw text than in the parsed words: some are hidden (a
+    # visible one, itself analysed, must not vouch for a heredoc one)
+    if _hints_protected(command, ctx) and len(_PROTECTED_VERB_RE.findall(command)) > len(
+        _PROTECTED_VERB_RE.findall(visible)
+    ):
         ctx.hit(
             CATEGORY_PROTECTED_COMMIT,
             "git commit/merge/rebase in a heredoc or other text that is not analysed; "
