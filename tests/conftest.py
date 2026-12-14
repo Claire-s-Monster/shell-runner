@@ -77,8 +77,12 @@ def _isolated_rules_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 @pytest.fixture(autouse=True)
 def _isolated_agent_gate(tmp_path_factory: pytest.TempPathFactory, monkeypatch):
     """Point the agent gate dir at an empty tmp dir so a developer's real
-    ~/.config/agent-gate policy never leaks into tests."""
+    ~/.config/agent-gate policy never leaks into tests. Likewise the gate reads the user's
+    git config (push.default, aliases, ...): give it an empty global config file."""
     monkeypatch.setenv("MCP_GIT_AGENT_GATE_DIR", str(tmp_path_factory.mktemp("agent-gate")))
+    gitconfig = tmp_path_factory.mktemp("gitconfig") / "config"
+    gitconfig.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
 
 
 @pytest.fixture(autouse=True)

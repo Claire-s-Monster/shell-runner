@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import git_config
 from .path_guard import _DYNAMIC_PIECE_RE, _PURE_VAR_RE, _is_git_structure, _read_first_line
 from .shellprep import _find_substitutions
 from .write_targets import (
@@ -643,43 +644,54 @@ def _branch_from_git_dir(git_dir: Path) -> str | None:
     return None  # detached, unreadable or not a branch
 
 
-def _branch_from_work_dir(start: str) -> str | None:
-    """Current branch of the repo holding `start`, read in-process (no git subprocess)."""
+def _git_dir_for_work_dir(start: str) -> Path | None:
+    """The git dir of the repo holding `start`, found in-process (no git subprocess)."""
     if not os.path.isdir(start):
         return None
     real = Path(os.path.realpath(start))
     for d in (real, *real.parents):
         dot = d / ".git"
         if dot.is_dir():
-            return _branch_from_git_dir(dot)
+            return dot
         if dot.is_file():
             line = _read_first_line(dot)
             if not line or not line.startswith("gitdir:"):
                 return None
-            return _branch_from_git_dir(Path(os.path.join(d, line[len("gitdir:") :].strip())))
+            return Path(os.path.join(d, line[len("gitdir:") :].strip()))
         if _is_git_structure(d):
-            return _branch_from_git_dir(d)
+            return d
     return None
+
+
+def _resolve_git_dirs(
+    inv: _GitInvocation, git_dir: str | None, dirs: list[str] | None, ctx: _Ctx
+) -> list[Path | None] | None:
+    """The git dir for every candidate repo dir (None inside: no repo there); None
+    overall when the directory cannot be determined statically."""
+    if dirs is None or any(_is_dynamic(c) for c in inv.c_dirs):
+        return None
+    if git_dir is not None and _is_dynamic(git_dir):
+        return None
+    out: list[Path | None] = []
+    for d in dirs:
+        repo = d
+        for c in inv.c_dirs:
+            repo = os.path.join(repo, _expand_one(c, ctx))
+        if git_dir is None:
+            out.append(_git_dir_for_work_dir(repo))
+        else:
+            out.append(Path(os.path.join(repo, _expand_one(git_dir, ctx))))
+    return out
 
 
 def _current_branches(
     inv: _GitInvocation, git_dir: str | None, dirs: list[str] | None, ctx: _Ctx
 ) -> list[str | None]:
     """The current branch for every candidate repo dir (None: cannot be determined)."""
-    if dirs is None or any(_is_dynamic(c) for c in inv.c_dirs):
+    git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
+    if git_dirs is None:
         return [None]
-    if git_dir is not None and _is_dynamic(git_dir):
-        return [None]
-    out: list[str | None] = []
-    for d in dirs:
-        repo = d
-        for c in inv.c_dirs:
-            repo = os.path.join(repo, _expand_one(c, ctx))
-        if git_dir is None:
-            out.append(_branch_from_work_dir(repo))
-        else:
-            out.append(_branch_from_git_dir(Path(os.path.join(repo, _expand_one(git_dir, ctx)))))
-    return out
+    return [_branch_from_git_dir(g) if g is not None else None for g in git_dirs]
 
 
 @dataclass
@@ -744,7 +756,274 @@ def _push_reason(
     override = _config_override(inv, genv)
     if override:
         return f"git push without a refspec under {override} may push main/development"
-    return _branch_reason("git push without a refspec", inv, genv, dirs, ctx)
+    what = "git push without a refspec"
+    return _branch_reason(what, inv, genv, dirs, ctx) or _bare_config_reason(
+        what, inv, genv, dirs, ctx
+    )
+
+
+_PUSH_DEFAULTS = frozenset({"", "simple", "current", "upstream", "tracking", "nothing"})
+# push.default values under which branch.<cur>.merge decides the destination (unset = simple)
+_UPSTREAM_DEFAULTS = frozenset({"", "simple", "upstream", "tracking"})
+
+
+def _remote_push_risk(cfg: git_config.GitConfig) -> str | None:
+    for key, value in cfg.entries:
+        if not key.startswith("remote."):
+            continue
+        name = key.rpartition(".")[2]
+        if name == "mirror" and git_config.is_true(value):
+            return f"{key} = {value!r} mirrors every branch"
+        if name != "push":
+            continue
+        dst = _refspec_dst(value)
+        if dst is not None and (dst == ":" or "*" in dst or _protected_name(dst)):
+            return f"{key} = {value!r} may push main/development"
+    return None
+
+
+def _config_push_risk(cfg: git_config.GitConfig, branch: str | None) -> str | None:
+    """Why the git config makes a bare push reach main/development (None: it does not)."""
+    default = (cfg.get("push.default") or "").strip().lower()
+    if default == "matching":
+        return "push.default = matching pushes every matching branch"
+    if default not in _PUSH_DEFAULTS:
+        return f"push.default = {default!r} is not understood"
+    risk = _remote_push_risk(cfg)
+    if risk:
+        return risk
+    merge = cfg.get(f"branch.{branch}.merge") if branch else None
+    if merge and _protected_name(merge.strip()) and default in _UPSTREAM_DEFAULTS:
+        return f"branch.{branch}.merge = {merge} with push.default {default or 'unset'}"
+    return None
+
+
+def _bare_config_reason(
+    what: str, inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
+) -> str | None:
+    """Repo / user git config that makes a bare push reach main/development (or an
+    include / a config that cannot be parsed: fail closed)."""
+    git_dir = inv.git_dir if inv.git_dir is not None else genv.get("GIT_DIR")
+    git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
+    for gd in git_dirs or [None]:
+        try:
+            cfg = git_config.load(gd, follow_includes=False)
+        except git_config.GitConfigError as exc:
+            return f"{what}: git config cannot be read ({exc}); fail closed"
+        if cfg.includes:
+            return f"{what}: {cfg.includes[0]} uses include/includeIf (not followed; fail closed)"
+        branch = _branch_from_git_dir(gd) if gd is not None else None
+        risk = _config_push_risk(cfg, branch)
+        if risk:
+            return f"{what}: {risk}"
+    return None
+
+
+# git's builtin commands: aliases never shadow them, so they are not looked up.
+_GIT_BUILTINS = frozenset(
+    [
+        "add",
+        "am",
+        "annotate",
+        "apply",
+        "archive",
+        "backfill",
+        "bisect",
+        "blame",
+        "branch",
+        "bugreport",
+        "bundle",
+        "cat-file",
+        "check-attr",
+        "check-ignore",
+        "check-mailmap",
+        "check-ref-format",
+        "checkout",
+        "checkout-index",
+        "cherry",
+        "cherry-pick",
+        "citool",
+        "clean",
+        "clone",
+        "column",
+        "commit",
+        "commit-graph",
+        "commit-tree",
+        "config",
+        "count-objects",
+        "credential",
+        "credential-cache",
+        "credential-store",
+        "describe",
+        "diagnose",
+        "diff",
+        "diff-files",
+        "diff-index",
+        "diff-pairs",
+        "diff-tree",
+        "difftool",
+        "fast-export",
+        "fast-import",
+        "fetch",
+        "fetch-pack",
+        "filter-branch",
+        "fmt-merge-msg",
+        "for-each-ref",
+        "for-each-repo",
+        "format-patch",
+        "fsck",
+        "fsmonitor--daemon",
+        "gc",
+        "get-tar-commit-id",
+        "grep",
+        "gui",
+        "hash-object",
+        "help",
+        "hook",
+        "http-backend",
+        "imap-send",
+        "index-pack",
+        "init",
+        "init-db",
+        "instaweb",
+        "interpret-trailers",
+        "last-modified",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "mailinfo",
+        "mailsplit",
+        "maintenance",
+        "merge",
+        "merge-base",
+        "merge-file",
+        "merge-index",
+        "merge-one-file",
+        "merge-tree",
+        "mergetool",
+        "mktag",
+        "mktree",
+        "multi-pack-index",
+        "mv",
+        "name-rev",
+        "notes",
+        "pack-objects",
+        "pack-redundant",
+        "pack-refs",
+        "patch-id",
+        "prune",
+        "prune-packed",
+        "pull",
+        "push",
+        "range-diff",
+        "read-tree",
+        "rebase",
+        "reflog",
+        "refs",
+        "remote",
+        "repack",
+        "replace",
+        "replay",
+        "repo",
+        "request-pull",
+        "rerere",
+        "reset",
+        "restore",
+        "rev-list",
+        "rev-parse",
+        "revert",
+        "rm",
+        "send-email",
+        "send-pack",
+        "sh-i18n",
+        "sh-setup",
+        "shortlog",
+        "show",
+        "show-branch",
+        "show-index",
+        "show-ref",
+        "sparse-checkout",
+        "stage",
+        "stash",
+        "status",
+        "stripspace",
+        "submodule",
+        "survey",
+        "switch",
+        "symbolic-ref",
+        "tag",
+        "unpack-file",
+        "unpack-objects",
+        "update-index",
+        "update-ref",
+        "update-server-info",
+        "upload-archive",
+        "upload-pack",
+        "var",
+        "verify-commit",
+        "verify-pack",
+        "verify-tag",
+        "version",
+        "web--browse",
+        "whatchanged",
+        "worktree",
+        "write-tree",
+    ]
+)
+_MAX_ALIAS_DEPTH = 8
+
+
+def _command_line_aliases(configs: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for c in configs:
+        key, eq, value = c.partition("=")
+        if key.lower().startswith("alias.") and eq:
+            out[key[len("alias.") :].lower()] = value
+    return out
+
+
+def _alias_bodies(
+    name: str, cmdline: dict[str, str], cfgs: list[git_config.GitConfig]
+) -> list[str]:
+    if name in cmdline:
+        return [cmdline[name]]
+    return [b for cfg in cfgs for b in cfg.get_all(f"alias.{name}")]
+
+
+def _alias_reason(
+    inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
+) -> str | None:
+    """A non-builtin subcommand that is (through aliases) a shell alias or a push."""
+    sub = (inv.sub or "").lower()
+    if sub in _GIT_BUILTINS:
+        return None
+    git_dir = inv.git_dir if inv.git_dir is not None else genv.get("GIT_DIR")
+    git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
+    if git_dirs is None:
+        return f"git {sub}: not a builtin, and the repo holding its aliases is not known"
+    try:
+        cfgs = [git_config.load(gd, follow_includes=True) for gd in git_dirs or [None]]
+    except git_config.GitConfigError as exc:
+        return f"git {sub}: not a builtin, and git config cannot be read ({exc})"
+    cmdline = _command_line_aliases(inv.configs)
+    todo: list[str] = [sub]
+    seen: set[str] = set()
+    while todo and len(seen) < _MAX_ALIAS_DEPTH:
+        name = todo.pop()
+        seen.add(name)
+        for body in _alias_bodies(name, cmdline, cfgs):
+            text = body.strip()
+            if text.startswith("!"):
+                return f"git {sub}: alias.{name} is a shell alias ({text!r})"
+            if _PUSH_HINT_RE.search(text):
+                return f"git {sub}: alias.{name} = {text!r} runs push"
+            first = _parse_git(text.split()).sub
+            if first and first.lower() not in _GIT_BUILTINS and first.lower() not in seen:
+                todo.append(first.lower())
+    if todo:
+        return f"git {sub}: alias chain too deep to follow"
+    return None
 
 
 def _clean(word: str) -> str:
@@ -768,14 +1047,19 @@ def _check_git(
         ctx.any_push = ctx.any_push or "git with a dynamic subcommand"
         ctx.hit(CATEGORY_PUSH, f"git subcommand {inv.sub!r} is not statically known (may be push)")
         return
+    prefix = {m.group(1): m.group(2) for w in words[:gi] if (m := _ASSIGN_RE.match(w))}
+    genv = _GitEnv(prefix, session, ctx.env)
     if inv.sub != "push":
+        alias = _alias_reason(inv, genv, dirs, ctx)
+        if alias:
+            ctx.any_push = ctx.any_push or f"git {inv.sub} (alias)"
+            ctx.hit(CATEGORY_PUSH, alias)
         return
     ctx.any_push = ctx.any_push or "git push"
     if any(w.rsplit("/", 1)[-1] in ("xargs", "parallel") for w in words[:gi]):
         ctx.hit(CATEGORY_PUSH, "git push through xargs/parallel: its refspecs are not known")
         return
-    prefix = {m.group(1): m.group(2) for w in words[:gi] if (m := _ASSIGN_RE.match(w))}
-    reason = _push_reason(inv, _GitEnv(prefix, session, ctx.env), dirs, ctx)
+    reason = _push_reason(inv, genv, dirs, ctx)
     if reason:
         ctx.hit(CATEGORY_PUSH, reason)
 
@@ -883,11 +1167,92 @@ def _api_call(words: list[str]) -> tuple[str, str, list[str]] | None:
     return None
 
 
-def _check_api(words: list[str], ctx: _Ctx) -> None:
+_GRAPHQL_WRITE_RE = re.compile(r"\b(updateRefs?|deleteRef|createRef|mergePullRequest)\b")
+_MAX_BODY_BYTES = 1 << 20
+
+
+def _is_graphql(tool: str, args: list[str]) -> bool:
+    if tool == "gh api":
+        return "graphql" in args
+    return any(a.split("?", 1)[0].rstrip("/").endswith("/graphql") for a in args)
+
+
+def _body_files(args: list[str]) -> list[str]:
+    """Files a request reads its body / fields from: --input F, @F, k=@F."""
+    out: list[str] = []
+    for i, a in enumerate(args):
+        if a == "--input" and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--input="):
+            out.append(a.split("=", 1)[1])
+        elif a.startswith("@"):
+            out.append(a[1:])
+        elif "=@" in a:
+            out.append(a.split("=@", 1)[1])
+    return out
+
+
+def _read_body(name: str, roots: list[str]) -> str | None:
+    """The text of a body file (None: stdin, dynamic, or unreadable)."""
+    if not name or name == "-" or _is_dynamic(name):
+        return None
+    for path in _abs_forms(os.path.expanduser(name), roots):
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(_MAX_BODY_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+    return None
+
+
+def _check_graphql(tool: str, args: list[str], roots: list[str], ctx: _Ctx) -> None:
+    """A GraphQL ref mutation (or merge) can move main/development like a push."""
+    texts = list(args)
+    for name in _body_files(args):
+        body = _read_body(name, roots)
+        if body is None:
+            ctx.any_push = ctx.any_push or f"{tool} graphql"
+            ctx.hit(
+                CATEGORY_PUSH,
+                f"{tool} graphql body {name!r} cannot be read (may hold a ref mutation)",
+            )
+            return
+        texts.append(body)
+    match = next((m for t in texts if (m := _GRAPHQL_WRITE_RE.search(t))), None)
+    if match:
+        ctx.any_push = ctx.any_push or f"{tool} graphql {match.group(1)}"
+        ctx.hit(
+            CATEGORY_PUSH, f"{tool} graphql mutation {match.group(1)} can move main/development"
+        )
+
+
+def _check_gh(words: list[str], ctx: _Ctx) -> None:
+    """`gh repo sync` updates a branch of the target repo: main/development, or the default
+    branch when --branch is not given (an unknown default counts as main)."""
+    gi = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), None)
+    if gi is None or words[gi + 1 : gi + 3] != ["repo", "sync"]:
+        return
+    args = words[gi + 3 :]
+    branch = None
+    for i in range(len(args)):
+        value = _opt_value(args, i, "-b", "--branch")
+        if value is not None:
+            branch = value
+    ctx.any_push = ctx.any_push or "gh repo sync"
+    if branch is None:
+        ctx.hit(CATEGORY_PUSH, "gh repo sync without --branch updates the default branch (main)")
+    elif _is_dynamic(branch) or _protected_name(branch):
+        ctx.hit(CATEGORY_PUSH, f"gh repo sync --branch {branch!r} updates main/development")
+
+
+def _check_api(words: list[str], roots: list[str], ctx: _Ctx) -> None:
     call = _api_call(words)
     if call is None:
         return
     tool, method, args = call
+    if _is_graphql(tool, args):
+        _check_graphql(tool, args, roots, ctx)
+        return
     if method in ("GET", "HEAD") or not any(_API_REFS_RE.search(a) for a in args):
         return
     ctx.any_push = ctx.any_push or f"{tool} {method} to git/refs"
@@ -966,10 +1331,12 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
         ctx.hit(CATEGORY_PUSH, f"inline {cp.verb} code may run git push (target not known)")
     if cp.verb == "eval":
         texts.append(" ".join(cp.words))
+    # `git submodule foreach 'cmd'` runs cmd; other git words (commit messages) do not
+    runs_words = cp.verb != "git" or "foreach" in cp.words
     for w in words:
         if any(m in w for m in _SUBST_MARKERS):
             texts += _find_substitutions(w, quotes=False)[0]
-        elif cp.verb != "git" and any(c.isspace() for c in w) and _hints_push(w):
+        elif runs_words and any(c.isspace() for c in w) and _hints_push(w):
             texts.append(w)
     return list(dict.fromkeys(texts))
 
@@ -989,9 +1356,11 @@ def _scan_command(command: str, dirs: list[str] | None, ctx: _Ctx, depth: int) -
     for (raw_words, redirects), cp in zip(simple, cps, strict=True):
         visible += raw_words + redirects
         words = [_clean(w) for w in raw_words]
-        _check_write(cp, raw_words, _roots(cp, dirs, ctx), dirs is None, ctx)
+        roots = _roots(cp, dirs, ctx)
+        _check_write(cp, raw_words, roots, dirs is None, ctx)
         _check_git(words, dirs, session, ctx)
-        _check_api(words, ctx)
+        _check_gh(words, ctx)
+        _check_api(words, roots, ctx)
         for text in _nested_texts(cp, raw_words, ctx):
             _scan_command(text, dirs, ctx, depth + 1)
         _track_env(cp, raw_words, session)

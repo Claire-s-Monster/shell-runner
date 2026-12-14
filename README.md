@@ -1287,6 +1287,24 @@ right after the catalog, on every repo:
   `-f`/`-F`/`--input`, which imply POST) and `curl`/`wget`/`http` writes to
   `.../git/refs/heads/(main|development)` are denied the same way. Feature-branch
   pushes keep their tier.
+  - For a bare push the git config is read in-process (server env, no git subprocess):
+    the repo's `config` (the common dir for a worktree), `config.worktree` when
+    `extensions.worktreeConfig` is on, `~/.gitconfig` and
+    `${XDG_CONFIG_HOME:-~/.config}/git/config` (or `$GIT_CONFIG_GLOBAL`). It is denied
+    under `push.default = matching`, a `remote.<name>.push` refspec whose destination is
+    main/development or a wildcard, `remote.<name>.mirror = true`, or
+    `branch.<cur>.merge = refs/heads/main|development` with `push.default` upstream,
+    tracking, simple or unset. A config with `include`/`includeIf`, or one that cannot
+    be parsed, denies a bare push. Explicit feature refspecs are not affected.
+  - A git subcommand that is not a builtin is looked up as `alias.<name>` (following
+    alias chains, includes and `-c alias.x=...`): a shell alias (`!...`) or an alias
+    that mentions push is denied, as is an unknown subcommand when the config cannot be
+    read or the repo is not known.
+  - `gh api graphql` (and curl/wget/http to `.../graphql`) with `updateRef`,
+    `updateRefs`, `deleteRef`, `createRef` or `mergePullRequest` in the query, a field
+    or an `--input`/`@file` body is denied; an unreadable body (`--input -`) is too.
+  - `gh repo sync` is denied unless `--branch` names a feature branch (no `--branch`
+    syncs the default branch, taken to be main).
 - **`agent_gate_config_error`**: `policy.toml` is invalid, so every push is refused;
   the reason names the file and the error.
 
@@ -1316,9 +1334,24 @@ or one that drops a known repo, keeps the last good set (empty on a cold start).
 **Fail closed.** A missing `policy.toml` means no rules. Any other problem (TOML error,
 wrong type, unknown key, a version other than 1, mode other than `deny`/`flag`)
 makes the policy invalid and refuses pushes. Any error inside the gate itself denies
-the command (`agent_gate_config_error`). Like the rules files, this is best-effort
-shell parsing: a script, a git alias or a configured `push.default=matching` /
-`remote.*.push` refspec can evade it.
+the command (`agent_gate_config_error`).
+
+**Known gaps.** Like the rules files, this is best-effort shell parsing, not a sandbox:
+
+- Scripts and programs: `./deploy.sh`, `make release`, `pixi run x`, a Python program
+  that runs `git push` (only `-c` one-liners that mention git and push are caught), and
+  writes to the gate dir from code that builds the path at run time.
+- `gh pr merge` (a merge into main/development) is not gated yet: planned for PR2.
+- Other GitHub writers: the REST merge endpoints (`/merges`, `/pulls/N/merge`),
+  `gh workflow run` of a workflow that pushes, and other `gh` subcommands that change
+  branches.
+- The system git config (`/etc/gitconfig`) and `GIT_CONFIG_*` variables in the server
+  environment are not read; a `push.default`/`remote.*.push` set there evades the
+  bare-push check.
+- A git dir chosen through other git environment variables (`GIT_COMMON_DIR`, ...) or
+  an external `git-<name>` command on PATH that pushes.
+- Directory tracking is sequential and best-effort (`cd` inside a subshell, `pushd`
+  stacks), as described under "Rules files".
 
 ## License
 
