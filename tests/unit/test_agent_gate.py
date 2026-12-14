@@ -271,9 +271,133 @@ def test_detected_cold_start_empty(gate: Path) -> None:
     assert agent_gate.current_state().detected == frozenset()
 
 
-def test_detected_cold_start_broken_is_empty(gate: Path) -> None:
+def test_detected_cold_start_broken_sets_error(gate: Path) -> None:
     _write(gate / "detected.toml", '[repos."o/')
-    assert agent_gate.current_state().detected == frozenset()
+    state = agent_gate.current_state()
+    assert state.detected == frozenset()
+    assert state.detected_error is not None
+    assert "detected.toml" in state.detected_error
+    with pytest.raises(agent_gate.GateStateError):
+        agent_gate.gated_repos()
+
+
+def test_detected_cold_start_missing_is_empty_and_allowed(gate: Path) -> None:
+    state = agent_gate.current_state()
+    assert state.detected_error is None
+    assert agent_gate.gated_repos() == frozenset()
+
+
+def test_detected_cold_start_error_clears_when_fixed(gate: Path) -> None:
+    d = gate / "detected.toml"
+    _write(d, "garbage = [")
+    assert agent_gate.current_state().detected_error is not None
+    _write(d, _detected("o/r"))
+    _bump(d, 1)
+    assert agent_gate.current_state().detected_error is None
+    assert agent_gate.gated_repos() == {"o/r"}
+
+
+def test_detected_corrupt_after_good_keeps_last_good_without_error(gate: Path) -> None:
+    d = gate / "detected.toml"
+    _write(d, _detected("o/r"))
+    assert agent_gate.current_state().detected == {"o/r"}
+    _write(d, '[repos."o/')
+    _bump(d, 1)
+    state = agent_gate.current_state()
+    assert state.detected == {"o/r"}
+    assert state.detected_error is None
+    assert agent_gate.gated_repos() == {"o/r"}
+
+
+def test_gated_repos_unions_policy_and_detected(gate: Path) -> None:
+    _write(gate / "policy.toml", VALID_POLICY)
+    _write(gate / "detected.toml", _detected("a/b"))
+    assert agent_gate.gated_repos() == {"o/r", "o/other", "a/b"}
+
+
+def test_gated_repos_refuses_on_invalid_policy(gate: Path) -> None:
+    _write(gate / "policy.toml", "version = 9\n")
+    with pytest.raises(agent_gate.GateStateError):
+        agent_gate.gated_repos()
+
+
+MCP_GIT_DETECTED = (
+    'version = 1\n\n[repos."Owner/Repo"]\ndetected_at = "2026-12-01T00:00:00Z"\n'
+    '[repos."a/b"]\ndetected_at = "2026-12-02T00:00:00Z"\n'
+)
+
+
+def test_detected_mcp_git_shape_parses(gate: Path) -> None:
+    _write(gate / "detected.toml", MCP_GIT_DETECTED)
+    state = agent_gate.current_state()
+    assert state.detected_error is None
+    assert state.detected == {"owner/repo", "a/b"}
+
+
+def test_detected_without_version_still_accepted(gate: Path) -> None:
+    _write(gate / "detected.toml", _detected("o/r"))
+    assert agent_gate.current_state().detected == {"o/r"}
+
+
+BAD_DETECTED = {
+    "version_2": "version = 2\n" + _detected("o/r"),
+    "version_str": 'version = "1"\n' + _detected("o/r"),
+    "version_bool": "version = true\n" + _detected("o/r"),
+    "version_float": "version = 1.0\n" + _detected("o/r"),
+    "unknown_top_key": "version = 1\nextra = 1\n" + _detected("o/r"),
+    "unknown_entry_key": '[repos."o/r"]\ndetected_at = "t"\nsource = "x"\n',
+    "missing_detected_at": '[repos."o/r"]\n',
+    "detected_at_int": '[repos."o/r"]\ndetected_at = 5\n',
+    "bad_slug": '[repos."noslash"]\ndetected_at = "t"\n',
+    "repos_not_table": 'repos = "x"\n',
+}
+
+
+@pytest.mark.parametrize("text", BAD_DETECTED.values(), ids=BAD_DETECTED.keys())
+def test_detected_invalid_shapes(gate: Path, text: str) -> None:
+    _write(gate / "detected.toml", text)
+    state = agent_gate.current_state()
+    assert state.detected == frozenset()
+    assert state.detected_error is not None
+    with pytest.raises(agent_gate.GateStateError):
+        agent_gate.gated_repos()
+
+
+def test_policy_slugs_and_ruleset_names_normalised(gate: Path) -> None:
+    _write(
+        gate / "policy.toml",
+        'version = 1\n[gated]\nrepos = ["  Owner/Repo "]\nruleset_names = [" Agent-Gate "]\n'
+        '[[protected]]\nrepo = " O/R\t"\nmode = "deny"\npaths = ["src/**"]\n',
+    )
+    policy = agent_gate.current_state().policy
+    assert policy is not None
+    assert policy.gated_repos == ("owner/repo",)
+    assert policy.ruleset_names == ("agent-gate",)
+    assert policy.protected[0].repo == "o/r"
+
+
+def test_detected_slugs_normalised(gate: Path) -> None:
+    _write(gate / "detected.toml", _detected("  O/R ", "A/B"))
+    assert agent_gate.current_state().detected == {"o/r", "a/b"}
+
+
+def test_normalize_slug() -> None:
+    assert agent_gate.normalize_slug("  Owner/Repo\n") == "owner/repo"
+
+
+def test_gate_path_not_a_directory_is_policy_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setenv(agent_gate.GATE_DIR_ENV, str(blocker / "agent-gate"))
+    state = agent_gate.current_state()
+    assert state.policy is None
+    assert state.policy_error is not None
+    cls = _cls("git push origin feat", tmp_path)
+    _assert_gate(cls, agent_gate.CATEGORY_CONFIG)
+    with pytest.raises(agent_gate.GateStateError):
+        agent_gate.gated_repos()
 
 
 def test_detected_keeps_last_good(gate: Path) -> None:
