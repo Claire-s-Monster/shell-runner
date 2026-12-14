@@ -716,8 +716,72 @@ For a reusable approval bound to the script's content, see `approve_script` belo
     next to the `pyproject.toml` it finds, and the `uv.toml` of a `--directory`/`--project`
     directory. Also allowed: `--no-install-project`, `--no-install-workspace`,
     `--no-install-package PKG`, `--no-sources`, `--inexact`, `--verify-hashes`.
-  - Not yet pinned (tracked separately): `uvx`, `uv tool run`, `uv pip`, `uv sync`,
-    `uv build`.
+  - `uv --script`/`-s` is boolean: the next operand is the script (pinned); later options
+    belong to the script. `--index`, `--default-index`, `--index-url`/`-i` and
+    `--extra-index-url` (also `NAME=URL`) with a local path or `file:` URL make the command
+    non-durable (a regular file is pinned instead); `--find-links file:...` likewise.
+  - **uv and pip install/build family (#116).** Every other uv subcommand is handled:
+    - `uv sync|lock|build|add|remove` pin `pyproject.toml`, `uv.toml`, `uv.lock`,
+      `setup.cfg`, `.python-version` and `setup.py` (a script) at the project directory and
+      every ancestor up to the repository root (the first `.git`, never `$HOME` or above;
+      no such root within 8 levels is unpinnable). A missing file hashes as MISSING, so
+      creating one changes the pin. `uv build SRC` anchors on `SRC`. `uv venv` pins the
+      config and `.python-version`. `uvx` / `uv tool run` and `uv pip` pin the config files.
+    - `uv tree|export|version` lock and sync like `uv lock` unless `--frozen`, so they take
+      the same pins and rules (only `--frozen` is passive). `uv run` (unless `--no-project`
+      or `--script`) also pins `uv.lock`, `setup.cfg`, `setup.py` and `.python-version`, and
+      applies the `[tool.uv]` / `uv.lock` / dependency scans and the build-code rule below.
+      A `.python-version` value containing `/` or starting with `.`/`~` is an interpreter
+      path and is pinned as a script (MISSING while absent); a version request (`3.12`,
+      `cpython-3.12.1-linux-x86_64-gnu`, `>=3.11`) stays covered by the file's own pin; any
+      other text is unpinnable.
+    - **In-tree build code (non-durable).** `uv sync|lock|build|add|remove|tree|export|version`
+      and `uv run` (not `--no-install-project`, `--no-project`, `--script`, `--frozen` on the
+      read-only commands) are non-durable when the project root (the nearest directory with a
+      `pyproject.toml`/`setup.py`) has a `setup.py`, `build.rs`, `CMakeLists.txt` or
+      `meson.build`, `[tool.hatch.build.hooks.*]`, `[tool.hatch.build.targets.*.hooks.*]`,
+      `[tool.hatch.metadata.hooks.*]`, `[tool.setuptools]` `cmdclass`/`ext-modules`, a
+      `[tool.setuptools.dynamic]` `attr`, `[tool.pdm.build]` `setup-script`/`run-setuptools`,
+      `[tool.poetry]` `build`, `[tool.scikit-build]` or `[tool.maturin]`. `build.rs`,
+      `CMakeLists.txt` and `meson.build` are pinned (MISSING while absent), so creating one
+      changes the pin. Virtual projects (`[tool.uv] package = false`, or no `[build-system]`
+      and no `package = true`) are exempt. Plain hatchling, setuptools, flit_core, uv_build,
+      pdm-backend and poetry-core projects stay durable.
+    - `uv pip install|sync|compile`, `pip`/`pip3`/`pip3.12`/`python -m pip
+      install|download|wheel` pin `-r`/`-c`/`-b`/`--overrides` files and follow nested
+      `-r`/`-c` lines (resolved against the directory of the referencing file as named, not
+      its symlink target); a local directory argument or `-e DIR` pins `DIR/pyproject.toml`,
+      `setup.cfg`, `setup.py`, `build.rs`, `CMakeLists.txt` and `meson.build`. A `-r`/`-c`
+      operand named `pyproject.toml`/`*.toml`, `setup.cfg` or `setup.py`, at any nesting
+      level, is project metadata: non-durable. Requirements parsing follows pip: a comment
+      line is never continued by a trailing `\`; a UTF-8 BOM is stripped; a declared
+      `coding:` comment in the first two lines, or non-ASCII text before the first option, is
+      unpinnable. `pip config` is passive only for `list|get|debug` (edit/set/unset are
+      unpinnable); `pipx`, `py -m ...` and `python -m build|pipx` are unpinnable. Passive
+      `uv pip list|show|freeze|check|tree --python X` and `uv python find X` pin or refuse X.
+    - **Non-durable (approve once)**: a local path, `.`, archive, `file:`/URL/git argument,
+      `-e`/`--editable`, `--with`/`--from` of such code, `uv tool install|upgrade`,
+      `--system`, `--target`, `--prefix`, `--root`, `--user`, `--break-system-packages`,
+      `--all-packages`/`--package`; a requirements file naming local code, `-e`, or a local
+      or `file:` index/find-links; `uv.toml` or `[tool.uv]` with a local index/find-links,
+      `sources` with `path`/`git`/`url`/`workspace`, or `workspace.members`; `pyproject.toml`
+      with `[build-system] backend-path`, local `requires`, or a direct-reference dependency;
+      a `setup.py` project without a `[build-system]` table; a `uv.lock` with a path,
+      directory, editable (other than `.`), git, URL or local-registry source, or one that
+      does not parse; a dependency table at any depth (`*dependencies*`,
+      `dependency-metadata`) naming local code or a URL; `[tool.uv.pip]` / `[pip]`
+      `system = true`, `break-system-packages = true`, `target` or `prefix`. A
+      `python = "./path"` setting is pinned as a script.
+    - **Unpinnable**: an unknown flag or subcommand, a non-literal value, an unreadable,
+      non-UTF-8, unparseable or oversize (8 MiB) `uv.toml`/`pyproject.toml`/requirements file.
+    - Passive (nothing pinned): `uv python|cache|self|help|format|init`, `uv tree|export|
+      version --frozen`, `uv pip list|show|freeze|check|tree|uninstall`, `pip list|show|
+      freeze|check|uninstall|cache|debug|help|inspect`, `pip config list|get|debug`.
+    - Residual: user/global config (`~/.config/uv/uv.toml`, `/etc/pip.conf`,
+      `$VIRTUAL_ENV/pip.conf`) and the contents of a `backend-path` directory are not
+      pinned. Rules approved for `uv sync` etc., and for `uv run` rules approved before this
+      change, have no pins for the new files and prompt once more (the D5 one-time
+      re-approval).
 - **Not a boundary.** The security boundary is the approval itself plus the systemd
   sandbox (see above). Pinning narrows the approve/execute gap; it does not contain
   what an approved script does.

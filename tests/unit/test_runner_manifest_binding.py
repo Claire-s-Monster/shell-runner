@@ -372,6 +372,53 @@ def test_runner_plus_script_is_downgraded_to_one_shot(
     assert _execute(client, "uv run x.py", proj)["decision"] == "prompt_required"
 
 
+def test_uv_sync_rule_is_blocked_after_a_lockfile_change(
+    client: TestClient, db: Persistence, tmp_path: Path
+) -> None:
+    """#116 PR3: a `uv sync` rule binds pyproject.toml, uv.toml, uv.lock and the setup files; an
+    older rule whose map lacks them (the D5 rollout) is blocked until re-approved."""
+    proj = _project(tmp_path, "a", "pyproject.toml", "[project]\nname = 'p'\nversion = '0'\n")
+    (proj / "uv.lock").write_text("version = 1\n")
+    _grant(client, "uv sync", proj, "approve_template")
+    assert _preview(client, "uv sync", proj) == "would_execute"
+
+    (proj / "uv.lock").write_text("version = 1\n# edited\n")
+    assert _preview(client, "uv sync", proj) == "would_prompt"
+
+    (proj / "uv.lock").write_text("version = 1\n")
+    assert _preview(client, "uv sync", proj) == "would_execute"
+    stored = json.loads(_rows(db, "template_approvals")[0]["manifest_pins"])
+    assert str((proj / "uv.lock").resolve()) in stored
+    old = {
+        str((proj / "pyproject.toml").resolve()): stored[str((proj / "pyproject.toml").resolve())]
+    }
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("UPDATE template_approvals SET manifest_pins = ?", (json.dumps(old),))
+    assert _preview(client, "uv sync", proj) == "would_prompt"
+
+
+def test_uv_run_rule_from_before_pr3_prompts_once_more(
+    client: TestClient, db: Persistence, tmp_path: Path
+) -> None:
+    """#116 PR3 (D5): `uv run` now also binds uv.lock, setup files and .python-version; a rule
+    whose map holds only the old pyproject.toml pin is blocked until re-approved."""
+    proj = _project(tmp_path, "a", "pyproject.toml", "[project]\nname = 'p'\nversion = '0'\n")
+    _grant(client, "uv run pytest", proj, "approve_template")
+    assert _preview(client, "uv run pytest", proj) == "would_execute"
+    stored = json.loads(_rows(db, "template_approvals")[0]["manifest_pins"])
+    assert str((proj / "uv.lock").resolve()) in stored
+    pyproject = str((proj / "pyproject.toml").resolve())
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "UPDATE template_approvals SET manifest_pins = ?",
+            (json.dumps({pyproject: stored[pyproject]}),),
+        )
+    assert _preview(client, "uv run pytest", proj) == "would_prompt"
+    (proj / "uv.lock").write_text("version = 1\n")
+    _grant(client, "uv run pytest", proj, "approve_template")
+    assert _preview(client, "uv run pytest", proj) == "would_execute"
+
+
 def test_no_manifest_is_read_without_rule_rows(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

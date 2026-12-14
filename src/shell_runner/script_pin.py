@@ -85,6 +85,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import tomllib
 import warnings
 from dataclasses import dataclass, field, replace
 
@@ -2157,8 +2158,8 @@ _XARGS_VALUE = frozenset(
 )
 # xargs tails whose work is chosen by stdin (target/task names): never pinnable
 _XARGS_RUNNERS = frozenset(
-    {"make", "pixi", "uv", "npm", "yarn", "pnpm", "npx", "bunx", "pnpx", "go"}
-    | {"awk", "gawk", "mawk", "nawk"}
+    {"make", "pixi", "uv", "npm", "yarn", "pnpm", "npx", "bunx", "pnpx", "go", "uvx", "pip"}
+    | {"pip3", "awk", "gawk", "mawk", "nawk"}
 )
 _PIXI_VALUE = frozenset(
     {"--manifest-path", "-e", "--environment", "--color", "--pypi-keyring-provider", "--auth-file"}
@@ -2254,7 +2255,7 @@ def _scan_flag_values(
 _UV_VALUE = frozenset(
     {"--directory", "--project", "--with", "--with-editable", "--with-requirements", "--python"}
     | {"-p", "--package", "--env-file", "--index", "--default-index", "--index-url", "-i"}
-    | {"--extra-index-url", "--group", "--extra", "--no-group", "--exclude-newer", "--script"}
+    | {"--extra-index-url", "--group", "--extra", "--no-group", "--exclude-newer"}
     | {"--find-links", "-f", "--cache-dir", "--config-file", "--color", "--python-preference"}
     | {"--refresh-package", "--reinstall-package", "--upgrade-package", "-P"}
     | {"--no-extra", "--only-group", "--index-strategy", "--keyring-provider", "--resolution"}
@@ -2281,7 +2282,7 @@ _UV_RUN_FLAGS = _UV_GLOBAL_FLAGS | (
     | {"--active", "--no-active", "--no-index", "-U", "--upgrade", "--reinstall", "--refresh"}
     | {"--no-build-isolation", "--no-build", "--no-binary", "--only-binary", "--compile-bytecode"}
     | {"--no-install-project", "--no-install-workspace", "--no-sources", "--inexact"}
-    | {"--verify-hashes"}
+    | {"--verify-hashes", "--script"}  # --script is boolean: the next operand is the script
 )
 # Not allowlisted, so refused: --script-shell, --shell-mode, --node-options, --userconfig,
 # --use-yarnrc, --config.* (they change the shell, node binary or config file that runs it)
@@ -2333,6 +2334,454 @@ _UV_ALWAYS_PATH = frozenset({"--find-links", "-f", "--with-editable"})
 _ARCHIVE_SUFFIXES = (".whl", ".tar.gz", ".zip")
 _UV_PATHISH_FLAGS = frozenset({"--python", "-p", "--with", "--with-editable", "--find-links", "-f"})
 _UV_MODULE = frozenset({"-m", "--module"})
+_UV_INDEX_FLAGS = frozenset(
+    {"--index", "--default-index", "--index-url", "-i", "--extra-index-url"}
+)
+_UV_SCRIPT_FLAGS = frozenset({"--script", "-s"})
+_UV_DIR_FLAGS = frozenset({"--directory", "--project"})
+_UV_COLLECT = (
+    frozenset({"--directory", "--project", "--env-file"})
+    | _UV_FILE_FLAGS
+    | _UV_PATHISH_FLAGS
+    | _UV_INDEX_FLAGS
+)
+# uv / pip subcommands that only read or manage state outside the pinned project (#116 PR3)
+_UV_PASSIVE = frozenset(
+    {"python", "cache", "self", "help", "format", "init"} | {"generate-shell-completion"}
+)
+_UV_TOOL_PASSIVE = frozenset({"list", "dir", "uninstall", "update-shell"})
+_UV_PIP_PASSIVE = frozenset({"list", "show", "freeze", "check", "tree", "uninstall"})
+_PIP_PASSIVE = frozenset(
+    {"list", "show", "freeze", "check", "uninstall", "cache", "debug", "help", "inspect"}
+)
+_PIP_CONFIG_PASSIVE = frozenset(
+    {"list", "get", "debug"}
+)  # the others write config or exec an editor
+_PIP_RE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$")  # pip, pip3, pip3.12
+_UV_LOCK_READERS = frozenset({"tree", "export", "version"})  # lock and sync unless --frozen
+_UV_PROJECT_SUBS = frozenset({"sync", "build", "lock", "add", "remove", "venv"} | _UV_LOCK_READERS)
+_PY_VERSION_RE = re.compile(r"^[A-Za-z0-9<>=!][\w.+@*<>=!,\- ]*$")
+_UV_CONFIG_FILES = ("pyproject.toml", "uv.toml")
+_UV_PROJECT_FILES = (*_UV_CONFIG_FILES, "uv.lock", "setup.cfg", ".python-version")
+_UV_VENV_FILES = (*_UV_CONFIG_FILES, ".python-version")
+_UV_RUN_PROJECT_FILES = ("uv.lock", "setup.cfg", ".python-version")  # pyproject/uv.toml: manifest
+_UV_NO_PROJECT = frozenset({"--no-project"})
+_UV_NO_INSTALL_PROJECT = frozenset({"--no-install-project"})
+_BUILD_COMPANIONS = ("build.rs", "CMakeLists.txt", "meson.build")  # native builds a backend runs
+_UV_SELECT_FLAGS = frozenset({"--all-packages", "--package", "--workspace"})
+_UV_RUN_ONLY = frozenset({"--script", "-s", "-m", "--module", "--gui-script"})
+_UV_PROJECT_FLAGS = (_UV_RUN_FLAGS - _UV_RUN_ONLY) | {
+    "--dry-run",
+    "--check",
+    "--sdist",
+    "--wheel",
+    "--clear",
+    "--seed",
+    "--allow-existing",
+    "--relocatable",
+    "--no-readme",
+    "--workspace",
+    "--no-build-logs",
+    "--editable",
+    "--raw",
+    "--no-hashes",
+    "--no-header",
+    "--short",
+    "--no-dedupe",
+    "--outdated",
+    "--invert",
+    "--show-sizes",
+    "--no-emit-project",
+    "--no-emit-workspace",
+}
+_UV_PROJECT_VALUE = (
+    _UV_VALUE
+    | {"-r", "--requirement", "--requirements", "--out-dir", "-o", "--output-file"}
+    | {"--bump", "--output-format", "--format", "--depth", "--prune", "--no-emit-package"}
+    | {
+        "--bounds",
+        "--git",
+        "--rev",
+        "--tag",
+        "--branch",
+        "--optional",
+        "--python-version",
+    }
+)
+_UV_TOOL_FLAGS = _UV_RUN_FLAGS - _UV_RUN_ONLY
+_UV_TOOL_VALUE = _UV_VALUE | {"--from"}
+_UV_PIP_FLAGS = _UV_GLOBAL_FLAGS | {
+    "--system",
+    "--break-system-packages",
+    "--user",
+    "--no-deps",
+    "--reinstall",
+    "--refresh",
+    "-U",
+    "--upgrade",
+    "--no-index",
+    "--no-build-isolation",
+    "--no-build",
+    "--exact",
+    "--strict",
+    "--dry-run",
+    "--compile-bytecode",
+    "--no-compile-bytecode",
+    "--no-sources",
+    "--require-hashes",
+    "--verify-hashes",
+    "--no-verify-hashes",
+    "--universal",
+    "--no-header",
+    "--generate-hashes",
+    "--no-annotate",
+    "--all-extras",
+    "--emit-index-url",
+    "--emit-find-links",
+    "--no-strip-extras",
+    "--no-strip-markers",
+    "--emit-build-options",
+    "--emit-index-annotation",
+}
+_UV_PIP_VALUE = (
+    _UV_VALUE
+    | {"-r", "--requirement", "-e", "--editable", "--target", "--prefix"}
+    | {
+        "-o",
+        "--output-file",
+        "--python-version",
+        "--no-binary",
+        "--only-binary",
+        "--no-emit-package",
+        "--annotation-style",
+        "--constraint",
+        "--override",
+    }
+)
+_PIP_FLAGS = frozenset(
+    {"-q", "--quiet", "-qq", "-v", "--verbose", "-vv", "-vvv", "--no-color", "--isolated"}
+    | {"--disable-pip-version-check", "--no-cache-dir", "--no-input", "--no-deps", "--pre"}
+    | {"--upgrade", "-U", "--force-reinstall", "--ignore-installed", "-I", "--use-pep517"}
+    | {"--no-build-isolation", "--no-use-pep517", "--require-hashes", "--no-index", "--compile"}
+    | {"--no-warn-script-location", "--no-warn-conflicts", "--prefer-binary", "--no-compile"}
+    | {"--dry-run", "--ignore-requires-python", "--require-virtualenv", "--user", "--no-clean"}
+    | {"--break-system-packages", "--no-python-version-warning", "-h", "--help", "-V"}
+    | {"--version", "--check-build-dependencies"}
+)
+_PIP_VALUE = frozenset(
+    {"-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i", "--index-url"}
+    | {"--extra-index-url", "-f", "--find-links", "-t", "--target", "--prefix", "--root"}
+    | {"--src", "--trusted-host", "--proxy", "--retries", "--timeout", "--cache-dir", "--cert"}
+    | {"--exists-action", "--client-cert", "--upgrade-strategy", "--progress-bar", "--log"}
+    | {"--root-user-action", "--python-version", "--platform", "--implementation", "--abi"}
+    | {"--only-binary", "--no-binary", "-C", "--config-settings", "-d", "--dest", "-w"}
+    | {"--wheel-dir"}
+)
+# options that send the install outside the pinned project (system, target dir, user site)
+_PY_NON_DURABLE = frozenset(
+    {"--system", "--target", "-t", "--prefix", "--root", "--user", "--break-system-packages"}
+    | {"--src"}
+)
+_PY_REQ_FLAGS = frozenset(
+    {"-r", "--requirement", "--requirements", "-c", "--constraint", "--constraints"}
+    | {"--overrides", "--override", "-b", "--build-constraints", "--with-requirements"}
+)
+_PY_ALWAYS_LOCAL = frozenset({"-e", "--editable", "--with-editable", "--git"})
+_REQ_FILE_OPTIONS = frozenset({"-r", "--requirement", "-c", "--constraint", "--constraints"})
+_REQ_BENIGN_OPTIONS = frozenset(
+    {"--no-binary", "--only-binary", "--pre", "--prefer-binary", "--no-index", "--hash"}
+    | {"--trusted-host", "--use-feature", "--require-hashes", "--no-deps"}
+)
+_REQ_MAX_FILES = 32  # requirements files followed per command
+_PY_ARCHIVE_SUFFIXES = (".whl", ".tar.gz", ".tgz", ".zip", ".tar", ".tar.bz2", ".tar.xz", ".egg")
+_PY_SCHEME_RE = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
+_PY_EXTRAS_RE = re.compile(r"\[[\w,.\- ]*\]")
+_PY_LOCAL_TOOL_KEYS = frozenset({"path", "directory", "editable", "git", "url", "workspace"})
+_UV_INDEX_KEYS = frozenset({"index-url", "extra-index-url", "default-index", "url", "index"})
+_LOCK_LOCAL_SOURCES = frozenset({"path", "directory", "editable", "virtual"})
+
+
+def _py_spec_local(spec: str) -> bool:
+    """Whether a pip/uv requirement or install argument is code the pins do not cover: a path,
+    `.`, an archive, a URL / VCS spec, or a PEP 508 direct reference (`name @ url`)."""
+    head = spec.split(";", 1)[0].strip()
+    if not head:
+        return False
+    return (
+        "/" in head
+        or "\\" in head
+        or head.startswith((".", "~"))
+        or _PY_SCHEME_RE.match(head) is not None
+        or head.lower().endswith(_PY_ARCHIVE_SUFFIXES)
+        or ("@" in head and ":" in head.partition("@")[2])
+    )
+
+
+def _spec_literal(spec: str) -> bool:
+    """Like `_literal`, but a requirement may carry `[extras]` and a URL its `?query`."""
+    plain = _PY_EXTRAS_RE.sub("", spec)
+    if "?" in plain and "://" not in plain:
+        return False
+    return _literal(plain.replace("?", ""))
+
+
+def _local_index(value: str) -> bool:
+    """A package index given as a `file:` URL or a bare path instead of a remote URL."""
+    low = value.strip().lower()
+    return low.startswith("file:") or "://" not in low
+
+
+def _str_list(node: object) -> list[str]:
+    return [x for x in node if isinstance(x, str)] if isinstance(node, list) else []
+
+
+def _source_entry_local(node: object) -> bool:
+    if isinstance(node, dict):
+        return bool(node.keys() & _PY_LOCAL_TOOL_KEYS)
+    return isinstance(node, list) and any(_source_entry_local(n) for n in node)
+
+
+def _uv_scalar_risk(key: str, value: str) -> str | None:
+    """Why a string setting of a uv config table makes the command non-durable, else None."""
+    low = value.strip().lower()
+    if key in ("find-links", "find_links") and not low.startswith(("http://", "https://")):
+        return "find-links names a local directory or file"
+    if key in _UV_INDEX_KEYS and _local_index(value):
+        return f"{key} names a local index"
+    return None
+
+
+def _uv_pip_system_risk(name: str, node: object) -> str | None:
+    """`[pip]` settings that send installs to the system, a prefix or a target directory."""
+    if name in ("system", "break-system-packages") and node is True:
+        return f"pip.{name} installs outside the pinned project"
+    if name in ("target", "prefix") and isinstance(node, str):
+        return f"pip.{name} installs outside the pinned project"
+    return None
+
+
+def _is_dep_key(name: str) -> bool:
+    return "dependencies" in name or name == "dependency-metadata"
+
+
+def _uv_conf_risks(conf: dict[str, object]) -> tuple[list[str], list[str]]:
+    """(reasons it is non-durable, interpreter paths to pin) for a parsed uv.toml / [tool.uv].
+
+    Each node carries its key and whether it sits under a dependency table (`*dependencies*`,
+    `dependency-metadata`) at any depth."""
+    reasons: list[str] = []
+    pythons: list[str] = []
+    stack: list[tuple[str, bool, object]] = [("", False, conf)]
+    while stack:
+        key, dep, node = stack.pop()
+        if isinstance(node, dict):
+            for name, child in node.items():
+                if name == "sources":
+                    entries = child.values() if isinstance(child, dict) else [child]
+                    if any(_source_entry_local(e) for e in entries):
+                        reasons.append("sources name a path, git, URL or workspace package")
+                elif name == "workspace" and isinstance(child, dict) and "members" in child:
+                    reasons.append("workspace.members lists local packages")
+                elif key == "pip" and (risk := _uv_pip_system_risk(name, child)) is not None:
+                    reasons.append(risk)
+                else:
+                    stack.append((name, dep or _is_dep_key(name), child))
+        elif isinstance(node, list):
+            stack.extend((key, dep, child) for child in node)
+        elif isinstance(node, str):
+            if (reason := _uv_scalar_risk(key, node)) is not None:
+                reasons.append(reason)
+            elif dep and _py_spec_local(node):
+                reasons.append("a dependency names local code, a URL or a git repository")
+            elif key == "python" and ("/" in node or node.startswith((".", "~"))):
+                pythons.append(node)
+    return list(dict.fromkeys(reasons)), pythons
+
+
+def _virtual_project(doc: dict[str, object]) -> bool:
+    """A uv project that is not built or installed: `[tool.uv] package = false`, or no
+    `[build-system]` (and no `package = true`)."""
+    tool = doc.get("tool")
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    package = uv.get("package") if isinstance(uv, dict) else None
+    return package is False or ("build-system" not in doc and package is not True)
+
+
+def _table(node: object, *path: str) -> dict[str, object]:
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _build_hook_risks(doc: dict[str, object]) -> list[str]:
+    """In-tree build code a pyproject.toml declares: hooks, custom commands, extensions."""
+    out: list[str] = []
+    hatch = _table(doc, "tool", "hatch")
+    targets = _table(hatch, "build", "targets")
+    if (
+        _table(hatch, "build", "hooks")
+        or _table(hatch, "metadata", "hooks")
+        or any(_table(t, "hooks") for t in targets.values())
+    ):
+        out.append("[tool.hatch] declares build or metadata hooks")
+    setuptools = _table(doc, "tool", "setuptools")
+    dynamic = _table(setuptools, "dynamic")
+    if {"cmdclass", "ext-modules", "ext_modules"} & setuptools.keys() or any(
+        "attr" in _table(v) for v in dynamic.values()
+    ):
+        out.append("[tool.setuptools] declares cmdclass, extensions or an attr import")
+    pdm = _table(doc, "tool", "pdm", "build")
+    if {"setup-script", "run-setuptools"} & pdm.keys():
+        out.append("[tool.pdm.build] runs a setup script")
+    if "build" in _table(doc, "tool", "poetry"):
+        out.append("[tool.poetry] declares a build script")
+    tool = _table(doc, "tool")
+    if {"scikit-build", "maturin"} & tool.keys():
+        out.append("[tool.scikit-build] / [tool.maturin] builds native code")
+    return out
+
+
+def _pyproject_risks(doc: dict[str, object]) -> list[str]:
+    """Reasons a build of this pyproject.toml runs code that is not pinned."""
+    out: list[str] = []
+    build = doc.get("build-system")
+    if isinstance(build, dict):
+        if "backend-path" in build:
+            out.append("[build-system] backend-path names in-tree build code")
+        if any(_py_spec_local(r) for r in _str_list(build.get("requires"))):
+            out.append("[build-system] requires names local code, a URL or a git repository")
+    specs: list[str] = []
+    project = doc.get("project")
+    if isinstance(project, dict):
+        specs += _str_list(project.get("dependencies"))
+        optional = project.get("optional-dependencies")
+        for group in optional.values() if isinstance(optional, dict) else ():
+            specs += _str_list(group)
+    groups = doc.get("dependency-groups")
+    for group in groups.values() if isinstance(groups, dict) else ():
+        specs += _str_list(group)
+    if any(_py_spec_local(s) for s in specs):
+        out.append("a dependency names local code, a URL or a git repository")
+    return out
+
+
+def _lock_risks(doc: dict[str, object]) -> list[str]:
+    """Reasons a uv.lock resolves something that is not a registry package (the project itself,
+    `editable = "."` / `virtual = "."`, is the pinned project)."""
+    packages = doc.get("package")
+    out: list[str] = []
+    for pkg in packages if isinstance(packages, list) else ():
+        source = pkg.get("source") if isinstance(pkg, dict) else None
+        for key, value in source.items() if isinstance(source, dict) else ():
+            local_registry = key == "registry" and (
+                not isinstance(value, str) or _local_index(value)
+            )
+            if (
+                key in ("git", "url")
+                or local_registry
+                or (key in _LOCK_LOCAL_SOURCES and value != ".")
+            ):
+                out.append(f"has a {key} source")
+    return list(dict.fromkeys(out))
+
+
+def _opt_scan(
+    args: list[str], flags: frozenset[str], values: frozenset[str], *, stop: bool
+) -> tuple[list[tuple[str, str]], list[str]] | None:
+    """(options as (name, value), operands) of a uv/pip command line; None for an option outside
+    the allowlists. `stop` ends the options at the first operand (the rest are operands)."""
+    opts: list[tuple[str, str]] = []
+    operands: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            operands += args[i + 1 :]
+            break
+        if not a.startswith("-") or a == "-":
+            if stop:
+                operands += args[i:]
+                break
+            operands.append(a)
+            i += 1
+            continue
+        name, eq, val = a.partition("=")
+        if name in values:
+            if not eq and i + 1 >= len(args):
+                return None
+            opts.append((name, val if eq else args[i + 1]))
+            i += 1 if eq else 2
+        elif name in flags:
+            opts.append((name, ""))
+            i += 1
+        elif not a.startswith("--") and a[:2] in values:  # `-rreq.txt`
+            opts.append((a[:2], a[2:]))
+            i += 1
+        else:
+            return None
+    return opts, operands
+
+
+def _dir_values(opts: list[tuple[str, str]], flag: str) -> list[str]:
+    return [value for name, value in opts if name == flag]
+
+
+def _python_flag_values(args: list[str]) -> list[str]:
+    """Values of `--python X` / `--python=X` / `-p X` / `-pX` among raw uv arguments."""
+    out: list[str] = []
+    for i, a in enumerate(args):
+        if a in ("--python", "-p") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--python="):
+            out.append(a.partition("=")[2])
+        elif a.startswith("-p") and not a.startswith("--") and len(a) > 2:
+            out.append(a[2:])
+    return out
+
+
+def _req_lines(text: str) -> list[str]:
+    """The logical lines of a requirements file: continuations joined, comments dropped. As in
+    pip's join_lines, a comment line is never continued."""
+    joined: list[str] = []
+    pending: list[str] = []
+    for raw in text.splitlines():
+        comment = raw.lstrip().startswith("#")
+        if raw.endswith("\\") and not comment:
+            pending.append(raw.strip("\\"))
+            continue
+        joined.append("".join([*pending, " " + raw if comment else raw]))
+        pending = []
+    if pending:
+        joined.append("".join(pending))
+    lines = (re.sub(r"(^|\s)#.*$", "", line).strip() for line in joined)
+    return [line for line in lines if line]
+
+
+_REQ_CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+
+
+def _req_encoding_risk(text: str) -> bool:
+    """A declared source encoding (pip honours it) or a non-ASCII character before the first
+    option line: the file may be decoded differently by the installer."""
+    lines = text.splitlines()
+    if any(_REQ_CODING_RE.match(line) for line in lines[:2]):
+        return True
+    for line in lines:
+        if line.lstrip().startswith("-"):
+            return False
+        if not line.isascii():
+            return True
+    return False
+
+
+def _req_option(line: str) -> tuple[str, str]:
+    """(option, value) of a requirements-file option line (`-r f`, `--index-url=u`, `-e./x`)."""
+    if line.startswith("--"):
+        m = re.match(r"(--[^\s=]+)(?:\s*=\s*|\s+)?(.*)$", line)
+        return (m.group(1), m.group(2).strip()) if m else (line, "")
+    return line[:2], line[2:].strip()
+
+
 _NPM_RUN = frozenset(
     {"run", "run-script", "rum", "urn", "test", "t", "tst", "start", "stop", "restart"}
 )
@@ -2856,7 +3305,7 @@ _DATA_HEADS = frozenset(
     {"echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "ls", "which", "type", "whereis"}
     | {"man", "file", "stat", "wc", "head", "tail", "diff", "cmp", "sort", "uniq", "cut", "tr"}
     | {"jq", "less", "more", "tee", "test", "[", "[[", "read", "true", "false", "pwd", "date"}
-    | {"git", "pip", "pip3", "conda", "mamba", "apt", "apt-get", "dpkg", "brew", "cargo", "gh"}
+    | {"git", "conda", "mamba", "apt", "apt-get", "dpkg", "brew", "cargo", "gh"}
     | {"rm", "cp", "mv", "mkdir", "rmdir", "touch", "chmod", "chown", "ln", "kill", "pkill"}
     | {"pgrep", "ps", "mkfifo", "tar", "curl", "wget", "export", "unset", "set", "declare"}
     | {"local", "readonly", "typeset", "return", "exit", "sleep", "id", "whoami", "hostname"}
@@ -2864,7 +3313,7 @@ _DATA_HEADS = frozenset(
 )
 _RUNNER_NAMES = frozenset(
     {"awk", "gawk", "mawk", "nawk", "sed", "make", "pixi", "uv", "npm", "npx", "bunx", "pnpx"}
-    | {"yarn", "pnpm", "find", "xargs", "eval", "source", ".", "go"}
+    | {"yarn", "pnpm", "find", "xargs", "eval", "source", ".", "go", "uvx", "pip", "pip3", "pipx"}
 )
 
 
@@ -2894,7 +3343,12 @@ def _names_launcher(word: str) -> bool:
         if cand == ".":
             continue  # only the source builtin as a command head; as an argument it is a path
         name = posixpath.basename(cand)
-        if _family(name) is not None or name in _RUNNER_NAMES or name in _WRAPPERS:
+        if (
+            _family(name) is not None
+            or name in _RUNNER_NAMES
+            or name in _WRAPPERS
+            or _PIP_RE.match(name)
+        ):
             return True
     return False
 
@@ -3438,6 +3892,12 @@ class _Analyzer:
             self.runner(base, args, depth)
         elif base in ("npx", "bunx", "pnpx"):
             self.pm_inner("exec", args, depth)
+        elif base == "uvx":
+            self.uvx(args)
+        elif _PIP_RE.match(base):
+            self.pip(args)
+        elif base == "pipx" or (base == "py" and any(a.startswith("-m") for a in args)):
+            self.unpin(f"{base} runs installers and tools that are not modelled")
         elif base not in _DATA_HEADS:
             self.unknown_head(base, args, depth)
 
@@ -3644,6 +4104,10 @@ class _Analyzer:
             self.inline_code(spec, operand, depth)
         elif kind == "module" and operand is not None:
             self.module(operand)
+            if spec.lang == "python" and operand in ("pip", "uv"):
+                self.module_tool(operand, args, depth)
+            elif spec.lang == "python" and operand in ("build", "pipx"):
+                self.unpin(f"python -m {operand} runs a build backend or tool that is not modelled")
         elif kind in ("stdin", "stdin!"):
             self.stdin(cmd, explicit=kind == "stdin!", depth=depth)
 
@@ -4185,6 +4649,7 @@ class _Analyzer:
             or is_direct
             or _family(name) is not None
             or name in _XARGS_RUNNERS
+            or _PIP_RE.match(name)
         ):
             self.unpin("xargs feeds arguments to a script, interpreter or runner")
 
@@ -4242,18 +4707,24 @@ class _Analyzer:
             self.node_pm(tool, args, depth)
 
     def uv(self, args: list[str], depth: int) -> None:
-        collect = frozenset({"--directory", "--project", "--script", "--env-file"})
-        collect |= _UV_FILE_FLAGS | _UV_PATHISH_FLAGS
         if _unknown_leading_flag(args, _UV_GLOBAL_FLAGS, _UV_GLOBAL_VALUE):
             self.unpin("unrecognised uv option before the subcommand")
             return
-        sub, rest, got = _split_runner(args, _UV_VALUE, collect)
-        if sub != "run":
-            return
+        sub, rest, got = _split_runner(args, _UV_VALUE, _UV_COLLECT)
+        if sub == "run":
+            self.uv_run(rest, got, depth)
+        elif sub is not None:
+            saved = list(self.bases)
+            try:
+                self.uv_other(sub, rest, got)
+            finally:
+                self.bases = saved
+
+    def uv_run(self, rest: list[str], got: list[tuple[str, str]], depth: int) -> None:
         if _unknown_leading_flag(rest, _UV_RUN_FLAGS, _UV_VALUE):
             self.unpin("unrecognised uv run option before the script")
             return
-        task, rest2, got2 = _split_runner(rest, _UV_VALUE, collect)
+        task, rest2, got2 = _split_runner(rest, _UV_VALUE, _UV_COLLECT)
         got += got2
         dirs = [v for k, v in got if k in ("--directory", "--project")]
         saved = list(self.bases)
@@ -4269,13 +4740,19 @@ class _Analyzer:
                     self._ref(d, "search", ("uv.toml",))
             self.bases = extended
             for k, v in got:
-                if k == "--script":
-                    self.add_file(v)
-                elif k == "--env-file":
+                if k == "--env-file":
                     self.env_file(v)
+                elif k in _UV_INDEX_FLAGS:
+                    self.uv_index(k, v)
                 elif k in _UV_FILE_FLAGS or k in _UV_PATHISH_FLAGS:
                     self.uv_path(k, v)
-            if task is not None and _leading_has(rest, _UV_MODULE, _UV_VALUE):
+            standalone = _leading_has(rest, _UV_SCRIPT_FLAGS | _UV_NO_PROJECT, _UV_VALUE)
+            if not standalone:  # the project is synced: its lockfile and build files count
+                builds = not _leading_has(rest, _UV_NO_INSTALL_PROJECT, _UV_VALUE)
+                self.uv_pins(dirs, _UV_RUN_PROJECT_FILES, project=True, builds=builds)
+            if task is not None and _leading_has(rest, _UV_SCRIPT_FLAGS, _UV_VALUE):
+                self.add_file(task)  # --script is boolean: the operand is the script
+            elif task is not None and _leading_has(rest, _UV_MODULE, _UV_VALUE):
                 inner = ["python", "-m", task, *rest2]
                 self.command(inner, _Simple(list(inner)), depth)
             elif task is not None and task.endswith(".py"):
@@ -4301,11 +4778,578 @@ class _Analyzer:
         if not _literal(value):
             self.unpin(f"uv {flag} value {value!r} is not a literal path")
             return
+        if value.lower().startswith("file:"):
+            self.non_durable(f"uv {flag} {value} names a local directory or file URL")
+            return
         paths = _ref_paths(ScriptRef(value, tuple(self.bases)), self.cwd)
         if any(_is_regular(p) for p in paths):
             self.add_file(value, script=False)
         else:
             self.unpin(f"uv {flag} {value} is not a regular file")
+
+    def uv_index(self, flag: str, value: str, *, links: bool = False) -> None:
+        """A package index / find-links option: a local path or `file:` URL is code the pins do
+        not cover (non-durable), except a regular file, which is pinned. `NAME=URL` is accepted."""
+        spec = value if links else re.sub(r"^[\w.-]+=(?=.)", "", value)
+        if not _literal(spec):
+            self.unpin(f"{flag} value {spec!r} is not a literal URL or path")
+            return
+        low = spec.lower()
+        local = not low.startswith(("http://", "https://")) if links else _local_index(spec)
+        if not local:
+            return
+        paths = (
+            []
+            if low.startswith("file:")
+            else _ref_paths(ScriptRef(spec, tuple(self.bases)), self.cwd)
+        )
+        if any(_is_regular(p) for p in paths):
+            self.add_file(spec, script=False)
+        else:
+            self.non_durable(f"{flag} {spec} names a local package index or directory")
+
+    def uv_other(self, sub: str, rest: list[str], got: list[tuple[str, str]]) -> None:
+        """A uv subcommand other than `run` (#116): pin the project config, lockfile and build
+        files it reads, mark local/system installs non-durable, refuse what is not modelled."""
+        if sub in _UV_LOCK_READERS and "--frozen" in rest:
+            return  # reads the lockfile as it is: no lock, no sync, no build
+        if sub == "python":
+            self.uv_python(rest, got)
+            return
+        if sub in _UV_PASSIVE:
+            return
+        if not self.uv_chdir(got):
+            return
+        if sub == "tool":
+            self.uv_tool(rest, got)
+        elif sub == "pip":
+            self.uv_pip(rest, got)
+        elif sub in _UV_PROJECT_SUBS:
+            self.uv_project(sub, rest, got)
+        else:
+            self.unpin(f"uv {sub} is not a modelled subcommand")
+
+    def uv_python(self, rest: list[str], got: list[tuple[str, str]]) -> None:
+        """`uv python ...` manages interpreters, but `--python X` and `uv python find X` run X."""
+        if not self.uv_chdir(got):
+            return
+        for value in _python_flag_values(rest):
+            self.uv_path("--python", value)
+        operands = [a for a in rest if not a.startswith("-")]
+        if operands[:1] == ["find"]:
+            for value in operands[1:]:
+                self.uv_path_value("--python", value)
+
+    def uv_chdir(self, opts: list[tuple[str, str]]) -> bool:
+        """Apply the last `--directory` to the bases (as `uv run` does); False (and unpinnable)
+        when a --directory/--project value is not a literal path."""
+        for flag, value in opts:
+            if flag in _UV_DIR_FLAGS and not _literal(value):
+                self.unpin(f"uv {flag} value {value!r} is not a literal path")
+                return False
+        directory = next((v for k, v in reversed(opts) if k == "--directory"), None)
+        if directory is not None:
+            self.bases = _extend_bases(self.bases, directory)
+        return True
+
+    def uvx(self, args: list[str]) -> None:
+        saved = list(self.bases)
+        try:
+            self.uv_tool_run(args, [])
+        finally:
+            self.bases = saved
+
+    def uv_tool(self, rest: list[str], got: list[tuple[str, str]]) -> None:
+        scan = _opt_scan(rest, _UV_TOOL_FLAGS, _UV_TOOL_VALUE, stop=True)
+        if scan is None or not scan[1]:
+            self.unpin("unrecognised uv tool option or missing subcommand")
+            return
+        opts, operands = scan
+        sub, tail = operands[0], operands[1:]
+        if sub == "run":
+            self.uv_tool_run(tail, [*got, *opts])
+        elif sub in ("install", "upgrade"):
+            self.non_durable(f"uv tool {sub} installs a persistent tool outside the pinned project")
+        elif sub not in _UV_TOOL_PASSIVE:
+            self.unpin(f"uv tool {sub} is not a modelled subcommand")
+
+    def uv_tool_run(self, args: list[str], pre: list[tuple[str, str]]) -> None:
+        """`uvx` / `uv tool run`: the project config is read; a --from/--with that is local code
+        or a URL, or a tool name that is a path, is non-durable (a registry name is durable)."""
+        scan = _opt_scan(args, _UV_TOOL_FLAGS, _UV_TOOL_VALUE, stop=True)
+        if scan is None:
+            self.unpin("unrecognised uvx / uv tool run option before the tool name")
+            return
+        opts, operands = scan
+        if not self.uv_chdir(opts):
+            return
+        allopts = [*pre, *opts]
+        self.py_opts(allopts)
+        self.uv_pins(_dir_values(allopts, "--project"), _UV_CONFIG_FILES)
+        if operands:
+            self.py_spec(operands[0])
+
+    def uv_project(self, sub: str, rest: list[str], got: list[tuple[str, str]]) -> None:
+        """sync / lock / build / add / remove / venv."""
+        scan = _opt_scan(rest, _UV_PROJECT_FLAGS, _UV_PROJECT_VALUE, stop=False)
+        if scan is None:
+            self.unpin(f"unrecognised uv {sub} option")
+            return
+        opts, operands = scan
+        if not self.uv_chdir(opts):
+            return
+        allopts = [*got, *opts]
+        self.py_opts(allopts)
+        if any(flag in _UV_SELECT_FLAGS for flag, _ in opts):
+            self.non_durable(f"uv {sub} selects workspace members, which are not modelled")
+        dirs = _dir_values(allopts, "--project")
+        if not self.uv_operands(sub, operands, dirs):
+            return
+        if sub == "venv":
+            self.uv_pins(dirs, _UV_VENV_FILES)
+        else:
+            builds = not any(flag in _UV_NO_INSTALL_PROJECT for flag, _ in opts)
+            self.uv_pins(dirs, _UV_PROJECT_FILES, project=True, builds=builds)
+
+    def uv_operands(self, sub: str, operands: list[str], dirs: list[str]) -> bool:
+        """Check the operands of a project subcommand; `uv build SRC` anchors on SRC."""
+        if sub == "add":
+            for operand in operands:
+                self.py_spec(operand)
+        elif sub == "remove":
+            if not all(_spec_literal(o) for o in operands):
+                self.unpin("uv remove argument is not a literal package name")
+        elif sub in ("build", "venv", "version") and len(operands) <= 1:
+            if sub == "build" and operands:
+                return self.uv_build_source(operands[0], dirs)
+        elif operands:
+            self.unpin(f"uv {sub} does not take these operands")
+        return not self.plan.unpinnable
+
+    def uv_build_source(self, source: str, dirs: list[str]) -> bool:
+        if not _literal(source):
+            self.unpin(f"uv build source {source!r} is not a literal path")
+            return False
+        targets = [
+            os.path.realpath(os.path.join(r, os.path.expanduser(source))) for r in self.roots()
+        ]
+        if any(_is_directory(t) for t in targets):
+            dirs.append(source)
+        elif any(_is_regular(t) for t in targets):
+            self.py_spec(source, always=True)
+        else:
+            self.unpin(f"uv build source {source} does not exist")
+        return not self.plan.unpinnable
+
+    def uv_pip(self, rest: list[str], got: list[tuple[str, str]]) -> None:
+        scan = _opt_scan(rest, _UV_PIP_FLAGS, _UV_PIP_VALUE, stop=True)
+        if scan is None or not scan[1]:
+            self.unpin("unrecognised uv pip option or missing subcommand")
+            return
+        lead, operands = scan
+        sub, tail = operands[0], operands[1:]
+        if sub in _UV_PIP_PASSIVE:
+            if any(a.partition("=")[0] in _PY_NON_DURABLE for a in rest):
+                self.non_durable(f"uv pip {sub} acts on the system or a target directory")
+            for value in _python_flag_values(rest):
+                self.uv_path("--python", value)  # the interpreter is run to inspect it
+            return
+        scan2 = _opt_scan(tail, _UV_PIP_FLAGS, _UV_PIP_VALUE, stop=False)
+        if sub not in ("install", "sync", "compile") or scan2 is None:
+            self.unpin(f"unrecognised uv pip {sub} subcommand or option")
+            return
+        opts, specs = scan2
+        if not self.uv_chdir([*lead, *opts]):
+            return
+        allopts = [*got, *lead, *opts]
+        self.py_opts(allopts)
+        for spec in specs:
+            if sub == "install":
+                self.py_spec(spec)
+            else:
+                self.req_file(spec)
+        self.uv_pins(_dir_values(allopts, "--project"), _UV_CONFIG_FILES)
+
+    def pip(self, args: list[str]) -> None:
+        """pip / pip3 / python -m pip."""
+        scan = _opt_scan(args, _PIP_FLAGS, _PIP_VALUE, stop=True)
+        if scan is None:
+            self.unpin("unrecognised pip option before the subcommand")
+            return
+        lead, operands = scan
+        if not operands or operands[0] in _PIP_PASSIVE:
+            return
+        sub = operands[0]
+        if sub == "config":
+            self.pip_config(operands[1:])
+            return
+        scan2 = _opt_scan(operands[1:], _PIP_FLAGS, _PIP_VALUE, stop=False)
+        if sub not in ("install", "download", "wheel") or scan2 is None:
+            self.unpin(f"unrecognised pip {sub} subcommand or option")
+            return
+        opts, specs = scan2
+        self.py_opts([*lead, *opts])
+        for spec in specs:
+            self.py_spec(spec)
+
+    def pip_config(self, args: list[str]) -> None:
+        """`pip config`: list/get/debug only read; edit runs an editor, set/unset write config."""
+        scan = _opt_scan(args, _PIP_FLAGS, _PIP_VALUE, stop=False)
+        if scan is None or not scan[1] or scan[1][0] not in _PIP_CONFIG_PASSIVE:
+            self.unpin("pip config other than list, get or debug edits configuration")
+
+    def module_tool(self, name: str, args: list[str], depth: int) -> None:
+        """`python -m pip ...` / `python -m uv ...`: the arguments after the module name."""
+        for i, arg in enumerate(args):
+            nxt = args[i + 1 : i + 2]
+            if (
+                arg.startswith("-")
+                and not arg.startswith("--")
+                and arg.endswith("m")
+                and nxt == [name]
+            ):
+                tail = args[i + 2 :]
+            elif arg.startswith("-") and not arg.startswith("--") and arg.endswith("m" + name):
+                tail = args[i + 1 :]
+            else:
+                continue
+            if name == "pip":
+                self.pip(tail)
+            else:
+                self.uv(tail, depth)
+            return
+        self.unpin(f"python -m {name} arguments cannot be located")
+
+    def py_opts(self, opts: list[tuple[str, str]]) -> None:
+        """Options common to uv / pip install-like commands."""
+        for flag, value in opts:
+            if flag in _PY_NON_DURABLE:
+                self.non_durable(f"{flag} installs outside the pinned project")
+            elif flag in _PY_REQ_FLAGS:
+                self.req_file(value)
+            elif flag in _PY_ALWAYS_LOCAL:
+                self.py_spec(value, always=True)
+            elif flag == "--from":
+                self.py_spec(value)
+            elif flag == "--with":
+                for part in value.split(","):
+                    self.py_spec(part)
+            elif flag in _UV_INDEX_FLAGS:
+                self.uv_index(flag, value)
+            elif flag in ("-f", "--find-links"):
+                self.uv_index(flag, value, links=True)
+            elif flag == "--config-file":
+                self.uv_config_file(value)
+            elif flag == "--env-file":
+                self.env_file(value)
+            elif flag in ("--python", "-p"):
+                self.uv_path(flag, value)
+
+    def uv_config_file(self, value: str) -> None:
+        self.uv_path("--config-file", value)
+        if _literal(value):
+            for path in _ref_paths(ScriptRef(value, tuple(self.bases)), self.cwd):
+                if _is_regular(path):
+                    self.uv_scan_toml(path, pyproject=False, project=False)
+
+    def py_spec(self, spec: str, *, always: bool = False, shell: bool = True) -> None:
+        """An install argument: local code, an archive, a URL or git spec is non-durable (and a
+        local directory has its build files pinned); a registry requirement is not."""
+        spec = spec.strip()
+        if shell and not _spec_literal(spec):
+            self.unpin(f"install argument {spec!r} is not a literal package spec or path")
+        elif always or _py_spec_local(spec) or "${" in spec:
+            self.non_durable(f"install argument {spec!r} is code the pins do not cover")
+            self.local_pin(spec)
+
+    def roots(self) -> list[str]:
+        """The cwd and every cd base, physically resolved."""
+        roots = [self.cwd, *(os.path.join(self.cwd, os.path.expanduser(b)) for b in self.bases)]
+        return list(dict.fromkeys(os.path.realpath(r) for r in roots))
+
+    def local_pin(self, spec: str) -> None:
+        """Pin the build files of a local directory install (and a local archive itself)."""
+        path = _PY_EXTRAS_RE.sub("", spec.split(";", 1)[0].strip())
+        if path.lower().startswith("file:"):
+            path = re.sub(r"^file:(//)?", "", path, flags=re.I)
+        elif _PY_SCHEME_RE.match(path) or "@" in path:
+            return
+        if not path or not _literal(path):
+            return
+        for root in self.roots():
+            target = os.path.realpath(os.path.join(root, os.path.expanduser(path)))
+            if _is_directory(target):
+                for name in ("pyproject.toml", "setup.cfg", *_BUILD_COMPANIONS):
+                    join = posixpath.join(target, name)
+                    self.emit(ScriptRef(join, (), required=False, script=False))
+                self.pm_script(posixpath.join(target, "setup.py"))
+            elif _is_regular(target):
+                self.emit(ScriptRef(target, (), required=False, script=False))
+
+    def pin_regular(self, path: str, what: str) -> list[str]:
+        """Pin a literal regular file named on the command line; its real paths ([] and
+        unpinnable when it is not one)."""
+        if not _literal(path):
+            self.unpin(f"{what} {path!r} is not a literal path")
+            return []
+        found = [
+            p for p in _ref_paths(ScriptRef(path, tuple(self.bases)), self.cwd) if _is_regular(p)
+        ]
+        if not found:
+            self.unpin(f"{what} {path} is not a regular file")
+            return []
+        self.add_file(path, script=False)
+        return found
+
+    def req_metadata(self, path: str, here: str | None) -> None:
+        """A requirements operand that is project metadata (`pyproject.toml`, `setup.cfg`,
+        `setup.py`): the installer reads it through the build backend, so it is non-durable."""
+        name = posixpath.basename(path)
+        self.non_durable(f"requirements input {name} is project metadata that may run the backend")
+        script = name == "setup.py"
+        if here is None:
+            if script:
+                self.add_file(path)
+            else:
+                self.pin_regular(path, "project metadata file")
+            return
+        target = os.path.realpath(posixpath.join(here, os.path.expanduser(path)))
+        if _is_regular(target):
+            self.emit(ScriptRef(target, (), required=False, script=script))
+        else:
+            self.unpin(f"project metadata file {path} is not a regular file")
+
+    def req_targets(self, path: str, here: str | None) -> list[tuple[str, str]]:
+        """(real path, unresolved directory) of a requirements file; pip and uv resolve its own
+        includes against the directory of the name as given, not of the symlink target."""
+        if here is None:
+            if not self.pin_regular(path, "requirements file"):
+                return []
+            candidates = [posixpath.join(r, os.path.expanduser(path)) for r in self.roots()]
+        else:
+            candidates = [posixpath.join(here, os.path.expanduser(path))]
+        found = [
+            (real, posixpath.dirname(c))
+            for c in candidates
+            if _is_regular(real := os.path.realpath(c))
+        ]
+        if here is not None:
+            if found:
+                self.emit(ScriptRef(found[0][0], (), required=False, script=False))
+            else:
+                self.unpin(f"requirements file {path} is not a regular file")
+        return found
+
+    def req_file(self, path: str, seen: set[str] | None = None, here: str | None = None) -> None:
+        """Pin a requirements/constraints file and everything it includes (`-r`/`-c`); local
+        code, `-e`, local index options inside are non-durable, an unreadable one unpinnable."""
+        seen = set() if seen is None else seen
+        if path == "-":
+            self.unpin("requirements are read from stdin")
+            return
+        name = posixpath.basename(path)
+        if name in ("setup.py", "setup.cfg") or name.endswith(".toml"):
+            self.req_metadata(path, here)
+            return
+        for real, directory in self.req_targets(path, here):
+            if real in seen:
+                continue
+            if len(seen) >= _REQ_MAX_FILES:
+                self.unpin("too many nested requirements files")
+                return
+            seen.add(real)
+            self.req_scan(real, directory, seen)
+
+    def req_scan(self, path: str, directory: str, seen: set[str]) -> None:
+        data = _read_capped(path)
+        if data is None:
+            self.unpin(f"{path} is too large to scan for local requirements")
+            return
+        try:
+            text = data.removeprefix(b"\xef\xbb\xbf").decode("utf-8")
+        except UnicodeDecodeError:
+            self.unpin(f"{path} is not valid UTF-8")
+            return
+        if _req_encoding_risk(text):
+            self.unpin(f"{path} declares an encoding or has non-ASCII text before its options")
+            return
+        for line in _req_lines(text):
+            self.req_line(line, directory, seen)
+
+    def req_line(self, line: str, here: str, seen: set[str]) -> None:
+        if not line.startswith("-"):
+            head = re.split(r"\s+--", line, maxsplit=1)[0]
+            if re.search(r"\s--(?:global|install|build)-option", line):
+                self.unpin("a requirement passes options to the build backend")
+            else:
+                self.py_spec(head, shell=False)
+            return
+        name, value = _req_option(line)
+        if name in _REQ_FILE_OPTIONS:
+            self.req_file(value, seen, here)
+        elif name in _PY_ALWAYS_LOCAL:
+            self.py_spec(value, always=True, shell=False)
+        elif name in _UV_INDEX_FLAGS:
+            self.uv_index(name, value)
+        elif name in ("-f", "--find-links"):
+            self.uv_index(name, value, links=True)
+        elif name not in _REQ_BENIGN_OPTIONS:
+            self.unpin(f"requirements option {name} is not modelled")
+
+    def uv_levels(self, dirs: list[str]) -> list[str]:
+        """The project directories (`dirs`, else the cwd and bases) with their ancestors up to
+        the repository root: the first directory holding `.git`, never $HOME or above."""
+        if self.base_unknown:
+            self.unpin("project directory depends on a cd target that is not statically known")
+            return []
+        home = os.path.realpath(os.path.expanduser("~"))
+        anchors: list[str] = []
+        for root in self.roots():
+            for d in dirs or [""]:
+                target = os.path.realpath(os.path.join(root, os.path.expanduser(d)))
+                is_file = d.endswith(".toml") and not _is_directory(target)
+                anchors.append(posixpath.dirname(target) if is_file else target)
+        anchors = list(dict.fromkeys(anchors))
+        self.pm_package_dirs = anchors
+        out: list[str] = []
+        for anchor in anchors:
+            chain = _pm_ancestors(anchor, home)
+            if chain is None:
+                self.unpin(f"no repository root within {_PM_MAX_LEVELS} directories above {anchor}")
+                return []
+            out.extend(chain)
+        return list(dict.fromkeys(out))
+
+    def uv_pins(
+        self,
+        dirs: list[str],
+        names: tuple[str, ...],
+        *,
+        project: bool = False,
+        builds: bool = False,
+    ) -> None:
+        """Pin `names` at every level; scan the uv config (and, for a project command, the
+        build metadata and lockfile) for local code and non-literal settings. `builds`: the
+        command builds the project, so in-tree build code at its root is non-durable."""
+        levels = self.uv_levels(dirs)
+        roots = self.uv_project_roots() if builds else set()
+        for level in levels:
+            for name in names:
+                self.emit(ScriptRef(posixpath.join(level, name), (), required=False, script=False))
+            if ".python-version" in names:
+                self.python_version_targets(level)
+            self.uv_scan_toml(posixpath.join(level, "uv.toml"), pyproject=False, project=False)
+            doc = self.uv_scan_toml(
+                posixpath.join(level, "pyproject.toml"), pyproject=True, project=project
+            )
+            if not project:
+                continue
+            self.pm_script(posixpath.join(level, "setup.py"))
+            if _is_regular(posixpath.join(level, "setup.py")) and (
+                doc is not None and "build-system" not in doc
+            ):
+                self.non_durable("setup.py builds the project without a [build-system] table")
+            self.uv_lock_scan(posixpath.join(level, "uv.lock"))
+            if level in roots:
+                self.uv_build_code(level, doc)
+
+    def uv_project_roots(self) -> set[str]:
+        """The directory of each anchor's project: the nearest one up to the repository root
+        holding a pyproject.toml or setup.py."""
+        home = os.path.realpath(os.path.expanduser("~"))
+        roots: set[str] = set()
+        for anchor in self.pm_package_dirs:
+            for level in _pm_ancestors(anchor, home) or []:
+                if any(
+                    _is_regular(posixpath.join(level, n)) for n in ("pyproject.toml", "setup.py")
+                ):
+                    roots.add(level)
+                    break
+        return roots
+
+    def uv_build_code(self, root: str, doc: dict[str, object] | None) -> None:
+        """Pin the native-build companions of the project at `root` (so creating one changes
+        the pin) and mark in-tree build code non-durable; a virtual project is not built."""
+        present = []
+        for name in _BUILD_COMPANIONS:
+            path = posixpath.join(root, name)
+            self.emit(ScriptRef(path, (), required=False, script=False))
+            if _is_regular(path):
+                present.append(name)
+        if doc is None or _virtual_project(doc):
+            return
+        if _is_regular(posixpath.join(root, "setup.py")):
+            present.append("setup.py")
+        for name in present:
+            self.non_durable(f"{name} in the project root is in-tree build code")
+        for reason in _build_hook_risks(doc):
+            self.non_durable(f"pyproject.toml {reason}")
+
+    def python_version_targets(self, level: str) -> None:
+        """A `.python-version` that names a path (`/`, leading `.` or `~`) makes uv execute that
+        interpreter: pin it as a script. A version request stays covered by the file's own pin;
+        anything else is unpinnable."""
+        name = ".python-version"
+        data = _read_capped(posixpath.join(level, name))
+        if data is None:
+            self.unpin(f"{name} is too large to scan")
+            return
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            self.unpin(f"{name} is not valid UTF-8")
+            return
+        for raw in text.splitlines():
+            value = re.sub(r"(^|\s)#.*$", "", raw).strip()
+            if not value:
+                continue
+            if "/" in value or value.startswith((".", "~")):
+                self.pin_target(level, name, value)
+            elif not _PY_VERSION_RE.match(value):
+                self.unpin(f"{name} names {value!r}, which is not a literal version or path")
+
+    def uv_scan_toml(
+        self, path: str, *, pyproject: bool, project: bool
+    ) -> dict[str, object] | None:
+        """Parse a uv.toml / pyproject.toml; a [tool.uv] / uv.toml setting that names local code
+        is non-durable, an interpreter path is pinned, an unreadable file is unpinnable (None)."""
+        name = posixpath.basename(path)
+        data = _read_capped(path)
+        if data is None:
+            self.unpin(f"{name} is too large to scan")
+            return None
+        if not data:
+            return {}  # missing, empty or not a regular file
+        try:
+            doc = tomllib.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError):
+            self.unpin(f"{name} is not valid UTF-8 TOML")
+            return None
+        tool = doc.get("tool") if pyproject else doc
+        conf = tool.get("uv") if pyproject and isinstance(tool, dict) else tool
+        reasons, pythons = _uv_conf_risks(conf if isinstance(conf, dict) else {})
+        if project and pyproject:
+            reasons += _pyproject_risks(doc)
+        for reason in reasons:
+            self.non_durable(f"{name} {reason}")
+        for target in pythons:
+            self.pin_target(posixpath.dirname(path), name, target)
+        return doc
+
+    def uv_lock_scan(self, path: str) -> None:
+        data = _read_capped(path)
+        if data is None:
+            self.unpin("uv.lock is too large to scan for local sources")
+            return
+        if not data:
+            return
+        try:
+            doc = tomllib.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError):
+            self.non_durable("uv.lock cannot be parsed, so its sources are unknown")
+            return
+        for reason in _lock_risks(doc):
+            self.non_durable(f"uv.lock {reason}")
 
     def names_local_entry(self, value: str) -> bool:
         """Whether a bare `uv run --with` value is an archive name or exists on disk."""
