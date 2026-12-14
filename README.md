@@ -1262,6 +1262,108 @@ rules files live under the same OS user as the agents, so an agent that can
 write them can change them: this is an accident guardrail and a measurement aid,
 not a security boundary.
 
+## Agent gate
+
+The agent gate (`src/shell_runner/agent_gate.py`) adds T0 refusals that no template,
+verb or script approval can lower (`path_guarded`, non-promotable). It is applied
+right after the catalog, on every repo:
+
+- **`agent_gate_write`**: any command that writes under the gate dir, whether or not
+  `policy.toml` exists. Write targets (redirects, `tee`, `cp`/`mv`/`install`/`ln`,
+  `sed -i`, `dd of=`, `rm`, `tar -x`/`unzip` destinations, ...) are resolved with
+  normpath and realpath against the cwd and any `cd`/`git -C` bases, with `~`/`$HOME`
+  expanded. A dynamic target that could land there is denied, as is any mention of
+  the gate dir (absolute or `~/.config/agent-gate` form) in a command whose verb is
+  not a known read-only verb (`cat`, `ls`, `head`, `grep`, `stat`, `sha256sum`, ...):
+  this covers editors, `python -c`, `rsync`, ... . Removing or replacing an ancestor
+  of the gate dir (`rm -rf ~/.config`, `tar x` in `~`) is denied too. Reads are unaffected.
+- **`agent_gate_push`**: a push to `refs/heads/main` or `refs/heads/development`:
+  refspec destinations (`main`, `HEAD:main`, `x:refs/heads/main`, `+main`, `:main`),
+  `--all`/`--mirror`, `--delete main`, with or without force flags; a bare `git push` /
+  `git push <remote>` when the current branch (read in-process from HEAD, following
+  a worktree's `.git` file) is main or development or cannot be determined. Git
+  global options (`-C`, `--git-dir`, `--work-tree`, `-c`, ...), `GIT_DIR=` prefixes,
+  chains, subshells and `sh -c` are followed. `gh api` with a non-GET method (`-X`, or
+  `-f`/`-F`/`--input`, which imply POST) and `curl`/`wget`/`http` writes to
+  `.../git/refs/heads/(main|development)` are denied the same way. Feature-branch
+  pushes keep their tier.
+  - For a bare push the git config is read in-process (server env, no git subprocess):
+    the repo's `config` (the common dir for a worktree), `config.worktree` when
+    `extensions.worktreeConfig` is on, `~/.gitconfig` and
+    `${XDG_CONFIG_HOME:-~/.config}/git/config` (or `$GIT_CONFIG_GLOBAL`). It is denied
+    under `push.default = matching`, a `remote.<name>.push` refspec whose destination is
+    main/development or a wildcard, `remote.<name>.mirror = true`, or
+    `branch.<cur>.merge = refs/heads/main|development` with `push.default` upstream,
+    tracking, simple or unset. A config with `include`/`includeIf`, or one that cannot
+    be parsed, denies a bare push. Explicit feature refspecs are not affected.
+  - A git subcommand that is not a builtin is looked up as `alias.<name>` (following
+    alias chains, includes and `-c alias.x=...`): a shell alias (`!...`) or an alias
+    that mentions push is denied, as is an unknown subcommand when the config cannot be
+    read or the repo is not known.
+  - `gh api graphql` (and curl/wget/http to `.../graphql`) with `updateRef`,
+    `updateRefs`, `deleteRef`, `createRef` or `mergePullRequest` in the query, a field
+    or an `--input`/`@file` body is denied; an unreadable body (`--input -`) is too.
+  - `gh repo sync` is denied unless `--branch` names a feature branch (no `--branch`
+    syncs the default branch, taken to be main).
+- **`agent_gate_config_error`**: `policy.toml` is invalid, so every push is refused;
+  the reason names the file and the error.
+
+**Location.** The gate dir is `$MCP_GIT_AGENT_GATE_DIR` from the server process's own
+environment (a request's `env` is ignored), else `~/.config/agent-gate`. It holds
+`policy.toml` (schema v1):
+
+```toml
+version = 1                        # required
+
+[gated]                            # optional
+repos         = ["owner/repo"]
+ruleset_names = ["agent-gate"]
+
+[[protected]]
+repo  = "owner/repo"
+mode  = "deny"                     # "deny" | "flag"
+paths = ["src/**"]                 # non-empty; repo-relative, no absolute paths, no ".."
+```
+
+and `detected.toml` (`[repos."owner/repo"] detected_at = "<str>"`). This version only
+loads and validates `[gated]`, `[[protected]]` and the detected repos; enforcement
+that uses them comes later. Both files are re-read when their (mtime, size, inode)
+signature changes. `detected.toml` is add-only: a missing, empty or unparseable file,
+or one that drops a known repo, keeps the last good set (empty on a cold start).
+
+**Fail closed.** A missing `policy.toml` means no rules. Any other problem (TOML error,
+wrong type, unknown key, a version other than 1, mode other than `deny`/`flag`)
+makes the policy invalid and refuses pushes. Any error inside the gate itself denies
+the command (`agent_gate_config_error`).
+
+**Known gaps.** Like the rules files, this is best-effort shell parsing, not a sandbox:
+
+- Scripts and programs: `./deploy.sh`, `make release`, `pixi run x`, a Python program
+  that runs `git push` (only `-c` one-liners that mention git and push are caught), and
+  writes to the gate dir from code that builds the path at run time.
+- `gh pr merge` (a merge into main/development) is not gated yet: planned for PR2.
+- Other GitHub writers: the REST merge endpoints (`/merges`, `/pulls/N/merge`),
+  `gh workflow run` of a workflow that pushes, and other `gh` subcommands that change
+  branches.
+- The system git config (`/etc/gitconfig`) and `GIT_CONFIG_*` variables in the server
+  environment are not read; a `push.default`/`remote.*.push` set there evades the
+  bare-push check.
+- A git dir chosen through other git environment variables (`GIT_COMMON_DIR`, ...) or
+  an external `git-<name>` command on PATH that pushes.
+- Directory tracking is sequential and best-effort (`cd` inside a subshell, `pushd`
+  stacks), as described under "Rules files".
+- Shell variables are resolved only when their value is known statically (the request
+  env, earlier `VAR=value` / `export` in the same command, a nested shell's prefix
+  assignments). A command held in a variable that is set elsewhere
+  (`eval "$CMD"`, `sh -c "$CMD"`), a URL or GraphQL query built from an unknown
+  variable, and a bare unknown `"$D"` write target are not caught here (the last is left
+  to path_guard).
+- A push is checked against the branch checked out when the command is classified; a
+  concurrent checkout of main/development between classification and execution is not
+  prevented (the gate does not serialise commands).
+- `curl --config` files are read when they exist and parsed loosely (an unreadable one
+  is refused); other curl features that read request parts from elsewhere are not.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
