@@ -71,6 +71,8 @@ _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _TOP_KEYS = {"version", "gated", "protected"}
 _GATED_KEYS = {"repos", "ruleset_names"}
 _PROTECTED_KEYS = {"repo", "mode", "paths"}
+_DETECTED_TOP_KEYS = {"version", "repos"}
+_DETECTED_ENTRY_KEYS = {"detected_at"}
 _MODES = ("deny", "flag")
 
 
@@ -98,6 +100,9 @@ class GateState:
     policy: Policy | None  # None: policy.toml is invalid (see policy_error)
     policy_error: str | None  # "<file>: <error>"
     detected: frozenset[str]  # repo slugs from detected.toml (last good, add-only)
+    # "<file>: <error>": detected.toml exists but never loaded in this process, so
+    # `detected` is unknown (not empty); gated_repos() refuses
+    detected_error: str | None = None
 
 
 def gate_dir() -> Path:
@@ -131,10 +136,15 @@ def _str_list(value: Any, what: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def normalize_slug(value: str) -> str:
+    """The comparison form of a repo slug or ruleset name: stripped and lowercased."""
+    return value.strip().lower()
+
+
 def _slug(value: Any, what: str) -> str:
-    if not isinstance(value, str) or not _SLUG_RE.fullmatch(value):
+    if not isinstance(value, str) or not _SLUG_RE.fullmatch(value.strip()):
         raise PolicyError(f'{what} must be an "owner/repo" string, got {value!r}')
-    return value
+    return normalize_slug(value)
 
 
 def _check_version(data: dict[str, Any]) -> None:
@@ -152,10 +162,11 @@ def _parse_gated(data: dict[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]
     if not isinstance(gated, dict):
         raise PolicyError("[gated] must be a table")
     _check_keys(gated, _GATED_KEYS, "[gated]")
-    repos = _str_list(gated.get("repos", []), "[gated] repos")
-    for repo in repos:
-        _slug(repo, "[gated] repos entry")
-    return repos, _str_list(gated.get("ruleset_names", []), "[gated] ruleset_names")
+    repos = tuple(
+        _slug(r, "[gated] repos entry") for r in _str_list(gated.get("repos", []), "[gated] repos")
+    )
+    names = _str_list(gated.get("ruleset_names", []), "[gated] ruleset_names")
+    return repos, tuple(normalize_slug(n) for n in names)
 
 
 def _check_rel_glob(path: str, what: str) -> None:
@@ -203,20 +214,31 @@ def _parse_policy(path: Path) -> Policy:
 
 
 def _parse_detected(path: Path) -> frozenset[str] | None:
-    """Slugs in detected.toml, or None when missing, empty or unusable (keep the last set)."""
-    try:
-        data = _read_toml(path)
-    except PolicyError:
+    """Slugs in detected.toml (as mcp-git writes it: optional `version = 1`, then
+    [repos."owner/repo"] detected_at = "<str>"); None when the file is missing.
+    Raises PolicyError when it is unreadable, empty or invalid."""
+    data = _read_toml(path)
+    if data is None:
         return None
-    if not data or set(data) != {"repos"} or not isinstance(data["repos"], dict):
-        return None
-    repos: dict[str, Any] = data["repos"]
+    if not data:
+        raise PolicyError("empty file")
+    _check_keys(data, _DETECTED_TOP_KEYS, "top level")
+    if "version" in data:  # absent only in older files that hold just [repos]
+        _check_version(data)
+    if "repos" not in data:  # a file without [repos] would silently drop every detected repo
+        raise PolicyError("missing required table [repos]")
+    repos = data["repos"]
+    if not isinstance(repos, dict):
+        raise PolicyError("[repos] must be a table")
+    slugs: set[str] = set()
     for slug, entry in repos.items():
-        if not _SLUG_RE.fullmatch(slug) or not isinstance(entry, dict):
-            return None
+        if not isinstance(entry, dict):
+            raise PolicyError(f"[repos.{slug!r}] must be a table")
+        _check_keys(entry, _DETECTED_ENTRY_KEYS, f"[repos.{slug!r}]")
         if not isinstance(entry.get("detected_at"), str):
-            return None
-    return frozenset(repos)
+            raise PolicyError(f"[repos.{slug!r}] detected_at must be a string")
+        slugs.add(_slug(slug, "[repos] key"))
+    return frozenset(slugs)
 
 
 # Reload by stat signature on every evaluate (thread-safe), like rules.py.
@@ -243,12 +265,37 @@ def _load(base: Path) -> GateState:
     except PolicyError as exc:
         policy, error = None, f"{policy_path}: {exc}"
     key = str(base)
-    previous = _last_detected.get(key, frozenset())
-    parsed = _parse_detected(base / DETECTED_FILE)
+    previous = _last_detected.get(key)
+    detected_error: str | None = None
+    try:
+        parsed = _parse_detected(base / DETECTED_FILE)
+    except PolicyError as exc:
+        parsed = None
+        if previous is None:  # corrupt and never loaded: the detected set is unknown
+            detected_error = f"{base / DETECTED_FILE}: {exc}"
     # add-only: a parse that drops a known slug is a truncated write, not a removal
-    detected = parsed if parsed is not None and previous <= parsed else previous
-    _last_detected[key] = detected
-    return GateState(key, policy, error, detected)
+    if parsed is not None and (previous is None or previous <= parsed):
+        _last_detected[key] = detected = parsed
+    else:
+        detected = previous if previous is not None else frozenset()
+    return GateState(key, policy, error, detected, detected_error)
+
+
+class GateStateError(Exception):
+    """The gate state cannot be trusted: callers must treat it as DENY."""
+
+
+def gated_repos() -> frozenset[str]:
+    """Normalised slugs of gated repos: [gated].repos plus detected.toml.
+
+    Raises GateStateError when policy.toml is invalid or detected.toml is corrupt with no
+    last-good set; callers must refuse (DENY) rather than treat the set as empty."""
+    state = current_state()
+    if state.policy is None:
+        raise GateStateError(state.policy_error or "policy.toml is invalid")
+    if state.detected_error is not None:
+        raise GateStateError(state.detected_error)
+    return frozenset(state.policy.gated_repos) | state.detected
 
 
 def current_state() -> GateState:
@@ -1630,6 +1677,12 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None
             CATEGORY_CONFIG,
             f"agent gate policy is invalid, so every push is refused ({ctx.any_push}); "
             f"{state.policy_error}",
+        )
+    if state.detected_error is not None and ctx.any_push:
+        return GateVerdict(
+            CATEGORY_CONFIG,
+            f"agent gate detected repos are unknown, so every push is refused ({ctx.any_push}); "
+            f"{state.detected_error}",
         )
     return None
 
