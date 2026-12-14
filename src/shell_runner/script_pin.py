@@ -1031,19 +1031,43 @@ def _open_regular(path: str) -> tuple[int, os.stat_result]:
     return fd, st
 
 
+# What the risk scans of one analyze() read: realpath -> sha256 of the bytes scanned (MISSING
+# for an absent file, _SCAN_CHANGED when two reads disagreed). compute_pin compares it with the
+# digests it hashes afterwards, so a file rewritten between its inspection and its hashing
+# never gets a pin that was not the inspected content.
+_SCAN_CHANGED = "scan-changed"
+_SCANNED = threading.local()
+
+
+def _note_scan(real: str, digest: str) -> None:
+    log: dict[str, str] | None = getattr(_SCANNED, "log", None)
+    if log is not None and log.setdefault(real, digest) != digest:
+        log[real] = _SCAN_CHANGED
+
+
 def _read_capped(path: str) -> bytes | None:
-    """The whole file `path` (b"" when it is not a readable regular file), None when it is
-    over the scan cap: a file is never scanned in part."""
+    """The whole file `path` (b"" when it is absent or not a regular file), None when it is
+    over the scan cap or exists but cannot be read (permission, symlink loop, I/O error): a
+    file is never scanned in part, and one that cannot be inspected is never treated as empty."""
     try:
+        real = os.path.realpath(os.path.abspath(path))
         fd, _ = _open_regular(path)
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError):
+        _note_scan(real, MISSING)
         return b""
+    except _NotRegularError:
+        return b""
+    except (OSError, ValueError):
+        return None
     try:
         with os.fdopen(fd, "rb") as fh:
             data = fh.read(_ENV_FILE_MAX + 1)
     except OSError:
-        return b""
-    return None if len(data) > _ENV_FILE_MAX else data
+        return None
+    if len(data) > _ENV_FILE_MAX:
+        return None
+    _note_scan(real, hashlib.sha256(data).hexdigest())
+    return data
 
 
 _AWK_INCLUDE_DEPTH = 16
@@ -2069,6 +2093,8 @@ class Plan:
     reasons: list[str] = field(default_factory=list)
     # issue #98: code-loading environment variables; still pinned, but never reusable
     non_durable: list[str] = field(default_factory=list)
+    # realpath -> sha256 of the bytes the risk scans read (see _note_scan); not part of identity
+    scanned: dict[str, str] = field(default_factory=dict, compare=False)
 
     @property
     def blocks_reuse(self) -> bool:
@@ -2611,6 +2637,20 @@ def _table(node: object, *path: str) -> dict[str, object]:
     for key in path:
         node = node.get(key) if isinstance(node, dict) else None
     return node if isinstance(node, dict) else {}
+
+
+def _hatch_hook_files(doc: dict[str, object]) -> list[str]:
+    """Script files hatch's custom build / metadata hooks run (`path =`, default
+    hatch_build.py); hatchling loads hatch_build.py from the project root without being asked."""
+    hatch = _table(doc, "tool", "hatch")
+    tables = [_table(hatch, "build", "hooks"), _table(hatch, "metadata", "hooks")]
+    tables += [_table(t, "hooks") for t in _table(hatch, "build", "targets").values()]
+    out = ["hatch_build.py"]
+    for hooks in tables:
+        path = _table(hooks, "custom").get("path")
+        if isinstance(path, str) and path:
+            out.append(path)
+    return list(dict.fromkeys(out))
 
 
 def _build_hook_risks(doc: dict[str, object]) -> list[str]:
@@ -4740,12 +4780,13 @@ class _Analyzer:
                     self._ref(d, "search", ("uv.toml",))
             self.bases = extended
             for k, v in got:
-                if k == "--env-file":
-                    self.env_file(v)
-                elif k in _UV_INDEX_FLAGS:
-                    self.uv_index(k, v)
-                elif k in _UV_FILE_FLAGS or k in _UV_PATHISH_FLAGS:
-                    self.uv_path(k, v)
+                if k == "--with":  # a bare name that exists on disk is local code as well
+                    for part in v.split(","):
+                        if _literal(part) and self.names_local_entry(part.strip()):
+                            self.py_spec(part, always=True)
+            # the same option model as uv pip / uvx: requirements files are followed and
+            # scanned, a config file is scanned for local sources, local code is non-durable
+            self.py_opts(got)
             standalone = _leading_has(rest, _UV_SCRIPT_FLAGS | _UV_NO_PROJECT, _UV_VALUE)
             if not standalone:  # the project is synced: its lockfile and build files count
                 builds = not _leading_has(rest, _UV_NO_INSTALL_PROJECT, _UV_VALUE)
@@ -4798,21 +4839,24 @@ class _Analyzer:
         local = not low.startswith(("http://", "https://")) if links else _local_index(spec)
         if not local:
             return
-        paths = (
-            []
-            if low.startswith("file:")
-            else _ref_paths(ScriptRef(spec, tuple(self.bases)), self.cwd)
-        )
-        if any(_is_regular(p) for p in paths):
-            self.add_file(spec, script=False)
-        else:
-            self.non_durable(f"{flag} {spec} names a local package index or directory")
+        # a local index or find-links page names wheels / sdists by relative path or file: URL;
+        # those are not in the pin set, so the approval is never reusable (a regular page is
+        # still pinned so the one approved run notices it changing)
+        self.non_durable(f"{flag} {spec} names a local package index or directory")
+        if not low.startswith("file:"):
+            paths = _ref_paths(ScriptRef(spec, tuple(self.bases)), self.cwd)
+            if any(_is_regular(p) for p in paths):
+                self.add_file(spec, script=False)
 
     def uv_other(self, sub: str, rest: list[str], got: list[tuple[str, str]]) -> None:
         """A uv subcommand other than `run` (#116): pin the project config, lockfile and build
         files it reads, mark local/system installs non-durable, refuse what is not modelled."""
         if sub in _UV_LOCK_READERS and "--frozen" in rest:
-            return  # reads the lockfile as it is: no lock, no sync, no build
+            # reads the lockfile as it is: no lock, no sync, no build; but only for the
+            # options that are modelled
+            if _opt_scan(rest, _UV_PROJECT_FLAGS, _UV_PROJECT_VALUE, stop=False) is None:
+                self.unpin(f"unrecognised uv {sub} option")
+            return
         if sub == "python":
             self.uv_python(rest, got)
             return
@@ -5083,8 +5127,29 @@ class _Analyzer:
                     join = posixpath.join(target, name)
                     self.emit(ScriptRef(join, (), required=False, script=False))
                 self.pm_script(posixpath.join(target, "setup.py"))
+                self.hook_pins(target, None)
             elif _is_regular(target):
                 self.emit(ScriptRef(target, (), required=False, script=False))
+
+    def hook_pins(self, directory: str, doc: dict[str, object] | None) -> None:
+        """Pin the build-hook scripts a project directory declares (hatch custom hooks), so a
+        hook edited after an approve-once approval trips the pin guard before the build runs.
+        `doc`: its parsed pyproject.toml, read here when None (absent or unparseable: only the
+        default hook file is pinned)."""
+        if doc is None:
+            data = _read_capped(posixpath.join(directory, "pyproject.toml"))
+            if data is None:
+                self.unpin("pyproject.toml is too large or unreadable to scan for build hooks")
+                return
+            try:
+                doc = tomllib.loads(data.decode("utf-8")) if data else {}
+            except (ValueError, RecursionError):
+                doc = {}
+        for hook in _hatch_hook_files(doc):
+            if not _literal(hook):
+                self.unpin(f"build hook {hook!r} is not a literal path")
+                return
+            self.pm_script(os.path.realpath(posixpath.join(directory, os.path.expanduser(hook))))
 
     def pin_regular(self, path: str, what: str) -> list[str]:
         """Pin a literal regular file named on the command line; its real paths ([] and
@@ -5278,6 +5343,7 @@ class _Analyzer:
                 present.append(name)
         if doc is None or _virtual_project(doc):
             return
+        self.hook_pins(root, doc)
         if _is_regular(posixpath.join(root, "setup.py")):
             present.append("setup.py")
         for name in present:
@@ -5870,7 +5936,14 @@ def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> Plan:
     trusted-bin-dir head resolves to in a user tool dir (see resolve_head).
     """
     analyzer = _Analyzer(cwd, resolve_heads=resolve_heads)
-    analyzer.run(command, 0)
+    outer: dict[str, str] | None = getattr(_SCANNED, "log", None)
+    scanned: dict[str, str] = {}
+    _SCANNED.log = scanned
+    try:
+        analyzer.run(command, 0)
+    finally:
+        _SCANNED.log = outer
+    analyzer.plan.scanned = scanned
     if resolve_heads and analyzer.sourced:
         # a sourced file runs in the caller's shell: it can define functions/aliases,
         # change PATH or cd, so neither a later bare head nor a later relative script path
@@ -6181,6 +6254,10 @@ def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> Scrip
     paths, ok = hashed
     if not paths:
         return None
+    if _scan_hash_mismatch(plan.scanned, paths):
+        # a file inspected for risks changed before it was hashed: the pin would bind bytes
+        # the risk scan never saw
+        return ScriptPin(UNPINNABLE, {}, ok=False)
     if resolve_heads and _world_writable_pinned(stats):
         # anyone could swap or rewrite the file (or replace it in its directory) after the
         # hash: an approval cannot bind its content (issue #153, finding 5)
@@ -6192,6 +6269,18 @@ def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> Scrip
         return ScriptPin(sha256=only, paths=paths, ok=ok, stats=stats)
     combined = hashlib.sha256(json.dumps(sorted(paths.items())).encode()).hexdigest()
     return ScriptPin(sha256=combined, paths=paths, ok=ok, stats=stats)
+
+
+def _scan_hash_mismatch(scanned: dict[str, str], paths: dict[str, str]) -> bool:
+    """Whether a hashed file differs from what the risk scan read of it (or two scans of it
+    disagreed)."""
+    for path, digest in paths.items():
+        if path.startswith(LINK_PREFIX):
+            continue
+        seen = scanned.get(os.path.realpath(path))
+        if seen is not None and seen != digest:
+            return True
+    return False
 
 
 def _world_writable_pinned(stats: StatMap) -> bool:

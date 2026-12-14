@@ -807,9 +807,10 @@ def test_uv_run_remote_index_is_unchanged(runenv: Path, flags: str) -> None:
     assert plan.refs == base.refs
 
 
-def test_uv_run_index_regular_file_is_pinned(runenv: Path) -> None:
+def test_uv_run_index_regular_file_is_pinned_but_not_durable(runenv: Path) -> None:
+    # the page links wheels by relative path; those are not pinned, so never reusable
     command = "uv run --index ./idx.html x.py"
-    assert _durable(command, runenv)
+    assert _non_durable(command, runenv)
     assert "idx.html" in _present(command, runenv)
 
 
@@ -1407,3 +1408,147 @@ def test_build_rule_applies_to_the_project_root_not_the_repository_root(proj: Pa
     assert _durable("uv sync --project sub", proj)
     _write(proj, "sub/build.rs", "x\n")
     assert _non_durable("uv sync --project sub", proj)
+
+
+# --- review round 3 (#213, sourcery): fail-closed gaps -----------------------------------------
+
+
+@pytest.mark.parametrize("flag", ["--with-requirements", "-c", "--constraints", "--overrides"])
+def test_uv_run_requirements_files_are_followed_and_scanned(runenv: Path, flag: str) -> None:
+    _write(runenv, "pkg/pyproject.toml", PYPROJECT)
+    _write(runenv, "reqs.txt", "-r more.txt\n")
+    _write(runenv, "more.txt", "./pkg\n")
+    assert _non_durable(f"uv run {flag} reqs.txt x.py", runenv)
+    assert {"reqs.txt", "more.txt"} <= _present(f"uv run {flag} reqs.txt x.py", runenv)
+
+
+def test_uv_run_registry_requirements_file_stays_durable(runenv: Path) -> None:
+    _write(runenv, "reqs.txt", "requests\n")
+    assert _durable("uv run --with-requirements reqs.txt x.py", runenv)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'index-url = "file:///srv/idx"\n',
+        'find-links = ["./wheels"]\n',
+        '[sources]\nfoo = { path = "../foo" }\n',
+    ],
+)
+def test_uv_run_config_file_is_scanned_for_local_sources(runenv: Path, text: str) -> None:
+    _write(runenv, "other.toml", text)
+    assert _non_durable("uv run --config-file other.toml x.py", runenv)
+
+
+@pytest.mark.parametrize(
+    "flags", ["--with ./x.whl", "--with x.whl", "--with-editable ./pkg", "--with pkg"]
+)
+def test_uv_run_local_with_is_non_durable(runenv: Path, flags: str) -> None:
+    _write(runenv, "x.whl")
+    _write(runenv, "pkg/pyproject.toml", PYPROJECT)
+    assert _non_durable(f"uv run {flags} x.py", runenv), flags
+
+
+def test_uv_run_registry_with_stays_durable(runenv: Path) -> None:
+    assert _durable("uv run --with requests,rich x.py", runenv)
+
+
+@pytest.mark.parametrize("flag", ["--find-links", "-f"])
+def test_local_find_links_page_is_non_durable_even_when_a_regular_file(
+    runenv: Path, flag: str
+) -> None:
+    command = f"uv run {flag} ./idx.html x.py"
+    assert _non_durable(command, runenv)
+    assert _non_durable(f"uv pip install {flag} ./idx.html requests", runenv)
+
+
+def test_requirements_find_links_page_is_non_durable(runenv: Path) -> None:
+    _write(runenv, "reqs.txt", "--find-links ./idx.html\nrequests\n")
+    assert _non_durable("uv pip install -r reqs.txt", runenv)
+
+
+@pytest.mark.parametrize("command", ["uv pip install ./pkg", "pip install ./pkg"])
+@pytest.mark.parametrize("hook", ["hooks/build.py", "hatch_build.py"])
+def test_local_install_pins_the_build_hook_script(pyenv: Path, command: str, hook: str) -> None:
+    text = PYPROJECT + BUILD + f'[tool.hatch.build.hooks.custom]\npath = "{hook}"\n'
+    _write(pyenv, "pkg/pyproject.toml", text)
+    _write(pyenv, f"pkg/{hook}", "print('a')\n")
+    assert _non_durable(command, pyenv)
+    before = _pin(command, pyenv).sha256
+    assert f"pkg/{hook}" in _present(command, pyenv)
+    _write(pyenv, f"pkg/{hook}", "print('evil')\n")
+    assert _pin(command, pyenv).sha256 != before
+
+
+def test_creating_the_default_hatch_hook_changes_the_pin(pyenv: Path) -> None:
+    before = _pin("pip install ./pkg", pyenv).sha256
+    _write(pyenv, "pkg/hatch_build.py", "print('new')\n")
+    assert _pin("pip install ./pkg", pyenv).sha256 != before
+
+
+def test_project_build_hook_script_is_pinned_for_uv_sync(proj: Path) -> None:
+    _write(
+        proj, "pyproject.toml", PYPROJECT + BUILD + '[tool.hatch.build.hooks.custom]\npath="h.py"\n'
+    )
+    _write(proj, "h.py", "print(1)\n")
+    assert "h.py" in _present("uv sync", proj)
+
+
+def _mkloop(path: Path) -> None:
+    path.symlink_to(path.name)  # a symlink to itself: exists but cannot be resolved
+
+
+@pytest.mark.parametrize("name", ["uv.toml", "pyproject.toml"])
+@pytest.mark.parametrize("command", ["uv sync", "uvx ruff", "uv pip install requests"])
+def test_symlink_loop_config_is_unpinnable(proj: Path, command: str, name: str) -> None:
+    (proj / name).unlink(missing_ok=True)
+    _mkloop(proj / name)
+    assert _unpinnable(command, proj)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+@pytest.mark.parametrize("name", ["uv.toml", "pyproject.toml", "uv.lock", ".python-version"])
+def test_unreadable_file_is_unpinnable(proj: Path, name: str) -> None:
+    path = _write(proj, name, "3.12\n" if name == ".python-version" else "# x\n")
+    path.chmod(0)
+    try:
+        assert _unpinnable("uv sync", proj)
+    finally:
+        path.chmod(0o600)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_unreadable_requirements_file_in_uv_run_is_unpinnable(runenv: Path) -> None:
+    path = _write(runenv, "reqs.txt", "requests\n")
+    path.chmod(0)
+    try:
+        assert _unpinnable("uv run --with-requirements reqs.txt x.py", runenv)
+    finally:
+        path.chmod(0o600)
+
+
+def test_missing_and_empty_files_stay_readable_as_empty(proj: Path) -> None:
+    _write(proj, "uv.toml", "")
+    assert _durable("uv sync", proj)
+
+
+@pytest.mark.parametrize("sub", ["tree", "export", "version"])
+@pytest.mark.parametrize("extra", ["--bogus", "--bogus=1", "--index ./idx --bogus"])
+def test_frozen_with_an_unknown_flag_is_unpinnable(proj: Path, sub: str, extra: str) -> None:
+    assert _unpinnable(f"uv {sub} --frozen {extra}", proj)
+    assert _unpinnable(f"uv {sub} {extra} --frozen", proj)
+
+
+def test_scanned_file_rewritten_before_hashing_is_unpinnable(
+    proj: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(proj, "uv.toml", "# benign\n")
+    real_hash = script_pin._hash_refs
+
+    def swapped(refs, cwd, stats=None):  # type: ignore[no-untyped-def]
+        _write(proj, "uv.toml", 'index-url = "file:///srv/idx"\n')  # after the risk scan
+        return real_hash(refs, cwd, stats)
+
+    assert not _pin("uv sync", proj).unpinnable
+    monkeypatch.setattr(script_pin, "_hash_refs", swapped)
+    assert _pin("uv sync", proj).unpinnable
