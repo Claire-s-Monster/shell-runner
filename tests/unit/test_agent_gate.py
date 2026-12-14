@@ -773,6 +773,117 @@ def test_gate_deny_not_lowered_by_approvals(
     assert any(p.startswith("approved_") for p in ctl.decision_path)
 
 
+# ---------------------------------------------------------------------------
+# review round 1 (sourcery): evasions of the push / gate-write refusals
+# ---------------------------------------------------------------------------
+
+REF_URL = "https://api.github.com/repos/o/r/git/refs"
+
+REVIEW_PUSH_DENY = [
+    # wildcard destinations and --repo supplying the remote
+    "git push origin 'refs/heads/*:refs/heads/*'",
+    "git push origin 'refs/heads/ma*'",
+    "git push --repo origin main",
+    "git push --repo=origin main",
+    "git push --repo origin HEAD:development",
+    # effective git config
+    "git --config-env=remote.origin.push=PUSHVAR push",
+    "GIT_CONFIG_GLOBAL=/tmp/x git push",
+    "git --config-env=alias.pp=PP pp origin main",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.pp GIT_CONFIG_VALUE_0='push origin main' git pp",
+    # variable executable
+    "G=git; $G push origin main",
+    "$G push origin main",
+    # variables holding the command
+    "CMD='git push origin main'; eval \"$CMD\"",
+    "CMD='git push origin main'; sh -c \"$CMD\"",
+    # httpie options before the method
+    f"http -a user:pass PATCH {REF_URL}/heads/main sha=abc",
+    f"http --auth user:pass DELETE {REF_URL}/heads/main",
+    f"http -A bearer -a tok DELETE {REF_URL}/heads/main",
+    # gh global options
+    "gh -R o/r api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+    "gh --repo o/r api -X DELETE repos/o/r/git/refs/heads/main",
+    "gh -R o/r repo sync",
+    "gh --repo=o/r repo sync",
+    # opaque / escaped / file-backed ref bodies
+    f"curl -X POST '{REF_URL}?x=1' -d @body.json",
+    f'curl -X POST {REF_URL} -d "$BODY"',
+    f'curl -X POST {REF_URL} -d \'{{"ref":"refs\\/heads\\/main","sha":"a"}}\'',
+    f"curl -X POST {REF_URL} -d 'ref=refs%2Fheads%2Fmain&sha=a'",
+    f'curl -X POST {REF_URL} -d \'{{"ref":"refs/heads/\\u006dain","sha":"a"}}\'',
+    # variables in API targets and GraphQL queries
+    f"U={REF_URL}/heads/main; curl -X PATCH $U -d x",
+    "Q='mutation { updateRef(input: {}) { clientMutationId } }'; gh api graphql -f query=$Q",
+    # curl: a later transfer must not hide an earlier one
+    f"curl -X PATCH {REF_URL}/heads/main -d x --next -X GET https://example.com",
+    # curl config file that cannot be read
+    "curl -K nonexistent.cfg https://example.com",
+]
+
+
+@pytest.mark.parametrize("form", REVIEW_PUSH_DENY)
+def test_review_push_evasions_denied(work: Path, form: str) -> None:
+    _assert_gate(_cls(form, work), agent_gate.CATEGORY_PUSH)
+
+
+def test_review_curl_data_at_file_denied(work: Path) -> None:
+    _write(work / "ref.json", '{"ref": "refs/heads/main", "sha": "a"}')
+    _write(work / "q.json", '{"query": "mutation { updateRef(input: {}) { id } }"}')
+    _assert_gate(_cls(f"curl -X POST {REF_URL} -d@ref.json", work), agent_gate.CATEGORY_PUSH)
+    _assert_gate(
+        _cls("curl https://api.github.com/graphql -d@q.json", work), agent_gate.CATEGORY_PUSH
+    )
+    _write(work / "ok.json", '{"ref": "refs/heads/feat", "sha": "a"}')
+    _assert_not_gated(_cls(f"curl -X POST {REF_URL} -d@ok.json", work))
+
+
+def test_review_curl_config_file(work: Path) -> None:
+    _write(work / "bad.cfg", f'url = "{REF_URL}/heads/main"\nrequest = "PATCH"\n')
+    _write(work / "ok.cfg", 'url = "https://example.com"\n')
+    _assert_gate(_cls("curl -K bad.cfg", work), agent_gate.CATEGORY_PUSH)
+    _assert_gate(_cls("curl --config bad.cfg", work), agent_gate.CATEGORY_PUSH)
+    _assert_not_gated(_cls("curl -K ok.cfg", work))
+
+
+def test_review_nested_shell_inherits_git_dir(tmp_path: Path, gate: Path) -> None:
+    feat = _repo(tmp_path / "feat", "feat")
+    main = _repo(tmp_path / "main", "main")
+    _assert_gate(_cls(f"GIT_DIR={main}/.git bash -c 'git push'", feat), agent_gate.CATEGORY_PUSH)
+    _assert_gate(
+        _cls(f"export GIT_DIR={main}/.git; bash -c 'git push'", feat), agent_gate.CATEGORY_PUSH
+    )
+    _assert_not_gated(_cls("bash -c 'git push'", feat))
+
+
+def test_review_known_variable_gate_writes_denied(gate: Path, tmp_path: Path) -> None:
+    _assert_gate(_cls(f'D={gate}; touch "$D/newfile"', tmp_path), agent_gate.CATEGORY_WRITE)
+    _assert_gate(_cls(f'D={gate}; rm -rf "$D"', tmp_path), agent_gate.CATEGORY_WRITE)
+    _assert_not_gated(_cls(f'D={tmp_path}; touch "$D/newfile"', tmp_path))
+    # a variable of the request env that names the gate dir
+    for cmd in ('touch "$D/newfile"', 'rm -rf "$D"', 'mv x "$D"/policy.toml'):
+        _assert_gate(
+            classify(cmd, str(tmp_path), AGENT, env={"D": str(gate)}), agent_gate.CATEGORY_WRITE
+        )
+    _assert_not_gated(
+        classify('touch "$D/newfile"', str(tmp_path), AGENT, env={"D": str(tmp_path)})
+    )
+
+
+def test_review_known_variable_command_not_over_refused(work: Path) -> None:
+    _assert_not_gated(_cls("G=git; $G status", work))
+    _assert_not_gated(_cls("U=https://example.com; curl $U", work))
+    _assert_not_gated(_cls(f"U={REF_URL}/heads/feat; curl -X PATCH $U -d x", work))
+
+
+def test_review_push_check_uses_selected_remote(work: Path) -> None:
+    _git("config", "remote.other.push", "HEAD:main", cwd=work)
+    _assert_not_gated(_cls("git push origin", work))
+    _assert_gate(_cls("git push other", work), agent_gate.CATEGORY_PUSH)
+    _assert_gate(_cls("git push --repo other", work), agent_gate.CATEGORY_PUSH)
+    _assert_gate(_cls("git push", work), agent_gate.CATEGORY_PUSH)
+
+
 def test_state_exposed_for_pr2(gate: Path) -> None:
     _write(gate / "policy.toml", VALID_POLICY)
     _write(gate / "detected.toml", _detected("o/r"))

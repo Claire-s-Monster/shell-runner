@@ -1352,6 +1352,17 @@ the command (`agent_gate_config_error`).
   an external `git-<name>` command on PATH that pushes.
 - Directory tracking is sequential and best-effort (`cd` inside a subshell, `pushd`
   stacks), as described under "Rules files".
+- Shell variables are resolved only when their value is known statically (the request
+  env, earlier `VAR=value` / `export` in the same command, a nested shell's prefix
+  assignments). A command held in a variable that is set elsewhere
+  (`eval "$CMD"`, `sh -c "$CMD"`), a URL or GraphQL query built from an unknown
+  variable, and a bare unknown `"$D"` write target are not caught here (the last is left
+  to path_guard).
+- A push is checked against the branch checked out when the command is classified; a
+  concurrent checkout of main/development between classification and execution is not
+  prevented (the gate does not serialise commands).
+- `curl --config` files are read when they exist and parsed loosely (an unreadable one
+  is refused); other curl features that read request parts from elsewhere are not.
 
 ## License
 

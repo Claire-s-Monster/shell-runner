@@ -33,7 +33,9 @@ import os
 import re
 import threading
 import tomllib
-from dataclasses import dataclass, field
+import urllib.parse
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -542,6 +544,7 @@ class _GitInvocation:
     c_dirs: list[str] = field(default_factory=list)
     git_dir: str | None = None
     configs: list[str] = field(default_factory=list)
+    config_envs: list[str] = field(default_factory=list)  # --config-env name=ENVVAR
     sub: str | None = None
     args: list[str] = field(default_factory=list)
 
@@ -551,6 +554,8 @@ def _record_git_opt(inv: _GitInvocation, name: str, value: str) -> None:
         inv.c_dirs.append(value)
     elif name == "-c":
         inv.configs.append(value)
+    elif name == "--config-env":
+        inv.config_envs.append(value)
     elif name == "--git-dir":
         inv.git_dir = value
 
@@ -582,6 +587,12 @@ def _parse_git(args: list[str]) -> _GitInvocation:
 class _PushArgs:
     positionals: list[str] = field(default_factory=list)
     all_option: str | None = None
+    repo: str | None = None  # the remote named by --repo (then every positional is a refspec)
+
+
+def _is_repo_opt(name: str) -> bool:
+    """`--repo`, or a unique prefix of it (git accepts --rep, --repo)."""
+    return len(name) >= 5 and "--repo".startswith(name)
 
 
 def _parse_push(args: list[str]) -> _PushArgs:
@@ -593,10 +604,14 @@ def _parse_push(args: list[str]) -> _PushArgs:
             out.positionals.append(a)
         elif a == "--":
             after_dd = True
-        elif a in _PUSH_VALUE_OPTS:
+        elif a in _PUSH_VALUE_OPTS or (a.startswith("--") and "=" not in a and _is_repo_opt(a)):
+            if _is_repo_opt(a) and i + 1 < len(args):
+                out.repo = args[i + 1]
             i += 1
         elif a.startswith("--"):
             name = a.split("=", 1)[0]  # git accepts unique prefixes: --mir, --al
+            if "=" in a and _is_repo_opt(name):
+                out.repo = a.split("=", 1)[1]
             hit = next((o for o in _PUSH_ALL_OPTS if len(name) >= 4 and o.startswith(name)), None)
             out.all_option = out.all_option or hit
         elif a.endswith("o"):  # -o VALUE / -fo VALUE
@@ -723,7 +738,14 @@ def _config_override(inv: _GitInvocation, genv: _GitEnv) -> str | None:
     for c in inv.configs:
         if _PUSH_CFG_RE.match(c):
             return f"-c {c}"
-    for name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"):
+    for c in inv.config_envs:  # the value comes from an environment variable: not known
+        return f"--config-env {c}"
+    for name in (
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+    ):
         if genv.get(name) is not None:
             return f"{name} in the environment"
     return None
@@ -740,7 +762,9 @@ def _push_reason(
         return (
             f"git push argument {dynamic[0]!r} is not statically known (may name main/development)"
         )
-    refspecs = p.positionals[1:]
+    # with --repo the remote is already named, so every positional is a refspec
+    refspecs = p.positionals if p.repo is not None else p.positionals[1:]
+    remote = p.repo if p.repo is not None else (p.positionals[0] if p.positionals else None)
     for r in refspecs:
         dst = _refspec_dst(r)
         if dst == ":":
@@ -758,7 +782,7 @@ def _push_reason(
         return f"git push without a refspec under {override} may push main/development"
     what = "git push without a refspec"
     return _branch_reason(what, inv, genv, dirs, ctx) or _bare_config_reason(
-        what, inv, genv, dirs, ctx
+        what, inv, genv, dirs, ctx, remote
     )
 
 
@@ -767,9 +791,13 @@ _PUSH_DEFAULTS = frozenset({"", "simple", "current", "upstream", "tracking", "no
 _UPSTREAM_DEFAULTS = frozenset({"", "simple", "upstream", "tracking"})
 
 
-def _remote_push_risk(cfg: git_config.GitConfig) -> str | None:
+def _remote_push_risk(cfg: git_config.GitConfig, remote: str | None = None) -> str | None:
+    """Risky remote.<name>.push / .mirror settings; only those of `remote` when the command
+    names one (None: any remote may be the target)."""
     for key, value in cfg.entries:
         if not key.startswith("remote."):
+            continue
+        if remote is not None and key[len("remote.") :].rpartition(".")[0] != remote:
             continue
         name = key.rpartition(".")[2]
         if name == "mirror" and git_config.is_true(value):
@@ -782,14 +810,16 @@ def _remote_push_risk(cfg: git_config.GitConfig) -> str | None:
     return None
 
 
-def _config_push_risk(cfg: git_config.GitConfig, branch: str | None) -> str | None:
+def _config_push_risk(
+    cfg: git_config.GitConfig, branch: str | None, remote: str | None = None
+) -> str | None:
     """Why the git config makes a bare push reach main/development (None: it does not)."""
     default = (cfg.get("push.default") or "").strip().lower()
     if default == "matching":
         return "push.default = matching pushes every matching branch"
     if default not in _PUSH_DEFAULTS:
         return f"push.default = {default!r} is not understood"
-    risk = _remote_push_risk(cfg)
+    risk = _remote_push_risk(cfg, remote)
     if risk:
         return risk
     merge = cfg.get(f"branch.{branch}.merge") if branch else None
@@ -799,7 +829,12 @@ def _config_push_risk(cfg: git_config.GitConfig, branch: str | None) -> str | No
 
 
 def _bare_config_reason(
-    what: str, inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
+    what: str,
+    inv: _GitInvocation,
+    genv: _GitEnv,
+    dirs: list[str] | None,
+    ctx: _Ctx,
+    remote: str | None = None,
 ) -> str | None:
     """Repo / user git config that makes a bare push reach main/development (or an
     include / a config that cannot be parsed: fail closed)."""
@@ -813,7 +848,7 @@ def _bare_config_reason(
         if cfg.includes:
             return f"{what}: {cfg.includes[0]} uses include/includeIf (not followed; fail closed)"
         branch = _branch_from_git_dir(gd) if gd is not None else None
-        risk = _config_push_risk(cfg, branch)
+        risk = _config_push_risk(cfg, branch, remote)
         if risk:
             return f"{what}: {risk}"
     return None
@@ -998,6 +1033,10 @@ def _alias_reason(
     sub = (inv.sub or "").lower()
     if sub in _GIT_BUILTINS:
         return None
+    override = _config_override(inv, genv)
+    if override and not _command_line_aliases(inv.configs).get(sub):
+        # per-invocation config (env / --config-env) may define the alias: not readable here
+        return f"git {sub}: not a builtin, and {override} may define its alias"
     git_dir = inv.git_dir if inv.git_dir is not None else genv.get("GIT_DIR")
     git_dirs = _resolve_git_dirs(inv, git_dir, dirs, ctx)
     if git_dirs is None:
@@ -1039,6 +1078,11 @@ def _check_git(
 ) -> None:
     gi = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git"), None)
     if gi is None:
+        exe = next((w for w in words if not _ASSIGN_RE.match(w)), None)
+        if exe is not None and _is_dynamic(exe) and "push" in words:
+            # `$G push ...` with G unknown: the executable may be git
+            ctx.any_push = ctx.any_push or "git push (variable executable)"
+            ctx.hit(CATEGORY_PUSH, f"{exe!r} is not statically known and runs push (may be git)")
         return
     inv = _parse_git(words[gi + 1 :])
     if inv.sub is None:
@@ -1080,7 +1124,51 @@ _CURL_DATA_OPTS = frozenset(
 _WGET_DATA_OPTS = ("--post-data", "--post-file", "--body-data", "--body-file")
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _HTTPIE = frozenset({"http", "https", "xh", "xhs"})
-_FILE_BODY_RE = re.compile(r"^(?:--input|-T|--upload-file|--post-file|--body-file)\b|^@|=@")
+_HTTPIE_VALUE_OPTS = frozenset(
+    {
+        "-a", "--auth", "-A", "--auth-type", "-o", "--output", "-s", "--style", "-p", "--print",
+        "-P", "--history-print", "--session", "--session-read-only", "--pretty", "--proxy",
+        "--verify", "--cert", "--cert-key", "--cert-key-pass", "--timeout", "--max-redirects",
+        "--default-scheme", "--ssl", "--ciphers", "--format-options", "--response-charset",
+        "--response-mime", "--max-headers", "--boundary", "--raw",
+    }
+)  # fmt: skip
+_BODY_FILE_OPTS = frozenset({"--input", "-T", "--upload-file", "--post-file", "--body-file"})
+_DATA_VALUE_OPTS = _CURL_DATA_OPTS | frozenset({"--post-data", "--body-data"})
+_GH_GLOBAL_VALUE_OPTS = frozenset({"-R", "--repo", "--hostname"})
+
+
+def _norm_arg(text: str) -> str:
+    """Undo JSON / URL escaping that hides a ref: `refs\\/heads\\/main`, `refs%2Fheads%2Fmain`,
+    `\\u006dain`."""
+    out = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    out = out.replace("\\/", "/")
+    return urllib.parse.unquote(out) if "%" in out else out
+
+
+def _is_ref_collection(arg: str) -> bool:
+    return arg.split("?", 1)[0].split("#", 1)[0].rstrip("/").endswith("git/refs")
+
+
+def _data_values(args: list[str]) -> Iterator[str]:
+    """Values given to body options (-d V, -dV, --data=V, --post-data V, ...)."""
+    for i, a in enumerate(args):
+        if a in _DATA_VALUE_OPTS:
+            if i + 1 < len(args):
+                yield args[i + 1]
+        elif a.startswith("--") and "=" in a and a.split("=", 1)[0] in _DATA_VALUE_OPTS:
+            yield a.split("=", 1)[1]
+        elif a.startswith("-d") and not a.startswith("--") and len(a) > 2:
+            yield a[2:]
+
+
+def _gh_after_globals(words: list[str], gi: int) -> list[str]:
+    """The arguments after `gh` and its global options (-R o/r, --repo=o/r, ...)."""
+    args = words[gi + 1 :]
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in _GH_GLOBAL_VALUE_OPTS else 1
+    return args[i:]
 
 
 def _opt_value(args: list[str], i: int, short: str, long: str) -> str | None:
@@ -1140,8 +1228,27 @@ def _wget_method(args: list[str]) -> str:
     return "POST" if any(a.startswith(_WGET_DATA_OPTS) for a in args) else "GET"
 
 
+def _httpie_positionals(args: list[str]) -> list[str]:
+    """Positional words of an HTTPie call: option values (-a user:pass) are not positionals."""
+    pos: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            pos += args[i + 1 :]
+            break
+        if a in _HTTPIE_VALUE_OPTS:
+            i += 2
+        elif a.startswith("-") and a != "-":
+            i += 1
+        else:
+            pos.append(a)
+            i += 1
+    return pos
+
+
 def _httpie_method(args: list[str]) -> str:
-    pos = [a for a in args if not a.startswith("-")]
+    pos = _httpie_positionals(args)
     if pos and pos[0].upper() in _HTTP_METHODS:
         return pos[0].upper()
     items = pos[1:]
@@ -1151,20 +1258,77 @@ def _httpie_method(args: list[str]) -> str:
     return "POST" if data else "GET"
 
 
-def _api_call(words: list[str]) -> tuple[str, str, list[str]] | None:
-    """(tool, effective method, args) of a gh api / curl / wget / httpie call."""
+def _curl_transfers(args: list[str]) -> list[list[str]]:
+    """curl's arguments split at --next / -: (each transfer has its own method and URL)."""
+    out: list[list[str]] = [[]]
+    for a in args:
+        if a in ("--next", "-:"):
+            out.append([])
+        else:
+            out[-1].append(a)
+    return out
+
+
+def _curl_config_files(args: list[str]) -> list[str]:
+    out: list[str] = []
+    for i in range(len(args)):
+        value = _opt_value(args, i, "-K", "--config")
+        if value is not None:
+            out.append(value)
+    return out
+
+
+_CURL_CFG_LINE_RE = re.compile(r"^\s*(-{0,2}[A-Za-z][\w-]*)\s*(?:[=:]\s*|\s+)(.*?)\s*$")
+
+
+def _curl_config_args(text: str) -> list[str]:
+    """A curl config file as command-line arguments (`request = "PATCH"` -> --request PATCH)."""
+    out: list[str] = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = _CURL_CFG_LINE_RE.match(line)
+        if not m:
+            out.append(line.strip())
+            continue
+        key, value = m.group(1), m.group(2)
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        if not key.startswith("-"):
+            key = ("-" if len(key) == 1 else "--") + key
+        out += [key, value] if value else [key]
+    return out
+
+
+def _api_calls(words: list[str], roots: list[str], ctx: _Ctx) -> list[tuple[str, str, list[str]]]:
+    """(tool, effective method, args) for each gh api / curl transfer / wget / httpie call."""
     for i, w in enumerate(words):
         base = w.rsplit("/", 1)[-1]
         args = words[i + 1 :]
-        if base == "gh" and args[:1] == ["api"]:
-            return "gh api", _gh_method(args[1:]), args[1:]
-        if base == "curl":
-            return base, _curl_method(args), args
-        if base == "wget":
-            return base, _wget_method(args), args
-        if base in _HTTPIE:
-            return base, _httpie_method(args), args
-    return None
+        if base == "gh":
+            rest = _gh_after_globals(words, i)
+            if rest[:1] == ["api"]:
+                return [("gh api", _gh_method(rest[1:]), rest[1:])]
+        elif base == "curl":
+            calls = []
+            for transfer in _curl_transfers(args):
+                for name in _curl_config_files(transfer):
+                    text = _read_body(name, roots)
+                    if text is None:
+                        ctx.any_push = ctx.any_push or "curl config"
+                        ctx.hit(
+                            CATEGORY_PUSH,
+                            f"curl config file {name!r} cannot be read (may hold a ref write)",
+                        )
+                    else:
+                        transfer = [*transfer, *_curl_config_args(text)]
+                calls.append((base, _curl_method(transfer), transfer))
+            return calls
+        elif base == "wget":
+            return [(base, _wget_method(args), args)]
+        elif base in _HTTPIE:
+            return [(base, _httpie_method(args), args)]
+    return []
 
 
 _GRAPHQL_WRITE_RE = re.compile(r"\b(updateRefs?|deleteRef|createRef|mergePullRequest)\b")
@@ -1178,13 +1342,16 @@ def _is_graphql(tool: str, args: list[str]) -> bool:
 
 
 def _body_files(args: list[str]) -> list[str]:
-    """Files a request reads its body / fields from: --input F, @F, k=@F."""
+    """Files a request reads its body / fields from: --input F, -T F, -d@F, @F, k=@F."""
     out: list[str] = []
     for i, a in enumerate(args):
-        if a == "--input" and i + 1 < len(args):
-            out.append(args[i + 1])
-        elif a.startswith("--input="):
+        if a in _BODY_FILE_OPTS:
+            if i + 1 < len(args):
+                out.append(args[i + 1])
+        elif a.startswith("--") and "=" in a and a.split("=", 1)[0] in _BODY_FILE_OPTS:
             out.append(a.split("=", 1)[1])
+        elif a.startswith("-d@"):
+            out.append(a[3:])
         elif a.startswith("@"):
             out.append(a[1:])
         elif "=@" in a:
@@ -1218,7 +1385,7 @@ def _check_graphql(tool: str, args: list[str], roots: list[str], ctx: _Ctx) -> N
             )
             return
         texts.append(body)
-    match = next((m for t in texts if (m := _GRAPHQL_WRITE_RE.search(t))), None)
+    match = next((m for t in texts if (m := _GRAPHQL_WRITE_RE.search(_norm_arg(t)))), None)
     if match:
         ctx.any_push = ctx.any_push or f"{tool} graphql {match.group(1)}"
         ctx.hit(
@@ -1230,9 +1397,12 @@ def _check_gh(words: list[str], ctx: _Ctx) -> None:
     """`gh repo sync` updates a branch of the target repo: main/development, or the default
     branch when --branch is not given (an unknown default counts as main)."""
     gi = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), None)
-    if gi is None or words[gi + 1 : gi + 3] != ["repo", "sync"]:
+    if gi is None:
         return
-    args = words[gi + 3 :]
+    rest = _gh_after_globals(words, gi)
+    if rest[:2] != ["repo", "sync"]:
+        return
+    args = rest[2:]
     branch = None
     for i in range(len(args)):
         value = _opt_value(args, i, "-b", "--branch")
@@ -1246,27 +1416,38 @@ def _check_gh(words: list[str], ctx: _Ctx) -> None:
 
 
 def _check_api(words: list[str], roots: list[str], ctx: _Ctx) -> None:
-    call = _api_call(words)
-    if call is None:
-        return
-    tool, method, args = call
-    if _is_graphql(tool, args):
-        _check_graphql(tool, args, roots, ctx)
-        return
+    for tool, method, raw_args in _api_calls(words, roots, ctx):
+        args = [_norm_arg(a) for a in raw_args]
+        if _is_graphql(tool, args):
+            _check_graphql(tool, args, roots, ctx)
+        else:
+            _check_ref_write(tool, method, args, roots, ctx)
+
+
+def _check_ref_write(tool: str, method: str, args: list[str], roots: list[str], ctx: _Ctx) -> None:
     if method in ("GET", "HEAD") or not any(_API_REFS_RE.search(a) for a in args):
         return
     ctx.any_push = ctx.any_push or f"{tool} {method} to git/refs"
-    match = next((m for a in args if (m := _PROTECTED_REF_RE.search(a))), None)
+    texts = list(args)
+    unreadable: str | None = None
+    for name in _body_files(args):
+        body = _read_body(name, roots)
+        if body is None:
+            unreadable = name
+            break
+        texts.append(_norm_arg(body))
+    collection = any(_is_ref_collection(a) for a in args)
+    match = next((m for t in texts if (m := _PROTECTED_REF_RE.search(t))), None)
     if match:
         ctx.hit(
             CATEGORY_PUSH, f"{tool} {method} writes refs/heads/{match.group(1)} via the GitHub API"
         )
     elif any(_is_dynamic(a) and ("heads/" in a or a.startswith("ref=")) for a in args):
         ctx.hit(CATEGORY_PUSH, f"{tool} {method} to git/refs with a ref that is not static")
-    elif any(_FILE_BODY_RE.search(a) for a in args) and any(
-        a.rstrip("/").endswith("git/refs") for a in args
-    ):
+    elif collection and unreadable is not None:
         ctx.hit(CATEGORY_PUSH, f"{tool} {method} creates a ref from a body that is not visible")
+    elif collection and any(_is_dynamic(v) for v in _data_values(args)):
+        ctx.hit(CATEGORY_PUSH, f"{tool} {method} creates a ref from a body that is not static")
 
 
 # --- walk -------------------------------------------------------------------
@@ -1341,7 +1522,59 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
     return list(dict.fromkeys(texts))
 
 
-def _scan_command(command: str, dirs: list[str] | None, ctx: _Ctx, depth: int) -> None:
+_VAR_REF_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+
+
+def _subst(text: str, session: dict[str, str]) -> str:
+    """`text` with $NAME / ${NAME} replaced by statically known values (others stay)."""
+    out = text
+    for _ in range(3):
+        if "$" not in out:
+            break
+        new = _VAR_REF_RE.sub(lambda m: session.get(m.group(1) or m.group(2), m.group(0)), out)
+        if new == out:
+            break
+        out = new
+    return out
+
+
+def _expand_cp(cp: CommandPaths, session: dict[str, str]) -> CommandPaths:
+    """`cp` with the known shell variables substituted in every path / word list."""
+
+    def sub(items: list[str]) -> list[str]:
+        return [_subst(i, session) for i in items]
+
+    return replace(
+        cp,
+        writes=sub(cp.writes),
+        redirects=sub(cp.redirects),
+        options=sub(cp.options),
+        args=sub(cp.args),
+        words=sub(cp.words),
+        inline_code=sub(cp.inline_code),
+        bases=sub(cp.bases),
+    )
+
+
+def _prefix_env(raw_words: list[str]) -> dict[str, str]:
+    """`VAR=value` words before the command (also after `env`): its child inherits them."""
+    out: dict[str, str] = {}
+    for w in raw_words:
+        m = _ASSIGN_RE.match(w)
+        if m:
+            out[m.group(1)] = m.group(2)
+        elif w.rsplit("/", 1)[-1] != "env" and not w.startswith("-"):
+            break
+    return out
+
+
+def _scan_command(
+    command: str,
+    dirs: list[str] | None,
+    ctx: _Ctx,
+    depth: int,
+    inherited: dict[str, str] | None = None,
+) -> None:
     if depth > _MAX_DEPTH:
         _raw_scan(command, ctx, "is nested too deeply to analyse")
         return
@@ -1351,18 +1584,25 @@ def _scan_command(command: str, dirs: list[str] | None, ctx: _Ctx, depth: int) -
     if tokens is None or len(simple) != len(cps):
         _raw_scan(command, ctx, "could not be parsed")
         return
-    session: dict[str, str] = {}
+    # the shell variables known so far: the request env, earlier assignments, and (in a
+    # nested command) what the outer command exported or set as a prefix
+    session: dict[str, str] = dict(ctx.env if inherited is None else inherited)
     visible: list[str] = []
-    for (raw_words, redirects), cp in zip(simple, cps, strict=True):
-        visible += raw_words + redirects
+    for (shell_words, redirects), cp0 in zip(simple, cps, strict=True):
+        visible += shell_words + redirects
+        raw_words = [_subst(w, session) for w in shell_words]
+        cp = _expand_cp(cp0, session)
         words = [_clean(w) for w in raw_words]
         roots = _roots(cp, dirs, ctx)
-        _check_write(cp, raw_words, roots, dirs is None, ctx)
+        _check_write(cp0, shell_words, roots, dirs is None, ctx)  # as written (~, $HOME forms)
+        if raw_words != shell_words:
+            _check_write(cp, raw_words, roots, dirs is None, ctx)  # known variables substituted
         _check_git(words, dirs, session, ctx)
         _check_gh(words, ctx)
         _check_api(words, roots, ctx)
+        child_env = {**session, **_prefix_env(raw_words)}
         for text in _nested_texts(cp, raw_words, ctx):
-            _scan_command(text, dirs, ctx, depth + 1)
+            _scan_command(text, dirs, ctx, depth + 1, child_env)
         _track_env(cp, raw_words, session)
         dirs = _next_dirs(cp, dirs, ctx)
     _hidden_scan(command, "\n".join(visible), ctx)
