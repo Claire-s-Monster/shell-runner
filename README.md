@@ -1262,6 +1262,64 @@ rules files live under the same OS user as the agents, so an agent that can
 write them can change them: this is an accident guardrail and a measurement aid,
 not a security boundary.
 
+## Agent gate
+
+The agent gate (`src/shell_runner/agent_gate.py`) adds T0 refusals that no template,
+verb or script approval can lower (`path_guarded`, non-promotable). It is applied
+right after the catalog, on every repo:
+
+- **`agent_gate_write`**: any command that writes under the gate dir, whether or not
+  `policy.toml` exists. Write targets (redirects, `tee`, `cp`/`mv`/`install`/`ln`,
+  `sed -i`, `dd of=`, `rm`, `tar -x`/`unzip` destinations, ...) are resolved with
+  normpath and realpath against the cwd and any `cd`/`git -C` bases, with `~`/`$HOME`
+  expanded. A dynamic target that could land there is denied, as is any mention of
+  the gate dir (absolute or `~/.config/agent-gate` form) in a command whose verb is
+  not a known read-only verb (`cat`, `ls`, `head`, `grep`, `stat`, `sha256sum`, ...):
+  this covers editors, `python -c`, `rsync`, ... . Removing or replacing an ancestor
+  of the gate dir (`rm -rf ~/.config`, `tar x` in `~`) is denied too. Reads are unaffected.
+- **`agent_gate_push`**: a push to `refs/heads/main` or `refs/heads/development`:
+  refspec destinations (`main`, `HEAD:main`, `x:refs/heads/main`, `+main`, `:main`),
+  `--all`/`--mirror`, `--delete main`, with or without force flags; a bare `git push` /
+  `git push <remote>` when the current branch (read in-process from HEAD, following
+  a worktree's `.git` file) is main or development or cannot be determined. Git
+  global options (`-C`, `--git-dir`, `--work-tree`, `-c`, ...), `GIT_DIR=` prefixes,
+  chains, subshells and `sh -c` are followed. `gh api` with a non-GET method (`-X`, or
+  `-f`/`-F`/`--input`, which imply POST) and `curl`/`wget`/`http` writes to
+  `.../git/refs/heads/(main|development)` are denied the same way. Feature-branch
+  pushes keep their tier.
+- **`agent_gate_config_error`**: `policy.toml` is invalid, so every push is refused;
+  the reason names the file and the error.
+
+**Location.** The gate dir is `$MCP_GIT_AGENT_GATE_DIR` from the server process's own
+environment (a request's `env` is ignored), else `~/.config/agent-gate`. It holds
+`policy.toml` (schema v1):
+
+```toml
+version = 1                        # required
+
+[gated]                            # optional
+repos         = ["owner/repo"]
+ruleset_names = ["agent-gate"]
+
+[[protected]]
+repo  = "owner/repo"
+mode  = "deny"                     # "deny" | "flag"
+paths = ["src/**"]                 # non-empty; repo-relative, no absolute paths, no ".."
+```
+
+and `detected.toml` (`[repos."owner/repo"] detected_at = "<str>"`). This version only
+loads and validates `[gated]`, `[[protected]]` and the detected repos; enforcement
+that uses them comes later. Both files are re-read when their (mtime, size, inode)
+signature changes. `detected.toml` is add-only: a missing, empty or unparseable file,
+or one that drops a known repo, keeps the last good set (empty on a cold start).
+
+**Fail closed.** A missing `policy.toml` means no rules. Any other problem (TOML error,
+wrong type, unknown key, a version other than 1, mode other than `deny`/`flag`)
+makes the policy invalid and refuses pushes. Any error inside the gate itself denies
+the command (`agent_gate_config_error`). Like the rules files, this is best-effort
+shell parsing: a script, a git alias or a configured `push.default=matching` /
+`remote.*.push` refspec can evade it.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.

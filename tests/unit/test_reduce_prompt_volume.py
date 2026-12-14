@@ -399,4 +399,6 @@ def test_curl_python_bash_pixi_git_unchanged() -> None:
     assert _tier("python3 -c 'print(1)'") == T4
     assert _tier("bash -c 'ls'") == T4
     assert _tier("pixi add numpy") == T4
-    assert _tier("git push") == T4
+    # explicit refspec: a bare `git push` in this non-repo CWD is an agent-gate DENY
+    # (current branch cannot be determined), see test_agent_gate.py
+    assert _tier("git push origin feat") == T4

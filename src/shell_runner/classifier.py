@@ -15,7 +15,7 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 
-from . import path_guard, peer_auth, rules, script_pin
+from . import agent_gate, path_guard, peer_auth, rules, script_pin
 from .catalog import (
     T0_DENY,
     T1_AUTO_LOG,
@@ -466,13 +466,15 @@ def classify(
     *,
     env: dict[str, str] | None = None,
 ) -> ClassificationResult:
-    """Classify a command: catalog rules first, then user rules files (rules.py).
+    """Classify a command: catalog rules first, the agent gate (agent_gate.py: T0 on
+    gate-dir writes and pushes to development/main), then user rules files (rules.py).
 
     A rules-file deny (config deny pattern, deny-mode protected write, or a
     rules config error -- fail closed) forces DENY unless the catalog already
     denied. Protected-path matches are attached for audit regardless of outcome.
     """
     result = _classify_catalog(command, cwd, agent_id, env=env)
+    result = _apply_agent_gate(result, command, cwd, env)
     verdict = rules.evaluate(command, cwd)
     path = list(result.decision_path)
     for m in verdict.matches:
@@ -556,6 +558,43 @@ def classify(
     return result
 
 
+def _apply_agent_gate(
+    result: ClassificationResult, command: str, cwd: str, env: dict[str, str] | None
+) -> ClassificationResult:
+    """Agent gate (agent_gate.py): a T0 that no approval lowers.
+
+    The gate's rule replaces the matched rule unless the catalog already denied (its
+    rule then stays, as with rules-file denies); the gate note is recorded either way.
+    """
+    verdict = agent_gate.evaluate(command, cwd, env)
+    if verdict is None:
+        return result
+    note = f"{verdict.category}: {verdict.reason} -> DENY"
+    rule = result.matched_rule
+    if result.command_tier != Tier.DENY or rule is None:
+        rule = Rule(
+            pattern=f"agent_gate:{verdict.category}",
+            tier=Tier.DENY,
+            category=verdict.category,
+            source="manual",
+            reason=verdict.reason,
+            promotable=False,
+        )
+    return replace(
+        result,
+        tier=Tier.DENY,
+        command_tier=Tier.DENY,
+        matched_rule=rule,
+        path_guarded=True,
+        non_promotable=True,
+        decision_path=(*result.decision_path, note),
+    )
+
+
+def _is_agent_gate_rule(rule: Rule | None) -> bool:
+    return rule is not None and rule.category.startswith("agent_gate")
+
+
 def _require_approval(
     result: ClassificationResult, why: str = "non_durable"
 ) -> ClassificationResult:
@@ -613,7 +652,10 @@ def _apply_path_guard(
         )
     stricter = PERMISSIVENESS[result.command_tier] - PERMISSIVENESS[finding.tier]
     # a git-dir write always carries its own matched_rule, even at an equal tier
+    # (but never displaces the agent gate's DENY rule)
     if stricter < 0 or (stricter == 0 and not finding.git_matches):
+        return result
+    if _is_agent_gate_rule(result.matched_rule):
         return result
     rule = Rule(
         pattern=f"path_guard:{finding.category}",

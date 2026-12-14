@@ -1,0 +1,1035 @@
+"""Agent gate (agent-gate PR1): a v1 policy reader and two hard refusals (T0).
+
+The gate dir is $MCP_GIT_AGENT_GATE_DIR from the SERVER process environment (never the
+request env), else ~/.config/agent-gate. It holds:
+
+    policy.toml     version = 1 (required); optional [gated] repos ("owner/repo") and
+                    ruleset_names; [[protected]] repo / mode ("deny" | "flag") / paths
+                    (non-empty, repo-relative POSIX globs)
+    detected.toml   [repos."owner/repo"] detected_at = "<str>"  (add-only)
+
+PR1 loads and validates both files (current_state(), for the PR2/PR3 enforcement) and
+refuses, on every repo:
+
+* agent_gate_write: any command that writes under the gate dir, whether or not
+  policy.toml exists (reads stay allowed);
+* agent_gate_push: a push to refs/heads/main or refs/heads/development (git push in all
+  its forms, and gh api / curl / wget / httpie writes to the GitHub git/refs API);
+* agent_gate_config_error: policy.toml is invalid, so every push is refused; or the gate
+  itself raised, so the command is refused.
+
+FAIL CLOSED: evaluate() never raises and never passes on an error. Like rules.py this is
+best-effort shell parsing (an accident guardrail, not a sandbox); see README "Agent gate".
+
+Public API:
+    gate_dir() -> Path
+    current_state() -> GateState
+    evaluate(command, cwd, env=None) -> GateVerdict | None
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .path_guard import _DYNAMIC_PIECE_RE, _PURE_VAR_RE, _is_git_structure, _read_first_line
+from .shellprep import _find_substitutions
+from .write_targets import (
+    CommandPaths,
+    _cd_directory,
+    _positional,
+    _split,
+    _target_dir,
+    _tokenize,
+    analyze,
+)
+
+GATE_DIR_ENV = "MCP_GIT_AGENT_GATE_DIR"
+POLICY_FILE = "policy.toml"
+DETECTED_FILE = "detected.toml"
+
+CATEGORY_WRITE = "agent_gate_write"
+CATEGORY_PUSH = "agent_gate_push"
+CATEGORY_CONFIG = "agent_gate_config_error"
+
+PROTECTED_BRANCHES = frozenset({"main", "development"})
+
+
+# ---------------------------------------------------------------------------
+# Loader: policy.toml / detected.toml
+# ---------------------------------------------------------------------------
+
+_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_TOP_KEYS = {"version", "gated", "protected"}
+_GATED_KEYS = {"repos", "ruleset_names"}
+_PROTECTED_KEYS = {"repo", "mode", "paths"}
+_MODES = ("deny", "flag")
+
+
+class PolicyError(Exception):
+    """policy.toml is unreadable or invalid."""
+
+
+@dataclass(frozen=True)
+class ProtectedPaths:
+    repo: str
+    mode: str  # "deny" | "flag"
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Policy:
+    gated_repos: tuple[str, ...] = ()
+    ruleset_names: tuple[str, ...] = ()
+    protected: tuple[ProtectedPaths, ...] = ()
+
+
+@dataclass(frozen=True)
+class GateState:
+    gate_dir: str
+    policy: Policy | None  # None: policy.toml is invalid (see policy_error)
+    policy_error: str | None  # "<file>: <error>"
+    detected: frozenset[str]  # repo slugs from detected.toml (last good, add-only)
+
+
+def gate_dir() -> Path:
+    """$MCP_GIT_AGENT_GATE_DIR from the server's own environment, else ~/.config/agent-gate."""
+    override = os.environ.get(GATE_DIR_ENV)
+    if override:
+        return Path(os.path.abspath(os.path.expanduser(override)))
+    return Path.home() / ".config" / "agent-gate"
+
+
+def _read_toml(path: Path) -> dict[str, Any] | None:
+    """The parsed file, or None when it does not exist."""
+    try:
+        with path.open("rb") as fh:
+            return tomllib.load(fh)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise PolicyError(f"cannot parse: {exc}") from exc
+
+
+def _check_keys(table: dict[str, Any], allowed: set[str], what: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise PolicyError(f"unknown key(s) {unknown} in {what}")
+
+
+def _str_list(value: Any, what: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise PolicyError(f"{what} must be a list of strings")
+    return tuple(value)
+
+
+def _slug(value: Any, what: str) -> str:
+    if not isinstance(value, str) or not _SLUG_RE.fullmatch(value):
+        raise PolicyError(f'{what} must be an "owner/repo" string, got {value!r}')
+    return value
+
+
+def _check_version(data: dict[str, Any]) -> None:
+    if "version" not in data:
+        raise PolicyError("missing required key 'version'")
+    version = data["version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise PolicyError(f"'version' must be an integer, got {version!r}")
+    if version != 1:
+        raise PolicyError(f"unsupported version {version} (this reader understands 1)")
+
+
+def _parse_gated(data: dict[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    gated = data.get("gated", {})
+    if not isinstance(gated, dict):
+        raise PolicyError("[gated] must be a table")
+    _check_keys(gated, _GATED_KEYS, "[gated]")
+    repos = _str_list(gated.get("repos", []), "[gated] repos")
+    for repo in repos:
+        _slug(repo, "[gated] repos entry")
+    return repos, _str_list(gated.get("ruleset_names", []), "[gated] ruleset_names")
+
+
+def _check_rel_glob(path: str, what: str) -> None:
+    if not path:
+        raise PolicyError(f"{what}: empty path")
+    if path.startswith(("/", "~")):
+        raise PolicyError(f"{what}: {path!r} must be repo-relative, not absolute")
+    if ".." in path.split("/"):
+        raise PolicyError(f"{what}: {path!r} must not contain '..'")
+
+
+def _parse_protected_entry(entry: dict[str, Any], what: str) -> ProtectedPaths:
+    _check_keys(entry, _PROTECTED_KEYS, what)
+    missing = sorted(_PROTECTED_KEYS - set(entry))
+    if missing:
+        raise PolicyError(f"{what} is missing required key(s) {missing}")
+    repo = _slug(entry["repo"], f"{what} repo")
+    mode = entry["mode"]
+    if not isinstance(mode, str) or mode not in _MODES:
+        raise PolicyError(f"{what} mode must be 'deny' or 'flag', got {mode!r}")
+    paths = _str_list(entry["paths"], f"{what} paths")
+    if not paths:
+        raise PolicyError(f"{what} paths must not be empty")
+    for p in paths:
+        _check_rel_glob(p, f"{what} paths")
+    return ProtectedPaths(repo, mode, paths)
+
+
+def _parse_protected(data: dict[str, Any]) -> tuple[ProtectedPaths, ...]:
+    raw = data.get("protected", [])
+    if not isinstance(raw, list) or not all(isinstance(e, dict) for e in raw):
+        raise PolicyError("[[protected]] must be an array of tables")
+    return tuple(_parse_protected_entry(e, f"[[protected]] #{i + 1}") for i, e in enumerate(raw))
+
+
+def _parse_policy(path: Path) -> Policy:
+    """The v1 policy; a missing file is an empty (valid) policy. Raises PolicyError."""
+    data = _read_toml(path)
+    if data is None:
+        return Policy()
+    _check_keys(data, _TOP_KEYS, "top level")
+    _check_version(data)
+    repos, names = _parse_gated(data)
+    return Policy(repos, names, _parse_protected(data))
+
+
+def _parse_detected(path: Path) -> frozenset[str] | None:
+    """Slugs in detected.toml, or None when missing, empty or unusable (keep the last set)."""
+    try:
+        data = _read_toml(path)
+    except PolicyError:
+        return None
+    if not data or set(data) != {"repos"} or not isinstance(data["repos"], dict):
+        return None
+    repos: dict[str, Any] = data["repos"]
+    for slug, entry in repos.items():
+        if not _SLUG_RE.fullmatch(slug) or not isinstance(entry, dict):
+            return None
+        if not isinstance(entry.get("detected_at"), str):
+            return None
+    return frozenset(repos)
+
+
+# Reload by stat signature on every evaluate (thread-safe), like rules.py.
+_cache_lock = threading.Lock()
+_cache: dict[str, tuple[tuple[Any, ...], GateState]] = {}
+_last_detected: dict[str, frozenset[str]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[Any, ...] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:  # unreadable: the parse reports it
+        return ("error", str(exc))
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _load(base: Path) -> GateState:
+    policy_path = base / POLICY_FILE
+    policy: Policy | None
+    try:
+        policy, error = _parse_policy(policy_path), None
+    except PolicyError as exc:
+        policy, error = None, f"{policy_path}: {exc}"
+    key = str(base)
+    previous = _last_detected.get(key, frozenset())
+    parsed = _parse_detected(base / DETECTED_FILE)
+    # add-only: a parse that drops a known slug is a truncated write, not a removal
+    detected = parsed if parsed is not None and previous <= parsed else previous
+    _last_detected[key] = detected
+    return GateState(key, policy, error, detected)
+
+
+def current_state() -> GateState:
+    """The loaded gate state, reloaded when policy.toml or detected.toml changes."""
+    base = gate_dir()
+    key = str(base)
+    sig = (_stat_sig(base / POLICY_FILE), _stat_sig(base / DETECTED_FILE))
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        state = _load(base)
+        _cache[key] = (sig, state)
+        return state
+
+
+# ---------------------------------------------------------------------------
+# Command scan
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    category: str
+    reason: str
+
+
+_MAX_DEPTH = 4
+_DYNAMIC_CHARS = "$`*?[{"
+_ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.DOTALL)
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_SUBST_MARKERS = ("$(", "`")
+_GIT_HINT_RE = re.compile(r"\bgit\b")
+_PUSH_HINT_RE = re.compile(r"\bpush\b")
+
+# Verbs that only read their path arguments (their redirects are still checked).
+_READ_ONLY_VERBS = frozenset(
+    {
+        "cat", "ls", "head", "tail", "grep", "egrep", "fgrep", "rg", "stat", "less", "more",
+        "wc", "file", "sha256sum", "sha1sum", "sha512sum", "md5sum", "b2sum", "cksum", "diff",
+        "cmp", "du", "realpath", "readlink", "tree", "bat", "od", "xxd", "hexdump", "strings",
+        "nl", "basename", "dirname", "test", "[", "echo", "printf", "pwd", "jq", "cd", "pushd",
+        "popd",
+    }
+)  # fmt: skip
+# Writing to an ANCESTOR of the gate dir: these remove/alter it as a whole...
+_DESTRUCTIVE_VERBS = frozenset({"rm", "rmdir", "unlink", "shred", "chmod", "chown", "chgrp", "mv"})
+# ...these may create/replace it (when a source is named like it, or copies contents).
+_COPY_INTO_VERBS = frozenset({"cp", "install", "ln", "rsync", "mv"})
+
+
+@dataclass
+class _Ctx:
+    cwd: str
+    env: dict[str, str]
+    gate_paths: tuple[str, ...]  # normpath and realpath of the gate dir
+    forms: tuple[str, ...]  # strings that name the gate dir (absolute, ~, $HOME)
+    homes: tuple[str, ...]
+    gate_name: str
+    findings: dict[str, str] = field(default_factory=dict)
+    any_push: str | None = None
+
+    def hit(self, category: str, reason: str) -> None:
+        self.findings.setdefault(category, reason)
+
+    def inside(self, path: str) -> bool:
+        return any(path == g or path.startswith(g.rstrip("/") + "/") for g in self.gate_paths)
+
+    def child_under(self, path: str) -> str | None:
+        """The gate path component directly below `path`, when `path` is an ancestor."""
+        prefix = path.rstrip("/") + "/"
+        for g in self.gate_paths:
+            if g.startswith(prefix):
+                return g[len(prefix) :].split("/")[0]
+        return None
+
+    def mentions(self, text: str) -> bool:
+        return any(f in text for f in self.forms)
+
+    @property
+    def gate(self) -> str:
+        return self.gate_paths[0]
+
+
+def _make_ctx(cwd: str, env: dict[str, str], base: Path) -> _Ctx:
+    absolute = os.path.normpath(os.path.abspath(base))
+    paths = tuple(dict.fromkeys((absolute, os.path.realpath(absolute))))
+    homes = tuple(dict.fromkeys(h for h in (env.get("HOME"), os.path.expanduser("~")) if h))
+    forms = list(paths)
+    for home in homes:
+        for h in dict.fromkeys((os.path.normpath(home), os.path.realpath(home))):
+            prefix = h.rstrip("/") + "/"
+            for g in paths:
+                if g.startswith(prefix):
+                    rel = g[len(prefix) :]
+                    forms += [f"~/{rel}", f"$HOME/{rel}", f"${{HOME}}/{rel}"]
+    return _Ctx(
+        cwd=os.path.normpath(os.path.abspath(cwd)),
+        env=env,
+        gate_paths=paths,
+        forms=tuple(dict.fromkeys(forms)),
+        homes=homes,
+        gate_name=os.path.basename(absolute),
+    )
+
+
+def _is_dynamic(word: str) -> bool:
+    return any(c in word for c in _DYNAMIC_CHARS)
+
+
+def _expansions(word: str, ctx: _Ctx) -> list[str]:
+    """`word` with a leading ~ / $HOME / ${HOME} expanded (one form per known home)."""
+    for prefix in ("${HOME}", "$HOME", "~"):
+        if word == prefix or word.startswith(prefix + "/"):
+            return [h + word[len(prefix) :] for h in ctx.homes]
+    if word.startswith("~"):
+        return [os.path.expanduser(word)]
+    return [word]
+
+
+def _expand_one(word: str, ctx: _Ctx) -> str:
+    return _expansions(word, ctx)[0]
+
+
+def _abs_forms(word: str, roots: list[str]) -> list[str]:
+    joined = [word] if word.startswith("/") else [os.path.join(r, word) for r in roots]
+    out: list[str] = []
+    for j in joined:
+        out.append(os.path.normpath(j))
+        try:
+            out.append(os.path.realpath(j))
+        except (ValueError, OSError):
+            continue
+    return out
+
+
+def _could_land(word: str, roots: list[str], unknown_dir: bool, ctx: _Ctx) -> bool:
+    """A target that cannot be resolved statically may still land in the gate dir.
+
+    A literal gate-dir component counts; so does a shape whose expansions could spell the
+    gate dir or its policy/detected files. A bare `$F` / `$(..)` could be anything and is
+    left to path_guard (T3, approval-proof)."""
+    if ctx.gate_name in [c for c in word.split("/") if c]:
+        return True
+    if _PURE_VAR_RE.fullmatch(word) or _DYNAMIC_PIECE_RE.fullmatch(word):
+        return False
+    parts = _DYNAMIC_PIECE_RE.split(word)
+    body = "".join(".*" if i % 2 else re.escape(p) for i, p in enumerate(parts))
+    if word.startswith("/") or _DYNAMIC_PIECE_RE.match(word):
+        prefixes = [""]
+    elif any(ctx.inside(r) for r in roots):
+        return True
+    else:
+        prefixes = [re.escape(r.rstrip("/") + "/") for r in roots]
+        if unknown_dir:
+            prefixes.append(".*/")
+    probes = [p for g in ctx.gate_paths for p in (g, f"{g}/{POLICY_FILE}", f"{g}/{DETECTED_FILE}")]
+    return any(re.fullmatch(pre + body, p, re.DOTALL) for pre in prefixes for p in probes)
+
+
+def _lands(target: str, roots: list[str], unknown_dir: bool, ctx: _Ctx) -> bool:
+    """True when `target` (relative to any root) resolves into the gate dir, or could."""
+    if not target:
+        return False
+    for word in _expansions(target, ctx):
+        if _is_dynamic(word) or (unknown_dir and not word.startswith("/")):
+            if _could_land(word, roots, unknown_dir, ctx):
+                return True
+            continue
+        if any(ctx.inside(p) for p in _abs_forms(word, roots)):
+            return True
+    return False
+
+
+def _ancestor_child(target: str, roots: list[str], ctx: _Ctx) -> str | None:
+    for word in _expansions(target, ctx):
+        if _is_dynamic(word):
+            continue
+        for p in _abs_forms(word, roots):
+            child = ctx.child_under(p)
+            if child is not None:
+                return child
+    return None
+
+
+def _source_could_be(source: str, child: str, verb: str) -> bool:
+    """A copy source that would create/replace `child` in the destination directory."""
+    if source in (".", "./") or source.endswith("/.") or (verb == "rsync" and source.endswith("/")):
+        return True  # copies the directory's contents
+    name = os.path.basename(source.rstrip("/"))
+    if _is_dynamic(name):
+        parts = _DYNAMIC_PIECE_RE.split(name)
+        rx = "".join(".*" if i % 2 else re.escape(p) for i, p in enumerate(parts))
+        return re.fullmatch(rx, child) is not None
+    return name == child
+
+
+def _ancestor_reason(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> str | None:
+    """A write to an ancestor of the gate dir that removes, alters or replaces it."""
+    verb = cp.verb
+    if verb not in _DESTRUCTIVE_VERBS | _COPY_INTO_VERBS:
+        return None
+    pos = _positional(cp.words)
+    dest = _target_dir(cp.words) or (pos[-1] if pos else None)
+    targets = list(cp.writes[len(cp.redirects) :])
+    if dest is not None and verb in _COPY_INTO_VERBS:
+        targets.append(dest)
+    for t in dict.fromkeys(targets):
+        child = _ancestor_child(t, roots, ctx)
+        if child is None:
+            continue
+        if verb in _DESTRUCTIVE_VERBS and not (verb == "mv" and t == dest):
+            return f"{verb} {t!r} removes or alters the agent gate dir {ctx.gate} (an ancestor)"
+        if any(_source_could_be(s, child, verb) for s in pos if s != dest):
+            return f"{verb} into {t!r} could create or replace the agent gate dir {ctx.gate}"
+    return None
+
+
+def _tar_extracts(words: list[str]) -> bool:
+    if words and re.fullmatch(r"[A-Za-z]+", words[0]) and "x" in words[0]:
+        return True  # old-style bundled letters: `tar xf a.tar`
+    return any(
+        w in ("--extract", "--get") or (w.startswith("-") and not w.startswith("--") and "x" in w)
+        for w in words
+    )
+
+
+def _extract_reason(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> str | None:
+    """tar -x / unzip into (or above) the gate dir: archive members are not known."""
+    if cp.verb in ("tar", "bsdtar"):
+        if not _tar_extracts(cp.words):
+            return None
+        dests = list(cp.writes[len(cp.redirects) :])
+    elif cp.verb == "unzip":
+        dests = [cp.words[i + 1] for i, w in enumerate(cp.words[:-1]) if w == "-d"]
+    else:
+        return None
+    if dests:
+        paths = [p for d in dests for w in _expansions(d, ctx) for p in _abs_forms(w, roots)]
+    else:
+        paths = list(roots)
+    for p in paths:
+        if ctx.inside(p) or ctx.child_under(p) is not None:
+            return f"{cp.verb} extracts into {p}, which holds the agent gate dir {ctx.gate}"
+    return None
+
+
+def _word_candidates(word: str) -> list[str]:
+    """Path-like parts of an argument word: itself, or the value of opt=value / of=path."""
+    out = [] if word.startswith("-") else [word]
+    if "=" in word:
+        out.append(word.split("=", 1)[1])
+    return out
+
+
+def _check_write(
+    cp: CommandPaths, words: list[str], roots: list[str], unknown_dir: bool, ctx: _Ctx
+) -> None:
+    label = cp.verb or "redirect"
+    for t in cp.writes:
+        if _lands(t, roots, unknown_dir, ctx):
+            ctx.hit(CATEGORY_WRITE, f"{label} writes {t!r} under the agent gate dir {ctx.gate}")
+            return
+    reason = _ancestor_reason(cp, roots, ctx) or _extract_reason(cp, roots, ctx)
+    if reason:
+        ctx.hit(CATEGORY_WRITE, reason)
+        return
+    substituted = any(m in w for w in words for m in _SUBST_MARKERS)
+    if cp.verb in _READ_ONLY_VERBS and not substituted:
+        return
+    for w in words:
+        if ctx.mentions(w) or any(_lands(c, roots, unknown_dir, ctx) for c in _word_candidates(w)):
+            ctx.hit(
+                CATEGORY_WRITE,
+                f"{label} (not a read-only verb) names {w!r} under the agent gate dir {ctx.gate}",
+            )
+            return
+
+
+# --- git push ---------------------------------------------------------------
+
+# Global options that take a separate value (`--git-dir X`; the `=` form is handled apart).
+_GIT_SEP_VALUE = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+)
+_PUSH_VALUE_OPTS = frozenset({"--repo", "--receive-pack", "--exec", "-o", "--push-option"})
+_PUSH_ALL_OPTS = ("--all", "--mirror", "--branches")
+_PUSH_CFG_RE = re.compile(r"^(?:push\.default|remote\..+\.(?:push|mirror))=", re.IGNORECASE)
+
+
+@dataclass
+class _GitInvocation:
+    c_dirs: list[str] = field(default_factory=list)
+    git_dir: str | None = None
+    configs: list[str] = field(default_factory=list)
+    sub: str | None = None
+    args: list[str] = field(default_factory=list)
+
+
+def _record_git_opt(inv: _GitInvocation, name: str, value: str) -> None:
+    if name == "-C":
+        inv.c_dirs.append(value)
+    elif name == "-c":
+        inv.configs.append(value)
+    elif name == "--git-dir":
+        inv.git_dir = value
+
+
+def _parse_git(args: list[str]) -> _GitInvocation:
+    """git's global options (-C, --git-dir[=], --work-tree[=], -c k=v, --namespace[=],
+    --exec-path=, ...) up to the subcommand. A missing value leaves sub None."""
+    inv = _GitInvocation()
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in _GIT_SEP_VALUE:
+            if i + 1 >= len(args):
+                return inv
+            _record_git_opt(inv, a, args[i + 1])
+            i += 2
+            continue
+        if a.startswith("--") and "=" in a:
+            name, value = a.split("=", 1)
+            _record_git_opt(inv, name, value)
+        elif not (a.startswith("-") and len(a) > 1):
+            inv.sub, inv.args = a, args[i + 1 :]
+            return inv
+        i += 1
+    return inv
+
+
+@dataclass
+class _PushArgs:
+    positionals: list[str] = field(default_factory=list)
+    all_option: str | None = None
+
+
+def _parse_push(args: list[str]) -> _PushArgs:
+    out = _PushArgs()
+    i, after_dd = 0, False
+    while i < len(args):
+        a = args[i]
+        if after_dd or a == "-" or not a.startswith("-"):
+            out.positionals.append(a)
+        elif a == "--":
+            after_dd = True
+        elif a in _PUSH_VALUE_OPTS:
+            i += 1
+        elif a.startswith("--"):
+            name = a.split("=", 1)[0]  # git accepts unique prefixes: --mir, --al
+            hit = next((o for o in _PUSH_ALL_OPTS if len(name) >= 4 and o.startswith(name)), None)
+            out.all_option = out.all_option or hit
+        elif a.endswith("o"):  # -o VALUE / -fo VALUE
+            i += 1
+        i += 1
+    return out
+
+
+def _refspec_dst(refspec: str) -> str | None:
+    """The destination ref a refspec updates (None: a negative refspec)."""
+    if refspec.startswith("^"):
+        return None
+    spec = refspec[1:] if refspec.startswith("+") else refspec
+    if spec == ":":
+        return ":"  # matching: every branch that exists on both sides
+    if ":" in spec:
+        src, dst = spec.split(":", 1)
+        return dst or src
+    return spec
+
+
+def _protected_name(dst: str) -> str | None:
+    name = dst
+    if name.startswith("refs/heads/"):
+        name = name[len("refs/heads/") :]
+    elif name.startswith("heads/"):
+        name = name[len("heads/") :]
+    elif name.startswith("refs/"):
+        return None
+    return name if name in PROTECTED_BRANCHES else None
+
+
+def _branch_from_git_dir(git_dir: Path) -> str | None:
+    head = git_dir / "HEAD"
+    if not head.is_file():
+        common = _read_first_line(git_dir / "commondir")
+        if not common:
+            return None
+        head = Path(os.path.join(git_dir, common)) / "HEAD"
+    line = _read_first_line(head)
+    if line and line.startswith("ref:"):
+        ref = line[len("ref:") :].strip()
+        if ref.startswith("refs/heads/"):
+            return ref[len("refs/heads/") :]
+    return None  # detached, unreadable or not a branch
+
+
+def _branch_from_work_dir(start: str) -> str | None:
+    """Current branch of the repo holding `start`, read in-process (no git subprocess)."""
+    if not os.path.isdir(start):
+        return None
+    real = Path(os.path.realpath(start))
+    for d in (real, *real.parents):
+        dot = d / ".git"
+        if dot.is_dir():
+            return _branch_from_git_dir(dot)
+        if dot.is_file():
+            line = _read_first_line(dot)
+            if not line or not line.startswith("gitdir:"):
+                return None
+            return _branch_from_git_dir(Path(os.path.join(d, line[len("gitdir:") :].strip())))
+        if _is_git_structure(d):
+            return _branch_from_git_dir(d)
+    return None
+
+
+def _current_branches(
+    inv: _GitInvocation, git_dir: str | None, dirs: list[str] | None, ctx: _Ctx
+) -> list[str | None]:
+    """The current branch for every candidate repo dir (None: cannot be determined)."""
+    if dirs is None or any(_is_dynamic(c) for c in inv.c_dirs):
+        return [None]
+    if git_dir is not None and _is_dynamic(git_dir):
+        return [None]
+    out: list[str | None] = []
+    for d in dirs:
+        repo = d
+        for c in inv.c_dirs:
+            repo = os.path.join(repo, _expand_one(c, ctx))
+        if git_dir is None:
+            out.append(_branch_from_work_dir(repo))
+        else:
+            out.append(_branch_from_git_dir(Path(os.path.join(repo, _expand_one(git_dir, ctx)))))
+    return out
+
+
+@dataclass
+class _GitEnv:
+    prefix: dict[str, str]  # VAR=value words before `git`
+    session: dict[str, str]  # exported earlier in the command
+    request: dict[str, str]  # the request env
+
+    def get(self, name: str) -> str | None:
+        for source in (self.prefix, self.session, self.request):
+            if name in source:
+                return source[name]
+        return None
+
+
+def _branch_reason(
+    what: str, inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
+) -> str | None:
+    git_dir = inv.git_dir if inv.git_dir is not None else genv.get("GIT_DIR")
+    for branch in _current_branches(inv, git_dir, dirs, ctx):
+        if branch is None:
+            return f"{what}: the current branch cannot be determined (fail closed)"
+        if branch in PROTECTED_BRANCHES:
+            return f"{what} on branch {branch!r} pushes refs/heads/{branch}"
+    return None
+
+
+def _config_override(inv: _GitInvocation, genv: _GitEnv) -> str | None:
+    for c in inv.configs:
+        if _PUSH_CFG_RE.match(c):
+            return f"-c {c}"
+    for name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"):
+        if genv.get(name) is not None:
+            return f"{name} in the environment"
+    return None
+
+
+def _push_reason(
+    inv: _GitInvocation, genv: _GitEnv, dirs: list[str] | None, ctx: _Ctx
+) -> str | None:
+    p = _parse_push(inv.args)
+    if p.all_option:
+        return f"git push {p.all_option} pushes every branch, including main/development"
+    dynamic = [a for a in p.positionals if _is_dynamic(a)]
+    if dynamic:
+        return (
+            f"git push argument {dynamic[0]!r} is not statically known (may name main/development)"
+        )
+    refspecs = p.positionals[1:]
+    for r in refspecs:
+        dst = _refspec_dst(r)
+        if dst == ":":
+            return f"git push refspec {r!r} pushes every matching branch"
+        if dst in ("HEAD", "@"):
+            why = _branch_reason(f"git push {r}", inv, genv, dirs, ctx)
+            if why:
+                return why
+        elif dst is not None and _protected_name(dst):
+            return f"git push refspec {r!r} targets refs/heads/{_protected_name(dst)}"
+    if refspecs:
+        return None
+    override = _config_override(inv, genv)
+    if override:
+        return f"git push without a refspec under {override} may push main/development"
+    return _branch_reason("git push without a refspec", inv, genv, dirs, ctx)
+
+
+def _clean(word: str) -> str:
+    """Drop backtick / `$(` / paren debris that shlex leaves on unquoted substitutions."""
+    w = word
+    while w.startswith(("`", "$(", "(")):
+        w = w[2:] if w.startswith("$(") else w[1:]
+    return w.rstrip("`)") or word
+
+
+def _check_git(
+    words: list[str], dirs: list[str] | None, session: dict[str, str], ctx: _Ctx
+) -> None:
+    gi = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git"), None)
+    if gi is None:
+        return
+    inv = _parse_git(words[gi + 1 :])
+    if inv.sub is None:
+        return
+    if _is_dynamic(inv.sub):
+        ctx.any_push = ctx.any_push or "git with a dynamic subcommand"
+        ctx.hit(CATEGORY_PUSH, f"git subcommand {inv.sub!r} is not statically known (may be push)")
+        return
+    if inv.sub != "push":
+        return
+    ctx.any_push = ctx.any_push or "git push"
+    if any(w.rsplit("/", 1)[-1] in ("xargs", "parallel") for w in words[:gi]):
+        ctx.hit(CATEGORY_PUSH, "git push through xargs/parallel: its refspecs are not known")
+        return
+    prefix = {m.group(1): m.group(2) for w in words[:gi] if (m := _ASSIGN_RE.match(w))}
+    reason = _push_reason(inv, _GitEnv(prefix, session, ctx.env), dirs, ctx)
+    if reason:
+        ctx.hit(CATEGORY_PUSH, reason)
+
+
+# --- GitHub API ref writes --------------------------------------------------
+
+_API_REFS_RE = re.compile(r"git/refs(?:/|$|[?\"'\s])")
+_PROTECTED_REF_RE = re.compile(
+    r"(?:^|[/=:\s\"'])(?:refs/)?heads/(main|development)(?:$|[/?#&\s\"'])"
+)
+_GH_FIELD_OPTS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
+_CURL_DATA_OPTS = frozenset(
+    {
+        "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+        "-F", "--form", "--form-string", "--json", "-T", "--upload-file",
+    }
+)  # fmt: skip
+_WGET_DATA_OPTS = ("--post-data", "--post-file", "--body-data", "--body-file")
+_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+_HTTPIE = frozenset({"http", "https", "xh", "xhs"})
+_FILE_BODY_RE = re.compile(r"^(?:--input|-T|--upload-file|--post-file|--body-file)\b|^@|=@")
+
+
+def _opt_value(args: list[str], i: int, short: str, long: str) -> str | None:
+    """Value of `-X V`, `-XV`, `--long V` or `--long=V` at args[i] (None: not this option)."""
+    a = args[i]
+    if a in (short, long):
+        return args[i + 1] if i + 1 < len(args) else ""
+    if a.startswith(long + "="):
+        return a.split("=", 1)[1]
+    if a.startswith(short) and len(a) > len(short) and not a.startswith("--"):
+        return a[len(short) :]
+    return None
+
+
+def _gh_method(args: list[str]) -> str:
+    method, fields = None, False
+    for i, a in enumerate(args):
+        value = _opt_value(args, i, "-X", "--method")
+        if value is not None:
+            method = value
+        elif (
+            a in _GH_FIELD_OPTS
+            or a.startswith(("--field=", "--raw-field=", "--input="))
+            or (a[:2] in ("-f", "-F") and len(a) > 2)
+        ):
+            fields = True
+    if method:
+        return method.upper()
+    return "POST" if fields else "GET"
+
+
+def _curl_method(args: list[str]) -> str:
+    method, data, get = None, False, False
+    for i, a in enumerate(args):
+        value = _opt_value(args, i, "-X", "--request")
+        if value is not None:
+            method = value
+        elif a in ("-G", "--get"):
+            get = True
+        elif a in ("-I", "--head"):
+            method = method or "HEAD"
+        elif a.split("=", 1)[0] in _CURL_DATA_OPTS or (
+            a.startswith("-d") and not a.startswith("--")
+        ):
+            data = True
+    if method:
+        return method.upper()
+    return "POST" if data and not get else "GET"
+
+
+def _wget_method(args: list[str]) -> str:
+    for i, a in enumerate(args):
+        if a == "--method" and i + 1 < len(args):
+            return args[i + 1].upper()
+        if a.startswith("--method="):
+            return a.split("=", 1)[1].upper()
+    return "POST" if any(a.startswith(_WGET_DATA_OPTS) for a in args) else "GET"
+
+
+def _httpie_method(args: list[str]) -> str:
+    pos = [a for a in args if not a.startswith("-")]
+    if pos and pos[0].upper() in _HTTP_METHODS:
+        return pos[0].upper()
+    items = pos[1:]
+    data = any("==" not in it and re.search(r"=|:=|@", it) is not None for it in items) or any(
+        a in ("-f", "--form", "--raw") for a in args
+    )
+    return "POST" if data else "GET"
+
+
+def _api_call(words: list[str]) -> tuple[str, str, list[str]] | None:
+    """(tool, effective method, args) of a gh api / curl / wget / httpie call."""
+    for i, w in enumerate(words):
+        base = w.rsplit("/", 1)[-1]
+        args = words[i + 1 :]
+        if base == "gh" and args[:1] == ["api"]:
+            return "gh api", _gh_method(args[1:]), args[1:]
+        if base == "curl":
+            return base, _curl_method(args), args
+        if base == "wget":
+            return base, _wget_method(args), args
+        if base in _HTTPIE:
+            return base, _httpie_method(args), args
+    return None
+
+
+def _check_api(words: list[str], ctx: _Ctx) -> None:
+    call = _api_call(words)
+    if call is None:
+        return
+    tool, method, args = call
+    if method in ("GET", "HEAD") or not any(_API_REFS_RE.search(a) for a in args):
+        return
+    ctx.any_push = ctx.any_push or f"{tool} {method} to git/refs"
+    match = next((m for a in args if (m := _PROTECTED_REF_RE.search(a))), None)
+    if match:
+        ctx.hit(
+            CATEGORY_PUSH, f"{tool} {method} writes refs/heads/{match.group(1)} via the GitHub API"
+        )
+    elif any(_is_dynamic(a) and ("heads/" in a or a.startswith("ref=")) for a in args):
+        ctx.hit(CATEGORY_PUSH, f"{tool} {method} to git/refs with a ref that is not static")
+    elif any(_FILE_BODY_RE.search(a) for a in args) and any(
+        a.rstrip("/").endswith("git/refs") for a in args
+    ):
+        ctx.hit(CATEGORY_PUSH, f"{tool} {method} creates a ref from a body that is not visible")
+
+
+# --- walk -------------------------------------------------------------------
+
+
+def _hints_push(text: str) -> bool:
+    return bool(_GIT_HINT_RE.search(text) and _PUSH_HINT_RE.search(text))
+
+
+def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
+    """Fallback for text that cannot be analysed: any sign of a gate write or push denies."""
+    if ctx.mentions(command):
+        ctx.hit(CATEGORY_WRITE, f"command {why} and names the agent gate dir {ctx.gate}")
+    if _hints_push(command):
+        ctx.any_push = ctx.any_push or "git push (unparsed)"
+        ctx.hit(CATEGORY_PUSH, f"command {why} and may run git push")
+    if _API_REFS_RE.search(command) and _PROTECTED_REF_RE.search(command):
+        ctx.any_push = ctx.any_push or "GitHub API ref write (unparsed)"
+        ctx.hit(CATEGORY_PUSH, f"command {why} and may write a main/development ref")
+
+
+def _roots(cp: CommandPaths, dirs: list[str] | None, ctx: _Ctx) -> list[str]:
+    base = dirs if dirs is not None else [ctx.cwd]
+    extra = [os.path.join(ctx.cwd, _expand_one(b, ctx)) for b in cp.bases]
+    return list(dict.fromkeys([*base, *(os.path.normpath(e) for e in extra)]))
+
+
+def _next_dirs(cp: CommandPaths, dirs: list[str] | None, ctx: _Ctx) -> list[str] | None:
+    if cp.verb == "popd":
+        return None
+    if cp.verb not in ("cd", "pushd") or dirs is None:
+        return dirs
+    if not _positional(cp.words):
+        return list(ctx.homes[:1]) or None
+    target = _cd_directory(cp.words)
+    if target is None:
+        return None
+    expanded = _expand_one(target, ctx)
+    return list(dict.fromkeys(os.path.normpath(os.path.join(d, expanded)) for d in dirs))
+
+
+def _track_env(cp: CommandPaths, words: list[str], session: dict[str, str]) -> None:
+    if cp.verb == "unset":
+        for name in cp.words:
+            session.pop(name, None)
+        return
+    if cp.verb != "export" and not (words and all(_ASSIGN_RE.match(w) for w in words)):
+        return
+    for w in words:
+        m = _ASSIGN_RE.match(w)
+        if m:
+            session[m.group(1)] = m.group(2)
+
+
+def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
+    """Command texts run by this simple command: sh -c, eval, $(..) / `..` in words."""
+    texts: list[str] = []
+    if cp.verb in _SHELLS:
+        texts += cp.inline_code
+    elif cp.inline_code and any(_hints_push(c) for c in cp.inline_code):
+        ctx.any_push = ctx.any_push or f"{cp.verb} inline code"
+        ctx.hit(CATEGORY_PUSH, f"inline {cp.verb} code may run git push (target not known)")
+    if cp.verb == "eval":
+        texts.append(" ".join(cp.words))
+    for w in words:
+        if any(m in w for m in _SUBST_MARKERS):
+            texts += _find_substitutions(w, quotes=False)[0]
+        elif cp.verb != "git" and any(c.isspace() for c in w) and _hints_push(w):
+            texts.append(w)
+    return list(dict.fromkeys(texts))
+
+
+def _scan_command(command: str, dirs: list[str] | None, ctx: _Ctx, depth: int) -> None:
+    if depth > _MAX_DEPTH:
+        _raw_scan(command, ctx, "is nested too deeply to analyse")
+        return
+    tokens = _tokenize(command)
+    cps = analyze(command, cwd=ctx.cwd)
+    simple = _split(tokens) if tokens is not None else []
+    if tokens is None or len(simple) != len(cps):
+        _raw_scan(command, ctx, "could not be parsed")
+        return
+    session: dict[str, str] = {}
+    visible: list[str] = []
+    for (raw_words, redirects), cp in zip(simple, cps, strict=True):
+        visible += raw_words + redirects
+        words = [_clean(w) for w in raw_words]
+        _check_write(cp, raw_words, _roots(cp, dirs, ctx), dirs is None, ctx)
+        _check_git(words, dirs, session, ctx)
+        _check_api(words, ctx)
+        for text in _nested_texts(cp, raw_words, ctx):
+            _scan_command(text, dirs, ctx, depth + 1)
+        _track_env(cp, raw_words, session)
+        dirs = _next_dirs(cp, dirs, ctx)
+    _hidden_scan(command, "\n".join(visible), ctx)
+
+
+def _hidden_scan(command: str, visible: str, ctx: _Ctx) -> None:
+    """The raw text names the gate dir / a push that no parsed word shows: it sits in a
+    heredoc or another construct the parser replaced, so it cannot be judged (fail closed)."""
+    if ctx.mentions(command) and not ctx.mentions(visible):
+        ctx.hit(CATEGORY_WRITE, f"the agent gate dir {ctx.gate} is named in text not analysed")
+    if _hints_push(command) and not _PUSH_HINT_RE.search(visible):
+        ctx.any_push = ctx.any_push or "git push (hidden)"
+        ctx.hit(CATEGORY_PUSH, "git push in a heredoc or other text that is not analysed")
+
+
+def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None:
+    state = current_state()
+    ctx = _make_ctx(cwd, env, Path(state.gate_dir))
+    _scan_command(command, [ctx.cwd], ctx, 0)
+    for category in (CATEGORY_WRITE, CATEGORY_PUSH):
+        if category in ctx.findings:
+            return GateVerdict(category, ctx.findings[category])
+    if state.policy_error is not None and ctx.any_push:
+        return GateVerdict(
+            CATEGORY_CONFIG,
+            f"agent gate policy is invalid, so every push is refused ({ctx.any_push}); "
+            f"{state.policy_error}",
+        )
+    return None
+
+
+def evaluate(command: str, cwd: str, env: dict[str, str] | None = None) -> GateVerdict | None:
+    """The gate's DENY verdict for `command`, or None. Never raises: any error denies."""
+    try:
+        return _evaluate(command, cwd, dict(env or {}))
+    except Exception as exc:  # fail closed: the gate never passes on its own error
+        return GateVerdict(
+            CATEGORY_CONFIG, f"agent gate failed closed ({type(exc).__name__}: {exc})"
+        )
