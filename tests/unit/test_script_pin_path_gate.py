@@ -72,7 +72,8 @@ def test_open_regular_does_not_follow_a_final_symlink(
     monkeypatch.setattr(os.path, "realpath", lambda p: str(link))
     with pytest.raises(OSError, match="symbolic links|Too many"):
         script_pin._open_regular(str(link))
-    assert script_pin._read_capped(str(link)) == b""
+    # exists but cannot be read: None (fail closed), never "empty" (#213)
+    assert script_pin._read_capped(str(link)) is None
     assert script_pin._file_sha256(str(link), [1 << 20]) == script_pin.UNREADABLE
 
 

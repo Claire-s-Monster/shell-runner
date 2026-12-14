@@ -511,9 +511,12 @@ def test_r1_npm_all_workspaces_is_unpinnable(command: str, tmp_path: Path) -> No
         "uv run --with-editable pkg x.py",
     ],
 )
-def test_r2_uv_bare_directory_value_is_unpinnable(command: str, tmp_path: Path) -> None:
+def test_r2_uv_bare_directory_value_is_never_reusable(command: str, tmp_path: Path) -> None:
+    # a local directory is code the pins do not cover: since #213 it is non-durable (approve
+    # once; its build files are pinned) like every other uv option, not a bare unpinnable
     _setup_round2(tmp_path)
-    _assert_unpinnable(command, tmp_path)
+    plan = _plan(command, tmp_path)
+    assert plan.non_durable or plan.unpinnable, (command, plan.refs)
 
 
 @pytest.mark.parametrize(

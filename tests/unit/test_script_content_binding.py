@@ -786,8 +786,11 @@ def test_pixi_run_p2_rewrite_reprompts(
     ],
 )
 def test_runners_stay_promotable(tmp_path: Path, command: str) -> None:
-    for name in ("Makefile", "pixi.toml", "pyproject.toml", "package.json"):
+    for name in ("Makefile", "pixi.toml", "package.json"):
         _write(tmp_path, name, "x\n")
+    # #116: `uv run` also scans the project (valid TOML, bounded by a repository root)
+    _write(tmp_path, "pyproject.toml", "[project]\n")
+    (tmp_path / ".git").mkdir()
     cls = classify(command, str(tmp_path), AGENT)
     assert cls.non_promotable is False
     assert cls.script_unpinnable is False
@@ -817,12 +820,13 @@ def test_template_approval_for_pixi_run_is_honoured(
 
 def test_uv_npm_yarn_pin_their_manifests(tmp_path: Path) -> None:
     pyproject = _write(tmp_path, "pyproject.toml", "[project]\n")
+    (tmp_path / ".git").mkdir()
     script = _write(tmp_path, "x.py")
-    assert _pin("uv run deploy_x", tmp_path).sha256 == _sha(pyproject)
-    assert set(_pin("uv run x.py", tmp_path).paths) == {
-        str(pyproject.resolve()),
-        str(script.resolve()),
-    }
+    # #116 PR3: `uv run` also pins uv.lock, setup files and .python-version (missing ones too)
+    assert _pin("uv run deploy_x", tmp_path).paths[str(pyproject.resolve())] == _sha(pyproject)
+    assert {str(pyproject.resolve()), str(script.resolve())} <= set(
+        _pin("uv run x.py", tmp_path).paths
+    )
     package = _write(tmp_path, "pkg/package.json", "{}")
     # #116: the project config companions (.npmrc, .yarnrc.yml, ...) are pinned as missing too,
     # so the pin is a digest over the path map rather than the manifest hash alone
