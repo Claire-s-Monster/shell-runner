@@ -1341,6 +1341,55 @@ right after the catalog, on every repo:
     flag-only policy allows them. Unparseable text or a heredoc that contains a git
     invocation with one of these verbs is refused when a deny rule exists or the policy
     is invalid.
+- **`agent_gate_gated_merge`**: every merge route into any base branch when the target
+  repo is gated (`[gated].repos` plus `detected.toml`, lowercased; no ruleset lookup).
+  The reason ends with `; the owner merges gated repos by hand`.
+  - `gh pr merge` with every flag (`--auto`, `--admin`, ...). The repo is `-R`/`--repo`, a
+    PR URL, or `GH_REPO` (command prefix, `export`, or the request env); otherwise the
+    cwd repo (found in-process, slugs pooled as for protected commits, any match refuses).
+  - `gh api` / `curl` / `wget` / HTTPie calls to `repos/{o}/{r}/pulls/{n}/merge` or
+    `repos/{o}/{r}/merges`, with **any** method (an implicit GET included, like mcp-git),
+    also as a full `https://api.github.com/...` URL.
+  - GraphQL `mergePullRequest`, `enablePullRequestAutoMerge`, `enqueuePullRequest`,
+    `mergeBranch`: the pull request is a node id, so the repo is unknown and the call is
+    refused whenever the gated set is non-empty. `gh api graphql` with `--input`, `@file`
+    or stdin counts as a merge with an unknown repo. (`mergePullRequest` keeps its PR1
+    all-repo `agent_gate_push` deny, which wins when it applies.)
+  - Unknown repo (refused while the gated set is non-empty): a dynamic `-R`/URL,
+    `{owner}/{repo}` placeholders or `$VARS` in a route, a repo whose slugs cannot be
+    resolved, a cwd outside any repo. An empty gated set allows every merge; an invalid
+    `policy.toml` or a `detected.toml` that never loaded refuses them all.
+  - Unparseable text, a heredoc, `sh -c`/`eval` bodies or interpreter `-c` code that names a
+    merge route refuse while the gated set is non-empty. Non-gated repos merge as before.
+- **`agent_gate_gated_ref`**: `gh api` / `curl` / `wget` / HTTPie writes (any method but
+  GET/HEAD) to `repos/{o}/{r}/git/refs` (create, update or delete any branch or tag, feature
+  branches included), to `repos/{o}/{r}/branches/*/protection` and to `rulesets` (repo or org),
+  and GraphQL `createRef`/`updateRef`/`updateRefs`/`deleteRef`, when the repo is gated or
+  unknown (as above). The reason ends with the `protected by ~/.config/agent-gate/policy.toml`
+  hint. The PR1 main/development rule stays as `agent_gate_push` and wins when both apply.
+- **`agent_gate_protected_write`**: a shell write into a `[[protected]]` `mode = "deny"`
+  path, or into the `.git` dir, of a deny repo (`mode = "flag"` is ignored). Every write
+  target of the write-target analysis (redirects, `tee`, `cp`/`mv`/`install`/`ln`, `rm`,
+  `sed -i`, `dd of=`, `truncate`, `chmod`, `patch FILE`, `sponge`, `curl -o`, `wget -O`,
+  `unzip -d`, ...) is resolved lexically and by realpath (symlinks, `cd`, `~`, known
+  variables); the repo is found from the deepest existing ancestor (the file may not exist
+  yet; a worktree or submodule `.git` file is followed) and its slugs are resolved as for
+  protected commits. Globs follow mcp-git (`src/shell_runner/policy_globs.py`): anchored at
+  the repo root, case-sensitive, `*`/`?` do not cross `/`, `**/` and a mid `/**/` match zero
+  or more directories, a trailing `/**` matches everything, and a glob that matches a
+  directory covers everything beneath it. Writing any file in `<root>/.git` (or the resolved
+  git dir) of a deny repo is refused. A write target in a repo whose slug is unknown is refused
+  while a deny rule exists; targets outside any repo are never refused. A non-read-only verb
+  (not `cat`/`ls`/`grep`/..., and not `git`, which has its own rules) with a literal word that
+  resolves into a deny repo and matches a deny glob refuses too: this covers `python -c`,
+  editors, `rsync`. `rm`/`mv`/`cp`/`unzip`/`tar` onto a directory refuse when a glob covers
+  what is beneath it. A directory that lies ABOVE a protected glob is refused when it is
+  destroyed or overwritten as a whole (`rm -r`, `mv` source or destination, `chmod`/`chown -R`,
+  `cp -r`/`-a`, `rsync --delete`, `tar -x`/`unzip` destinations, `find ... -delete` or
+  `-exec rm`): `rm -rf .github` over `.github/workflows/*.yml`, `rm -r src` over
+  `src/oracle/**`, and the repo root itself (`.`). The repo lookup is cached per work-tree root within one command. The
+  reason ends with `; protected by ~/.config/agent-gate/policy.toml, break-glass is the owner
+  editing it by hand`. An invalid policy does not add write refusals.
 
 **Location.** The gate dir is `$MCP_GIT_AGENT_GATE_DIR` from the server process's own
 environment (a request's `env` is ignored), else `~/.config/agent-gate`. It holds
@@ -1360,8 +1409,8 @@ paths = ["src/**"]                 # non-empty; repo-relative, no absolute paths
 ```
 
 and `detected.toml` (`[repos."owner/repo"] detected_at = "<str>"`). This version only
-loads and validates `[gated]`, `[[protected]]` and the detected repos; enforcement
-that uses them comes later. Both files are re-read when their (mtime, size, inode)
+loads and validates `[gated]`, `[[protected]]` and the detected repos, which the
+categories above enforce (`ruleset_names` is not used yet). Both files are re-read when their (mtime, size, inode)
 signature changes. `detected.toml` is add-only: a missing, empty or unparseable file,
 or one that drops a known repo, keeps the last good set (empty on a cold start).
 
@@ -1375,10 +1424,21 @@ the command (`agent_gate_config_error`).
 - Scripts and programs: `./deploy.sh`, `make release`, `pixi run x`, a Python program
   that runs `git push` (only `-c` one-liners that mention git and push are caught), and
   writes to the gate dir from code that builds the path at run time.
-- `gh pr merge` (a merge into main/development) is not gated yet: planned for PR2.
-- Other GitHub writers: the REST merge endpoints (`/merges`, `/pulls/N/merge`),
-  `gh workflow run` of a workflow that pushes, and other `gh` subcommands that change
-  branches.
+- Other GitHub writers: `gh workflow run` of a workflow that pushes, and other `gh`
+  subcommands that change branches.
+- Repos gated only by a GitHub ruleset that mcp-git has not recorded in `detected.toml`
+  yet are not known to the gate (no ruleset lookup).
+- Scripts, `make` or `pixi` tasks that write to protected paths or merge: only the command
+  line is analysed. Dynamic targets (`$VAR`, `$(..)`, braces, classes) are left to
+  `path_guard`; a bare `patch < diff` names its files only inside the diff; `curl -O` and
+  `wget -P` are not write targets.
+- Destroying a directory that merely CONTAINS a deny repo (`rm -rf ~/projects` over a
+  checkout, `mv` of an ancestor) is not caught: only targets inside a repo, or the repo
+  root itself, are judged; the filesystem is not walked for nested repos.
+- Glob matching is case-sensitive, also on case-insensitive filesystems (`SRC/a.py` evades
+  `src/**` there).
+- A `.git` dir reached only through a submodule's own git dir under the parent's
+  `.git/modules` is judged as part of the parent repo.
 - The system git config (`/etc/gitconfig`) and `GIT_CONFIG_*` variables in the server
   environment are not read; a `push.default`/`remote.*.push` set there evades the
   bare-push check.

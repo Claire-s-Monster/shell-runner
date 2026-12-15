@@ -201,9 +201,10 @@ def test_invalid_policy_denies_every_push(gate: Path, tmp_path: Path) -> None:
     _assert_gate(cls, agent_gate.CATEGORY_CONFIG)
     assert str(gate / "policy.toml") in cls.matched_rule.reason  # type: ignore[union-attr]
     assert "version" in cls.matched_rule.reason  # type: ignore[union-attr]
+    # PR2: with the gated set unknown, the more specific gated-ref refusal names it first
     _assert_gate(
         _cls("gh api -X POST repos/o/r/git/refs -f ref=refs/heads/x", repo),
-        "agent_gate_config_error",
+        "agent_gate_gated_ref",
     )
 
 
