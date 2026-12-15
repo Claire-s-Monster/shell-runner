@@ -374,13 +374,13 @@ def _verb_writes(verb: str, args: list[str]) -> list[str]:
         return _sed_files(args) if _is_sed_inplace(args) else []
     if verb in _COPY_VERBS:
         return _copy_writes(verb, args)
-    if verb in ("chmod", "chown"):
+    if verb in ("chmod", "chown", "chgrp"):
         return _positional(args)[1:]
     if verb == "dd":
         return [a[3:] for a in args if a.startswith("of=")]
     if verb == "git":
         return _git_writes(*_git_subcommand(args))
-    if verb == "tar":
+    if verb in ("tar", "bsdtar"):
         return _tar_dirs(args)
     if verb in ("perl", "ruby") and any(re.match(r"^-[A-Za-z]*i", a) for a in args):
         return _positional(args)

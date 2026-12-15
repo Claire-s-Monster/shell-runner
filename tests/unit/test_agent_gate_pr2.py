@@ -993,6 +993,84 @@ def test_multiple_entries_for_one_repo_are_pooled(grepo: Path, gate: Path) -> No
     _write_denied(f"echo x > {grepo}/b/x", grepo.parent)
 
 
+# --- review round 1 (Sourcery) -------------------------------------------------
+
+
+def test_wildcard_target_expands_to_protected_file(grepo: Path, gate: Path) -> None:  # noqa: F811
+    _globs_policy(gate, "ci/secret.yml")
+    (grepo / "ci").mkdir()
+    (grepo / "ci/secret.yml").write_text("x")
+    _write_denied("rm ci/s*.yml", grepo)
+    _write_denied("rm ci/secre?.yml", grepo)
+    _write_denied(f"rm {grepo}/c*/secret.yml", grepo.parent)
+    _not("rm ci/n*.yml", grepo, CATEGORY_PROTECTED_WRITE)
+
+
+def test_destructive_dir_under_wildcard_glob_segment(grepo: Path, gate: Path) -> None:  # noqa: F811
+    _globs_policy(gate, "pkg/*/gen/*.py")
+    (grepo / "pkg/a/gen").mkdir(parents=True)
+    (grepo / "docs").mkdir()
+    _write_denied("rm -rf pkg/a", grepo)
+    _write_denied("rm -rf pkg/a/gen", grepo)
+    _write_denied("mv pkg/a /tmp/gate-moved", grepo)
+    _not("rm -rf docs", grepo, CATEGORY_PROTECTED_WRITE)
+    _not("rm -rf pkg/a/other", grepo, CATEGORY_PROTECTED_WRITE)
+
+
+def test_dot_prefixed_glob_protects_like_plain_glob(grepo: Path, gate: Path) -> None:  # noqa: F811
+    _globs_policy(gate, "./src/**", "./docs//a.md")
+    _write_denied(f"echo x > {grepo}/src/a.py", grepo.parent)
+    _write_denied(f"echo x > {grepo}/docs/a.md", grepo.parent)
+    assert (
+        policy_globs.compile_glob("./src/**").pattern == policy_globs.compile_glob("src/**").pattern
+    )
+    with pytest.raises(ValueError):
+        policy_globs.compile_glob("./")
+
+
+def test_copy_creating_protected_basename_refused(grepo: Path, gate: Path) -> None:  # noqa: F811
+    _globs_policy(gate, "conf/*.lock")
+    (grepo / "conf").mkdir()
+    _write_denied("cp /tmp/gate-in/a.lock conf", grepo)
+    _write_denied("cp /tmp/gate-in/a.lock conf/", grepo)
+    _write_denied("cp -t conf /tmp/gate-in/a.lock", grepo)
+    _write_denied("mv /tmp/gate-in/a.lock conf", grepo)
+    _not("cp /tmp/gate-in/a.txt conf", grepo, CATEGORY_PROTECTED_WRITE)
+
+
+def test_recursive_chgrp_and_bsdtar_destination(above_repo: Path, tmp_path: Path) -> None:
+    _write_denied("chgrp -R staff src", above_repo)
+    _write_denied("chgrp staff src/oracle/x.py", above_repo)
+    _not("chgrp -R staff docs", above_repo, CATEGORY_PROTECTED_WRITE)
+    _write_denied(f"bsdtar -xf /tmp/a.tar -C {above_repo}/src", tmp_path)
+    _write_denied("bsdtar -xf /tmp/a.tar -C src", above_repo)
+    _not("bsdtar -xf /tmp/a.tar -C docs", above_repo, CATEGORY_PROTECTED_WRITE)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "find -L {r}/src -delete",
+        "find -H {r}/src -name x -delete",
+        "find -P {r}/src -delete",
+        "find -O3 {r}/src -delete",
+        "find -D tree {r}/src -delete",
+    ],
+)
+def test_find_global_options_before_start_point(
+    above_repo: Path, tmp_path: Path, form: str
+) -> None:
+    _write_denied(form.format(r=above_repo), tmp_path)
+    _not(f"find -L {above_repo}/docs -delete", tmp_path, CATEGORY_PROTECTED_WRITE)
+
+
+def test_editor_names_target_in_unknown_repo(prot: Path, tmp_path: Path) -> None:  # noqa: F811
+    noremote = _remote_repo(tmp_path / "noremote", None)
+    _write_denied(f"vim {noremote}/a.py", tmp_path)
+    _write_denied(f"nano {noremote}/a.py", tmp_path)
+    _not(f"cat {noremote}/a.py", tmp_path, CATEGORY_PROTECTED_WRITE)
+
+
 # --- caching and fail-closed ---------------------------------------------------
 
 

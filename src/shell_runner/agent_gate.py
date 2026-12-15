@@ -48,6 +48,8 @@ Public API:
 
 from __future__ import annotations
 
+import glob
+import itertools
 import os
 import re
 import threading
@@ -393,7 +395,7 @@ class _Ctx:
     gated: frozenset[str] = frozenset()  # gated_repos(): [gated].repos plus detected.toml
     gate_error: str | None = None  # the gated set is unknown (invalid policy, corrupt detected)
     deny_globs: dict[str, tuple[re.Pattern[str], ...]] = field(default_factory=dict)
-    deny_prefixes: dict[str, tuple[tuple[tuple[str, ...], bool], ...]] = field(default_factory=dict)
+    deny_prefixes: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
     dir_roots: dict[str, str | None] = field(default_factory=dict)  # dir -> work-tree root
     repos: dict[str, _RepoInfo] = field(default_factory=dict)  # root -> repo info
 
@@ -634,6 +636,11 @@ _MATCH_ALL = re.compile(r".+")
 # verbs whose directory target also receives or loses everything beneath it
 _PROBE_VERBS = _DESTRUCTIVE_VERBS | _COPY_INTO_VERBS | {"unzip", "tar", "bsdtar"}
 _PROBE = "__gate_probe__"  # a hypothetical child: a directory target covers what lands in it
+# writers that cp.writes does not model: a literal path they name is a write target
+_EDITOR_VERBS = frozenset(
+    {"vim", "vi", "nvim", "nano", "emacs", "ed", "ex", "pico", "micro", "joe", "gedit", "kate"}
+)
+_WILDCARD_CAP = 5000  # expansions examined per wildcard word
 _PATH_TOKEN_RE = re.compile(r"[^\s'\"`()\[\],;=<>|&:]+")
 _QUOTED_CODE_CHARS = frozenset(" \t\n'\"()")
 
@@ -702,10 +709,10 @@ def _in_git_dir(path: str, rel: str, info: _RepoInfo) -> bool:
     return real == git or real.startswith(git.rstrip("/") + "/")
 
 
-def _deny_prefixes(policy: Policy) -> dict[str, tuple[tuple[tuple[str, ...], bool], ...]]:
-    """Per deny repo and glob: the literal leading segments (before the first wildcard
-    segment) and whether a `**` segment follows them. An uncompilable glob is (() , True)."""
-    out: dict[str, list[tuple[tuple[str, ...], bool]]] = {}
+def _deny_prefixes(policy: Policy) -> dict[str, tuple[tuple[str, ...], ...]]:
+    """Per deny repo: the normalised segments of every glob (wildcard segments kept). An
+    uncompilable glob is ("**",): it protects the whole repo."""
+    out: dict[str, list[tuple[str, ...]]] = {}
     for entry in policy.protected:
         if entry.mode != "deny":
             continue
@@ -714,22 +721,35 @@ def _deny_prefixes(policy: Policy) -> dict[str, tuple[tuple[tuple[str, ...], boo
             try:
                 policy_globs.compile_glob(path)
             except ValueError:
-                items.append(((), True))
+                items.append(("**",))
                 continue
-            segs = policy_globs.normalize_repo_path(path).split("/")
-            wild = next((i for i, s in enumerate(segs) if any(c in s for c in "*?[")), len(segs))
-            items.append((tuple(segs[:wild]), "**" in segs[wild:]))
+            items.append(tuple(policy_globs.normalize_repo_path(path).split("/")))
     return {repo: tuple(v) for repo, v in out.items()}
 
 
-def _above_glob(prefixes: tuple[tuple[tuple[str, ...], bool], ...], rel: str) -> bool:
+def _segment_matches(pattern: str, part: str) -> bool:
+    try:
+        return policy_globs.compile_glob(pattern).fullmatch(part) is not None
+    except ValueError:
+        return True  # cannot tell: assume it matches (fail closed)
+
+
+def _above_glob(globs: tuple[tuple[str, ...], ...], rel: str) -> bool:
     """Some deny glob could match a path at or beneath the directory `rel` (the repo root
-    included): destroying or overwriting `rel` as a whole destroys protected files."""
+    included): destroying or overwriting `rel` as a whole destroys protected files. Each
+    directory segment of `rel` is matched against the glob's segment (wildcards included)."""
     parts = [s for s in policy_globs.normalize_repo_path(rel).split("/") if s]
-    for pre, double_star in prefixes:
-        if not parts or pre[: len(parts)] == tuple(parts):
-            return True
-        if double_star and tuple(parts[: len(pre)]) == pre:
+    if not parts:
+        return bool(globs)
+    for segs in globs:
+        for i, part in enumerate(parts):
+            if i >= len(segs):
+                break  # the glob matched an ancestor of rel: the direct match covers it
+            if segs[i] == "**":
+                return True
+            if not _segment_matches(segs[i], part):
+                break
+        else:
             return True
     return False
 
@@ -777,12 +797,27 @@ def _protected_target(
     if not word:
         return None
     for expanded in _expansions(word, ctx):
-        for form in _probe_forms(expanded):
+        forms = [*_probe_forms(expanded), *_wildcard_matches(expanded, roots)]
+        for form in forms:
             for path in _abs_forms(form, roots):  # lexical and realpath
                 why = _protected_path(path, ctx, probe=probe, strict=strict, above=above)
                 if why:
                     return why
     return None
+
+
+def _wildcard_matches(word: str, roots: list[str]) -> list[str]:
+    """The existing paths a `*` / `?` / `[..]` word expands to (as the shell would, in-process
+    and without running anything), so a protected file the `x` stand-in misses is still seen."""
+    if not any(c in word for c in "*?[") or any(c in word for c in "$`{"):
+        return []
+    out: list[str] = []
+    for base in [word] if word.startswith("/") else [os.path.join(r, word) for r in roots]:
+        try:
+            out.extend(itertools.islice(glob.iglob(base), _WILDCARD_CAP))
+        except (OSError, ValueError):
+            continue
+    return out
 
 
 def _word_paths(word: str) -> list[str]:
@@ -808,10 +843,19 @@ def _find_roots(words: list[str]) -> list[str]:
     if not destructive:
         return []
     roots: list[str] = []
-    for w in words:
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in ("-H", "-L", "-P") or re.fullmatch(r"-O\d?", w):  # global options
+            i += 1
+            continue
+        if w == "-D" and i + 1 < len(words):  # -D debugopts
+            i += 2
+            continue
         if w.startswith(("-", "(", "!")) and w != "-":
             break
         roots.append(w)
+        i += 1
     return roots or ["."]
 
 
@@ -841,6 +885,23 @@ def _destructive_targets(cp: CommandPaths) -> list[str]:
     return []
 
 
+def _copy_children(cp: CommandPaths) -> list[str]:
+    """`dest/<source name>` for a copy-like verb: a source copied into a directory creates a
+    child there, which a protected glob may match although it does not match the probe."""
+    if cp.verb not in _COPY_INTO_VERBS:
+        return []
+    pos = _positional(cp.words)
+    dest = _target_dir(cp.words) or (pos[-1] if pos else None)
+    if dest is None:
+        return []
+    out: list[str] = []
+    for source in pos:
+        name = os.path.basename(source.rstrip("/"))
+        if source != dest and name not in ("", ".", ".."):
+            out.append(f"{dest.rstrip('/') or '/'}/{name}")
+    return out
+
+
 def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> None:
     """A write target in a deny repo's protected path or .git dir (an unknown repo too), or a
     non-read-only verb naming such a path (python -c, editors, rsync, patch, ...)."""
@@ -849,7 +910,8 @@ def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> Non
     label = cp.verb or "redirect"
     probe = cp.verb in _PROBE_VERBS
     destructive = _destructive_targets(cp)
-    for target in [*cp.writes, *(t for t in destructive if t not in cp.writes)]:
+    extra = [t for t in (*destructive, *_copy_children(cp)) if t not in cp.writes]
+    for target in [*cp.writes, *dict.fromkeys(extra)]:
         why = _protected_target(
             target, roots, ctx, probe=probe, strict=True, above=target in destructive
         )
@@ -860,7 +922,9 @@ def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> Non
         return
     for word in cp.words:
         for candidate in _word_paths(word):
-            why = _protected_target(candidate, roots, ctx, probe=False, strict=False)
+            why = _protected_target(
+                candidate, roots, ctx, probe=False, strict=cp.verb in _EDITOR_VERBS
+            )
             if why:
                 ctx.hit(
                     CATEGORY_PROTECTED_WRITE,

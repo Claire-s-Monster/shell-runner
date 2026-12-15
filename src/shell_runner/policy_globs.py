@@ -57,7 +57,11 @@ def compile_glob(pattern: str) -> re.Pattern[str]:
     body = pattern.strip().lstrip("/").rstrip("/")
     if not body or body.startswith("!"):
         raise ValueError(f"unsupported glob {pattern!r}")
-    segments = body.split("/")
+    # `./src/**` and `src//x` name the same paths as `src/**` / `src/x`; candidate paths are
+    # normalised the same way (normalize_repo_path), so an unnormalised pattern never matched.
+    segments = [s for s in body.split("/") if s not in ("", ".")]
+    if not segments:
+        raise ValueError(f"unsupported glob {pattern!r}")
     parts: list[str] = []
     for index, segment in enumerate(segments):
         last = index == len(segments) - 1
