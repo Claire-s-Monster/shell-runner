@@ -12,6 +12,8 @@ from ui.data import (
     get_pending_prompts,
     get_similar_approvals,
     parse_decision_path,
+    reuse_block_reason,
+    script_pinned,
 )
 from ui.refinement import (
     AnalysisError,
@@ -167,14 +169,27 @@ for p in prompts:
             )
             promote_to_tier = 2 if tier_label.startswith("T2") else 1
 
-            b1, b2, b3, b4 = st.columns(4)
+            blocked = reuse_block_reason(p)
+            if blocked:
+                st.caption(f"Template/global approval unavailable: {blocked}")
+            pinned = script_pinned(p)
+            b1, b2, b3, b4, b5 = st.columns(5)
             if b1.button("Approve once", key=f"once_{pid}", type="primary"):
                 _act(pid, "approve_once", reason)
-            if b2.button(
-                "Approve template", key=f"tmpl_{pid}", help="Permanent for THIS agent only"
+            if not blocked:
+                if b2.button(
+                    "Approve template", key=f"tmpl_{pid}", help="Permanent for THIS agent only"
+                ):
+                    _act(pid, "approve_template", reason, promote_to_tier=promote_to_tier)
+                if b3.button(
+                    "Approve global", key=f"global_{pid}", help="Permanent for ALL agents"
+                ):
+                    _act(pid, "approve_template_global", reason, promote_to_tier=promote_to_tier)
+            if pinned and b4.button(
+                "Approve script",
+                key=f"script_{pid}",
+                help="Bound to the script's realpath and sha256",
             ):
-                _act(pid, "approve_template", reason, promote_to_tier=promote_to_tier)
-            if b3.button("Approve global", key=f"global_{pid}", help="Permanent for ALL agents"):
-                _act(pid, "approve_template_global", reason, promote_to_tier=promote_to_tier)
-            if b4.button("Deny", key=f"deny_{pid}"):
+                _act(pid, "approve_script", reason)
+            if b5.button("Deny", key=f"deny_{pid}"):
                 _act(pid, "deny", reason)

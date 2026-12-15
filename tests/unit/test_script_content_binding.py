@@ -166,17 +166,16 @@ def test_unresolvable_script_shape_is_non_promotable(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "decision", ["approve_template", "approve_template_global", "approve_verb"]
 )
-def test_reusable_approval_on_script_prompt_downgrades(
+def test_reusable_approval_on_script_prompt_is_refused(
     client: TestClient, db: Persistence, script: Path, tmp_path: Path, decision: str
 ) -> None:
+    """`bash ./x.sh` normalizes to `bash <cwd_path>`: the placeholder gate refuses the reusable
+    approval (409) instead of downgrading it; approve_once / approve_script still work."""
     prompt = _execute(client, SCRIPT_CMD, tmp_path)["prompt"]
-    approved = _approve(client, prompt["id"], decision)
+    resp = _approve_raw(client, prompt["id"], decision)
 
-    assert approved["approve_token"] is not None
-    assert approved["template_promoted"] is False
-    assert approved["verb_promoted"] is False
-    assert approved["promoted_tier"] is None
-    assert "not pinned" in (approved["scope_warning"] or "")
+    assert resp.status_code == 409, resp.text
+    assert "placeholder" in resp.json()["detail"]
     assert _count(db, "template_approvals") == 0
     assert _count(db, "verb_approvals") == 0
 

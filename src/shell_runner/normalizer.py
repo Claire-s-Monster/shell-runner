@@ -441,6 +441,7 @@ PATH_PLACEHOLDERS: tuple[str, ...] = (
     "<cred_path>",
     "<scratch_path>",
     "<var_path>",
+    "<glob>",
 )
 
 
@@ -1446,6 +1447,22 @@ def _fold_leading_cd(command: str, cwd: str, env: dict[str, str] | None) -> tupl
     if is_credential_path(resolved) or not resolved.is_dir():
         return None
     return m.group("rest"), str(resolved)
+
+
+def reuse_block_reason(template: str | None) -> str | None:
+    """Short reason a reusable approval (template/global/verb) is refused for `template`,
+    or None when one may be offered. A template with a path placeholder matches any value
+    in that category, so approving it grants far more than the one command; only
+    approve_once and the SHA-pinned approve_script remain available."""
+    if not template:
+        return None
+    present = [p for p in PATH_PLACEHOLDERS if p in template]
+    if not present:
+        return None
+    return (
+        f"template contains path placeholder {', '.join(present)}: a reusable approval would "
+        "match any such path, not just this command; use approve_once (or approve_script)"
+    )
 
 
 def describe_template_scope(template: str) -> str | None:

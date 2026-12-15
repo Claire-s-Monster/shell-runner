@@ -44,6 +44,7 @@ PATH_PLACEHOLDERS: tuple[str, ...] = (
     "<cred_path>",
     "<scratch_path>",
     "<var_path>",
+    "<glob>",
 )
 PLACEHOLDER_NOTE = (
     "Template contains a path placeholder: a reusable rule would apply to any matching "
@@ -53,13 +54,17 @@ NO_TEMPLATE_NOTE = "No template to promote. Use Once."
 SCOPE_WARNING_NOTE = "server flagged this template's scope"
 
 
-def reuse_block_reason(scope_warning: object, template: object) -> str | None:
+def reuse_block_reason(
+    scope_warning: object, template: object, server_reason: object = None
+) -> str | None:
     """Why Templ./Glob. must be disabled for this prompt, or None when they may be offered.
 
-    Both parameters are typed `object` because they come from untyped /pending JSON.
-    The server's scope_warning is authoritative; as defense in depth the banner also
-    checks the normalized template against its own copy of the placeholder list.
+    The parameters are typed `object` because they come from untyped /pending JSON.
+    The server's reuse_block_reason is authoritative when present; otherwise (older
+    servers) the scope_warning and the banner's own copy of the placeholder list apply.
     """
+    if isinstance(server_reason, str) and server_reason.strip():
+        return server_reason.strip()
     if isinstance(scope_warning, str) and scope_warning:
         return scope_warning.strip() or SCOPE_WARNING_NOTE
     if not isinstance(template, str) or not template.strip():
@@ -517,7 +522,9 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
     command = raw.get("raw_cmd")
     template = raw.get("normalized_template")
     warning = raw.get("scope_warning")
-    reason = reuse_block_reason(warning, template)
+    reason = reuse_block_reason(warning, template, raw.get("reuse_block_reason"))
+    if raw.get("reuse_blocked") is True and reason is None:
+        reason = SCOPE_WARNING_NOTE
     stripped_warning = warning.strip() if isinstance(warning, str) else ""
     agent_id, cwd = raw.get("agent_id"), raw.get("cwd")
     command_text = clean(command) if isinstance(command, str) else ""

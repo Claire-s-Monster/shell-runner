@@ -185,6 +185,9 @@ class PendingPromptDetail(BaseModel):
     approved_at: str | None = None
     consumed_at: str | None = None
     scope_warning: str | None = None
+    # server-authoritative: approve_template/_global/approve_verb are refused when True
+    reuse_blocked: bool = False
+    reuse_block_reason: str | None = None
     detach: bool = False
     # issue #153: the command has a usable approve_script pin (a script file whose content
     # can be bound); the banner offers "Approve script" only then.
