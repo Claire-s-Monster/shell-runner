@@ -2834,7 +2834,14 @@ def _refuse_self_approval(approver: str, executor_agent_id: str | None) -> None:
     responses={
         403: {"description": "Not an authenticated human decision surface (#183)"},
         404: {"description": "Prompt not found"},
-        409: {"description": "Prompt already consumed or expired; only deny is accepted"},
+        409: {
+            "description": (
+                "Prompt already consumed or expired (only deny is accepted), or a reusable "
+                "approval (approve_template, approve_template_global, approve_verb) was "
+                "refused because the template contains a path placeholder; in that case "
+                "the prompt stays pending and approve_once, approve_script or deny still work"
+            )
+        },
     },
 )
 async def approve_route(request: Request, req: ApproveRequest) -> ApproveResponse:

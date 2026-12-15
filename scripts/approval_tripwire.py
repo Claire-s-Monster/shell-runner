@@ -50,6 +50,7 @@ PATH_PLACEHOLDERS: tuple[str, ...] = (
     "<cred_path>",
     "<scratch_path>",
     "<var_path>",
+    "<glob>",
 )
 
 
