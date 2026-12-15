@@ -1307,6 +1307,40 @@ right after the catalog, on every repo:
     syncs the default branch, taken to be main).
 - **`agent_gate_config_error`**: `policy.toml` is invalid, so every push is refused;
   the reason names the file and the error.
+- **`agent_gate_protected_commit`**: a git command that writes history or the index, in
+  a repo that has a `mode = "deny"` `[[protected]]` entry. Verbs, in every form
+  (including `--continue`/`--abort`/`--skip`, `reset --soft`, `checkout -- f`,
+  `restore --staged`): `commit`, `merge`, `rebase`, `cherry-pick`, `am`, `apply`,
+  `reset`, `checkout`, `switch`, `restore`, `update-ref`, `symbolic-ref`, `revert`,
+  `pull`, `commit-tree`, `read-tree`, `update-index`, `fast-import`, plus `stash pop` /
+  `stash apply` and `worktree add`. `status`, `log`, `diff`, `show`, `fetch`,
+  `ls-remote`, `merge-tree`, `write-tree`, `hash-object`, `stash list/push/show` and
+  `worktree list` are not affected; push keeps the rule above.
+  - Scope is coarse: the verb is refused whenever the repo's slug equals the `repo` of
+    any deny entry, whatever the `paths` (flag entries, `[gated]` and `detected.toml`
+    do not count). A `[[protected]]` deny entry therefore blocks every shell commit in
+    that repo; the reason ends with `use mcp-git git_merge/git_rebase (reviewed-tip
+    exemption)`.
+  - The slugs are read in-process from git config (repo, worktree-common and global; no
+    subprocess, no network, no local refs): every remote's `url` and `pushurl` is parsed
+    with the same GitHub URL forms as mcp-git (https with userinfo or port, ssh://,
+    scp-like; case-insensitive) and the slugs are pooled; non-GitHub urls are skipped.
+    The verb is refused when any pooled slug is a deny repo. The repo is found like for a push (cwd, `cd`, `-C`,
+    `--git-dir`/`GIT_DIR`, and `--work-tree`/`GIT_WORK_TREE`, which adds the repo that
+    holds the work tree).
+  - UNKNOWN repo, refused while any deny rule exists: cwd not in a repo; a dynamic
+    `-C`/`--git-dir`/`--work-tree`/`cd` target; a bare repo; any `url.<base>.insteadOf`
+    or `pushInsteadOf` (not expanded: stricter than mcp-git); any `include`/`includeIf`;
+    no remote url that parses as a GitHub URL (no remotes, or only non-GitHub ones); a
+    config that cannot be parsed; `-c url.*`/`-c remote.*`/`-c include*`,
+    `--config-env` or `GIT_CONFIG_*` on the command.
+  - Aliases are followed as for push (`alias.ci = commit`, `-c alias.x=commit`, chains
+    up to 8): an alias that resolves to a protected verb is that verb. Alias situations
+    that cannot be read are refused as before.
+  - An invalid `policy.toml` refuses these verbs in every repo; a missing, empty or
+    flag-only policy allows them. Unparseable text or a heredoc that contains a git
+    invocation with one of these verbs is refused when a deny rule exists or the policy
+    is invalid.
 
 **Location.** The gate dir is `$MCP_GIT_AGENT_GATE_DIR` from the server process's own
 environment (a request's `env` is ignored), else `~/.config/agent-gate`. It holds
@@ -1352,6 +1386,12 @@ the command (`agent_gate_config_error`).
   an external `git-<name>` command on PATH that pushes.
 - Directory tracking is sequential and best-effort (`cd` inside a subshell, `pushd`
   stacks), as described under "Rules files".
+- Protected commits: there is no index-level path precision (a deny entry over-blocks
+  every commit in the repo, not only those touching its paths); git run through
+  scripts, libgit2 or other tools (including `python -c` code that commits); a variable
+  git executable (`$G commit`); `GIT_DIR`/`GIT_WORK_TREE` exported in an earlier,
+  separate request; and direct writes into `.git` (shell writes to it are PR2's).
+  Alias or config forms the resolver cannot read fail closed rather than pass.
 - Shell variables are resolved only when their value is known statically (the request
   env, earlier `VAR=value` / `export` in the same command, a nested shell's prefix
   assignments). A command held in a variable that is set elsewhere
