@@ -3519,6 +3519,9 @@ _SHELL_SOURCE_RE = re.compile(
     re.M,
 )
 _SHELL_SOURCE_WORD_RE = re.compile(r"(?<![\w./-])source(?![\w./-])")
+_SHELL_OPTION_VALUE_RE = re.compile(
+    r"(?<![\w./=-])--[A-Za-z][\w-]*=[A-Za-z0-9_,.:/+%@-]*(?![^\s;&|])"
+)
 
 
 def _folder_suffixes(spec: _Interp) -> tuple[str, ...] | None:
@@ -3546,7 +3549,9 @@ def _shell_source_refs(text: str) -> tuple[list[str], bool]:
         if not _literal(arg) or any(c in arg for c in "'\"\\ \t"):
             return [], False
         refs.append(arg)
-    if len(_SHELL_SOURCE_WORD_RE.findall(body)) != sources:
+    # `--opt=source,x` is an option value (e.g. `df --output=source`), never a command word
+    words = _SHELL_OPTION_VALUE_RE.sub(" ", body)
+    if len(_SHELL_SOURCE_WORD_RE.findall(words)) != sources:
         return [], False  # a `source` word the scan did not see as a command
     return refs, True
 
