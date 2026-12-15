@@ -156,7 +156,30 @@ def test_approve_once_is_bound_to_script_content(
 # --- 3. reusable decisions are refused / never persisted -----------------------
 
 
-@pytest.mark.parametrize("base", [SCRIPT_CMD, RUNNER_CMD])
+@pytest.mark.parametrize("decision", REUSABLE)
+def test_reusable_decisions_on_script_are_refused(
+    client: TestClient,
+    db: Persistence,
+    calls: list[Any],
+    tmp_path: Path,
+    decision: str,
+) -> None:
+    """`bash ./x.sh` carries a path placeholder: the gate refuses (409), no downgrade."""
+    command = f"PYTHONPATH=. {SCRIPT_CMD}"
+    prompt = _execute(client, command, tmp_path)["prompt"]
+    row = db.get_pending_prompt(prompt["id"])
+    assert row is not None
+    assert row["script_sha256"] != script_pin.UNPINNABLE
+
+    resp = _approve_raw(client, prompt["id"], decision)
+    assert resp.status_code == 409, resp.text
+    assert "refused" in resp.text, resp.text
+    assert db.get_pending_prompt(prompt["id"]) is not None
+    assert _count(db, "template_approvals") == 0
+    assert _count(db, "verb_approvals") == 0
+    assert calls == []
+
+
 @pytest.mark.parametrize("decision", REUSABLE)
 def test_reusable_decisions_create_no_rule(
     client: TestClient,
@@ -164,7 +187,7 @@ def test_reusable_decisions_create_no_rule(
     calls: list[Any],
     tmp_path: Path,
     decision: str,
-    base: str,
+    base: str = RUNNER_CMD,
 ) -> None:
     command = f"PYTHONPATH=. {base}"
     prompt = _execute(client, command, tmp_path)["prompt"]

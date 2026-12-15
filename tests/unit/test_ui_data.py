@@ -464,6 +464,40 @@ def test_get_similar_approvals_ranks_and_filters(tmp_path):
     assert set(top) >= {"template", "approved_tier", "example_raw_cmd", "similarity"}
 
 
+def test_ui_placeholder_copy_equals_normalizer_so_it_cannot_drift():
+    from shell_runner import normalizer
+    from ui import data
+
+    assert data.PATH_PLACEHOLDERS == normalizer.PATH_PLACEHOLDERS
+
+
+def test_ui_reuse_block_reason():
+    from ui.data import reuse_block_reason
+
+    assert reuse_block_reason({"normalized_template": "pixi run test"}) is None
+    assert reuse_block_reason({}) is None
+    reason = reuse_block_reason({"normalized_template": "bash <home_path>"})
+    assert reason and "<home_path>" in reason
+
+
+def test_ui_script_pinned_mirrors_server_rule():
+    from ui.data import script_pinned
+
+    assert script_pinned({"script_approval_sha256": "abc"})
+    assert not script_pinned({"script_approval_sha256": None})
+    assert not script_pinned({"script_approval_sha256": "UNPINNABLE"})
+    assert not script_pinned({"script_approval_sha256": "abc", "detach": 1})
+
+
+def test_ui_approve_prompt_sends_script_decision():
+    from ui.data import approve_prompt
+
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        approve_prompt("p1", "approve_script")
+    assert client.post.call_args.kwargs["json"]["decision"] == "approve_script"
+
+
 def test_get_similar_approvals_missing_db_returns_empty(tmp_path):
     assert (
         get_similar_approvals("curl <safe_url>", "primary", db_path=tmp_path / "nope.sqlite3") == []

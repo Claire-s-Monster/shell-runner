@@ -92,6 +92,44 @@ def get_pending_prompts(db_path: Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]
     return [dict(r) for r in rows]
 
 
+# Copy of shell_runner.normalizer.PATH_PLACEHOLDERS (the UI does not import the server
+# package); tests/unit/test_ui_data.py asserts equality so the two cannot drift.
+PATH_PLACEHOLDERS: tuple[str, ...] = (
+    "<cwd_path>",
+    "<tmp_path>",
+    "<etc_path>",
+    "<system_path>",
+    "<home_path>",
+    "<abs_path>",
+    "<cred_path>",
+    "<scratch_path>",
+    "<var_path>",
+    "<glob>",
+)
+_UNPINNABLE = "UNPINNABLE"  # shell_runner.script_pin.UNPINNABLE
+
+
+def reuse_block_reason(prompt: Mapping[str, Any]) -> str | None:
+    """Why Approve template / global must be hidden for this prompt row, else None.
+    The server refuses them too (409); this only avoids offering a doomed button."""
+    template = prompt.get("normalized_template") or ""
+    present = [p for p in PATH_PLACEHOLDERS if p in template]
+    if not present:
+        return None
+    return (
+        f"template contains path placeholder {', '.join(present)}: a reusable approval would "
+        "match any such path, not just this command"
+    )
+
+
+def script_pinned(prompt: Mapping[str, Any]) -> bool:
+    """True when the prompt has a usable approve_script pin (mirrors the server's rule)."""
+    return not prompt.get("detach") and prompt.get("script_approval_sha256") not in (
+        None,
+        _UNPINNABLE,
+    )
+
+
 def _decide_socket(environ: Mapping[str, str] | None = None) -> Path | None:
     """The human-only decision socket (#183); mirrors shell_runner.decide_path.socket_path
     (a drift test compares them). None when SHELL_RUNNER_DECIDE_SOCKET=off."""

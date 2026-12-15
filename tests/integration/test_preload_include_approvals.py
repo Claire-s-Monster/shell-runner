@@ -5,7 +5,6 @@ Nothing real runs: _dispatch_approved is spied.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -97,7 +96,30 @@ def _count(db: Persistence, table: str) -> int:
         return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
 
 
-@pytest.mark.parametrize("decision", ["approve_once", *REUSABLE])
+@pytest.mark.parametrize("decision", REUSABLE)
+def test_include_dir_flag_reusable_is_refused(
+    client: TestClient,
+    db: Persistence,
+    calls: list[Any],
+    tmp_path: Path,
+    decision: str,
+) -> None:
+    """The perl template carries <cwd_path>: reusable approvals are refused (409), not downgraded."""
+    prompt = _execute(client, PERL_CMD, tmp_path)["prompt"]
+    row = db.get_pending_prompt(prompt["id"])
+    assert row is not None
+    assert row["script_sha256"] != script_pin.UNPINNABLE
+
+    resp = _approve_raw(client, prompt["id"], decision)
+    assert resp.status_code == 409, resp.text
+    assert "refused" in resp.text, resp.text
+    assert db.get_pending_prompt(prompt["id"]) is not None
+    assert _count(db, "template_approvals") == 0
+    assert _count(db, "verb_approvals") == 0
+    assert calls == []
+
+
+@pytest.mark.parametrize("decision", ["approve_once"])
 def test_include_dir_flag_is_approve_once_only(
     client: TestClient,
     db: Persistence,
@@ -116,10 +138,6 @@ def test_include_dir_flag_is_approve_once_only(
     body = resp.json()
     assert body["template_promoted"] is False
     assert body["verb_promoted"] is False
-    if decision != "approve_once":
-        note = json.dumps(body)
-        assert "downgraded to a one-shot approval" in note, body
-        assert "non_durable" in note, body
     assert _count(db, "template_approvals") == 0
     assert _count(db, "verb_approvals") == 0
     assert calls == []

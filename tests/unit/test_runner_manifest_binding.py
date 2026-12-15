@@ -361,14 +361,24 @@ def test_merge_keeps_other_manifests_trusted(
 
 
 @pytest.mark.parametrize("decision", ["approve_template", "approve_verb"])
-def test_runner_plus_script_is_downgraded_to_one_shot(
+def test_runner_plus_script_reusable_approval_is_refused(
     client: TestClient, db: Persistence, tmp_path: Path, decision: str
 ) -> None:
+    """`uv run x.py` carries a path placeholder: the gate refuses (409) instead of downgrading."""
     proj = _project(tmp_path, "a", "x.py", "print(1)\n")
-    _grant(client, "uv run x.py", proj, decision)
+    first = _execute(client, "uv run x.py", proj)
+    assert first["decision"] == "prompt_required", first
+    resp = client.post(
+        "/approve_pending",
+        json={
+            "prompt_id": first["prompt"]["id"],
+            "decision": decision,
+            "approver_agent_id": "primary",
+        },
+    )
+    assert resp.status_code == 409, resp.text
     assert _rows(db, "template_approvals") == []
     assert _rows(db, "verb_approvals") == []
-    assert _execute(client, "uv run x.py", proj)["decision"] == "executed"  # the one-shot token
     assert _execute(client, "uv run x.py", proj)["decision"] == "prompt_required"
 
 

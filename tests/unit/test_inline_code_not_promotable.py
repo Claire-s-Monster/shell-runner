@@ -97,7 +97,6 @@ def test_catalog_marks_exactly_the_inline_code_rules_non_promotable() -> None:
         ("python3 -c 'x'", "approve_template_global", "python3"),
         ("bash -lc 'x'", "approve_verb", "bash"),
         ("python3 -c 'x'", "approve_verb", "python3"),
-        ("source ./env.sh", "approve_template", "source"),
     ],
 )
 def test_reusable_approval_downgrades_to_one_shot(
@@ -116,11 +115,23 @@ def test_reusable_approval_downgrades_to_one_shot(
     assert db.get_template_approved_tier(_template(command, tmp_path), AGENT) is None
     assert db.get_verb_approved_tier(verb, str(tmp_path), AGENT) is None
 
-    if command.startswith("source"):
-        return  # the sourced file does not exist; one-shot execution is covered below
     done = _execute(client, command, tmp_path, approve_token=approved["approve_token"])
     assert done["decision"] == "executed"
     assert _execute(client, command, tmp_path)["decision"] == "prompt_required"
+
+
+def test_reusable_approval_on_placeholder_source_template_is_refused(
+    client: TestClient, db: Persistence, tmp_path: Path
+) -> None:
+    """`source ./env.sh` normalizes to a path placeholder: the placeholder gate refuses the
+    reusable approval outright (it used to downgrade to one-shot)."""
+    prompt_id = _execute(client, "source ./env.sh", tmp_path)["prompt"]["id"]
+    resp = client.post(
+        "/approve_pending",
+        json={"prompt_id": prompt_id, "decision": "approve_template", "approver_agent_id": "p"},
+    )
+    assert resp.status_code == 409, resp.text
+    assert db.get_template_approved_tier(_template("source ./env.sh", tmp_path), AGENT) is None
 
 
 def test_approve_once_and_deny_still_work(

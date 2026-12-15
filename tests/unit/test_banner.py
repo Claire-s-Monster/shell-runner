@@ -39,6 +39,31 @@ def test_placeholder_in_template_blocks_reuse_without_a_scope_warning(placeholde
     assert banner.reuse_block_reason(None, f"cat {placeholder}/x") == banner.PLACEHOLDER_NOTE
 
 
+def test_server_reuse_block_reason_is_authoritative() -> None:
+    assert banner.reuse_block_reason(None, "git status", " server says no ") == "server says no"
+    assert banner.reuse_block_reason("warn", "git status", "server says no") == "server says no"
+
+
+@pytest.mark.parametrize("server_reason", [None, "", "  ", 5])
+def test_absent_server_reason_falls_back_to_local_checks(server_reason: object) -> None:
+    assert banner.reuse_block_reason(None, "git status", server_reason) is None
+    assert banner.reuse_block_reason(None, "cat <home_path>", server_reason) == (
+        banner.PLACEHOLDER_NOTE
+    )
+
+
+def test_row_uses_server_reason_and_blocked_flag() -> None:
+    raw = {"id": "p1", "normalized_template": "git status", "reuse_blocked": True}
+    row = banner._row(raw, resolve=False)
+    assert row is not None
+    assert not row.can_reuse
+    assert row.reuse_block_reason == banner.SCOPE_WARNING_NOTE
+    raw["reuse_block_reason"] = "no globs"
+    row = banner._row(raw, resolve=False)
+    assert row is not None
+    assert row.reuse_block_reason == "no globs"
+
+
 def test_plain_template_allows_reuse() -> None:
     assert banner.reuse_block_reason(None, "git status") is None
 

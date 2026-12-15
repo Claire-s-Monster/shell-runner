@@ -126,7 +126,7 @@ from .models import (
     ShellWaitRequest,
     ShellWaitResponse,
 )
-from .normalizer import EMBEDDED_SUBSTITUTION, describe_template_scope
+from .normalizer import EMBEDDED_SUBSTITUTION, describe_template_scope, reuse_block_reason
 from .persistence import (
     DEFAULT_DB_PATH,
     CatalogWriter,
@@ -2678,6 +2678,7 @@ def _prompt_detail(
     if pins and total_pins > MAX_PENDING_PINS:
         pins = dict(list(pins.items())[:MAX_PENDING_PINS])
     template = row["normalized_template"]
+    block_reason = reuse_block_reason(template)
     if script_rules is None:
         script_rules = _load_script_rules([row])
     return PendingPromptDetail(
@@ -2694,6 +2695,8 @@ def _prompt_detail(
         approved_at=row.get("approved_at"),
         consumed_at=row.get("consumed_at"),
         scope_warning=describe_template_scope(row["normalized_template"]),
+        reuse_blocked=block_reason is not None,
+        reuse_block_reason=block_reason,
         detach=bool(row.get("detach", 0)),
         script_pinned=(
             not row.get("detach")
@@ -2831,7 +2834,14 @@ def _refuse_self_approval(approver: str, executor_agent_id: str | None) -> None:
     responses={
         403: {"description": "Not an authenticated human decision surface (#183)"},
         404: {"description": "Prompt not found"},
-        409: {"description": "Prompt already consumed or expired; only deny is accepted"},
+        409: {
+            "description": (
+                "Prompt already consumed or expired (only deny is accepted), or a reusable "
+                "approval (approve_template, approve_template_global, approve_verb) was "
+                "refused because the template contains a path placeholder; in that case "
+                "the prompt stays pending and approve_once, approve_script or deny still work"
+            )
+        },
     },
 )
 async def approve_route(request: Request, req: ApproveRequest) -> ApproveResponse:
@@ -2853,6 +2863,14 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
         and prompt_for_guard.get("script_sha256") == script_pin.UNPINNABLE
     ):
         raise HTTPException(status_code=403, detail=_UNPINNABLE_MESSAGE)
+
+    # A template with a generic path placeholder is never reusable: refuse, do not downgrade.
+    if (
+        req.decision in ("approve_template", "approve_template_global", "approve_verb")
+        and prompt_for_guard is not None
+        and (blocked := reuse_block_reason(prompt_for_guard["normalized_template"]))
+    ):
+        raise HTTPException(status_code=409, detail=f"{req.decision} refused: {blocked}")
 
     # issue #153: approve_script is validated up front and never downgraded.
     script_rule = (
