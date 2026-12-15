@@ -343,9 +343,33 @@ def _copy_writes(verb: str, args: list[str]) -> list[str]:
     return pos if verb == "mv" else pos[-1:]
 
 
+def _opt_values(args: list[str], short: str, long: str) -> list[str]:
+    """Values of `-o V`, `-oV`, `--output V` and `--output=V` (exact option names only)."""
+    out: list[str] = []
+    for i, a in enumerate(args):
+        if a == "--":
+            break
+        if a in (short, long):
+            if i + 1 < len(args):
+                out.append(args[i + 1])
+        elif long and a.startswith(long + "="):
+            out.append(a.split("=", 1)[1])
+        elif a.startswith(short) and len(a) > len(short) and not a.startswith("--"):
+            out.append(a[len(short) :])
+    return out
+
+
 def _verb_writes(verb: str, args: list[str]) -> list[str]:
-    if verb == "tee" or verb in _DELETE_VERBS:
+    if verb in ("tee", "sponge") or verb in _DELETE_VERBS:
         return _positional(args)
+    if verb == "patch":
+        return _positional(args)[:1]  # the file operand; a diff on stdin names its own files
+    if verb == "curl":
+        return _opt_values(args, "-o", "--output")
+    if verb == "wget":
+        return _opt_values(args, "-O", "--output-document")
+    if verb == "unzip":
+        return _opt_values(args, "-d", "")
     if verb == "sed":
         return _sed_files(args) if _is_sed_inplace(args) else []
     if verb in _COPY_VERBS:

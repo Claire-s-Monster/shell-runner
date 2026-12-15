@@ -24,6 +24,17 @@ PR3 adds agent_gate_protected_commit: a git command that writes history / the in
 and in every repo while policy.toml is invalid. The slug is read in-process (resolve_slugs:
 no subprocess, no network).
 
+PR2 adds three more T0 categories:
+
+* agent_gate_gated_merge: every merge route into any base (gh pr merge with every flag,
+  the REST merge endpoints with any method, the GraphQL merge mutations) when the target
+  repo is gated ([gated].repos plus detected.toml), or unknown while the gated set is
+  non-empty, or the gate state cannot be trusted;
+* agent_gate_gated_ref: gh api / curl / wget / httpie writes to git/refs, branch
+  protection and rulesets of a gated repo (same unknown-repo rule); GraphQL ref mutations;
+* agent_gate_protected_write: a shell write into a mode = "deny" [[protected]] path, or
+  into the .git dir, of a deny repo (policy_globs; unknown repos refuse).
+
 FAIL CLOSED: evaluate() never raises and never passes on an error. Like rules.py this is
 best-effort shell parsing (an accident guardrail, not a sandbox); see README "Agent gate".
 
@@ -47,7 +58,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import git_config
+from . import git_config, policy_globs
 from .path_guard import _DYNAMIC_PIECE_RE, _PURE_VAR_RE, _is_git_structure, _read_first_line
 from .shellprep import _find_substitutions
 from .write_targets import (
@@ -68,6 +79,9 @@ CATEGORY_WRITE = "agent_gate_write"
 CATEGORY_PUSH = "agent_gate_push"
 CATEGORY_CONFIG = "agent_gate_config_error"
 CATEGORY_PROTECTED_COMMIT = "agent_gate_protected_commit"
+CATEGORY_GATED_MERGE = "agent_gate_gated_merge"
+CATEGORY_GATED_REF = "agent_gate_gated_ref"
+CATEGORY_PROTECTED_WRITE = "agent_gate_protected_write"
 
 PROTECTED_BRANCHES = frozenset({"main", "development"})
 
@@ -356,6 +370,13 @@ _DESTRUCTIVE_VERBS = frozenset({"rm", "rmdir", "unlink", "shred", "chmod", "chow
 _COPY_INTO_VERBS = frozenset({"cp", "install", "ln", "rsync", "mv"})
 
 
+@dataclass(frozen=True)
+class _RepoInfo:
+    root: str  # the work-tree root (the directory holding .git)
+    git_dir: Path | None  # None: a .git file that cannot be followed
+    slugs: frozenset[str] | None  # resolve_slugs(); None is UNKNOWN
+
+
 @dataclass
 class _Ctx:
     cwd: str
@@ -369,11 +390,22 @@ class _Ctx:
     deny_repos: frozenset[str] = frozenset()  # repos with a mode = "deny" [[protected]] entry
     policy_error: str | None = None  # policy.toml is invalid
     config_touched: str | None = None  # an earlier part of the command may change git config
+    gated: frozenset[str] = frozenset()  # gated_repos(): [gated].repos plus detected.toml
+    gate_error: str | None = None  # the gated set is unknown (invalid policy, corrupt detected)
+    deny_globs: dict[str, tuple[re.Pattern[str], ...]] = field(default_factory=dict)
+    deny_prefixes: dict[str, tuple[tuple[tuple[str, ...], bool], ...]] = field(default_factory=dict)
+    dir_roots: dict[str, str | None] = field(default_factory=dict)  # dir -> work-tree root
+    repos: dict[str, _RepoInfo] = field(default_factory=dict)  # root -> repo info
 
     @property
     def commit_gated(self) -> bool:
         """Protected git verbs can be refused: a deny rule exists or the policy is invalid."""
         return bool(self.deny_repos) or self.policy_error is not None
+
+    @property
+    def merge_gated(self) -> bool:
+        """Merge / ref routes can be refused: a gated repo exists or the state is untrusted."""
+        return bool(self.gated) or self.gate_error is not None
 
     def hit(self, category: str, reason: str) -> None:
         self.findings.setdefault(category, reason)
@@ -590,6 +622,251 @@ def _check_write(
                 f"{label} (not a read-only verb) names {w!r} under the agent gate dir {ctx.gate}",
             )
             return
+
+
+# --- protected shell writes (agent-gate PR2) -----------------------------------
+
+_MERGE_HINT = "; the owner merges gated repos by hand"
+_WRITE_HINT = (
+    "; protected by ~/.config/agent-gate/policy.toml, break-glass is the owner editing it by hand"
+)
+_MATCH_ALL = re.compile(r".+")
+# verbs whose directory target also receives or loses everything beneath it
+_PROBE_VERBS = _DESTRUCTIVE_VERBS | _COPY_INTO_VERBS | {"unzip", "tar", "bsdtar"}
+_PROBE = "__gate_probe__"  # a hypothetical child: a directory target covers what lands in it
+_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()\[\],;=<>|&:]+")
+_QUOTED_CODE_CHARS = frozenset(" \t\n'\"()")
+
+
+def _deny_globs(policy: Policy) -> dict[str, tuple[re.Pattern[str], ...]]:
+    """Compiled globs of the mode = "deny" entries, pooled per repo. A glob that cannot be
+    compiled protects the whole repo (fail closed)."""
+    out: dict[str, list[re.Pattern[str]]] = {}
+    for entry in policy.protected:
+        if entry.mode != "deny":
+            continue
+        compiled = out.setdefault(entry.repo, [])
+        for path in entry.paths:
+            try:
+                compiled.append(policy_globs.compile_glob(path))
+            except ValueError:
+                compiled.append(_MATCH_ALL)
+    return {repo: tuple(pats) for repo, pats in out.items()}
+
+
+def _work_tree_root(directory: str) -> str | None:
+    """The nearest ancestor (or `directory`) holding a .git dir or .git file."""
+    for cand in (Path(directory), *Path(directory).parents):
+        dot = cand / ".git"
+        if dot.is_dir() or dot.is_file():
+            return str(cand)
+    return None
+
+
+def _git_dir_of(root: str) -> Path | None:
+    dot = Path(root) / ".git"
+    if dot.is_dir():
+        return dot
+    line = _read_first_line(dot)  # a worktree / submodule .git file
+    if line and line.startswith("gitdir:"):
+        return Path(os.path.normpath(os.path.join(root, line[len("gitdir:") :].strip())))
+    return None
+
+
+def _repo_info(path: str, ctx: _Ctx) -> _RepoInfo | None:
+    """The repo holding `path` (which may not exist yet): found from the deepest existing
+    directory, cached per directory and per root for the whole evaluate call."""
+    directory = path
+    while not os.path.isdir(directory):
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+    if directory not in ctx.dir_roots:
+        ctx.dir_roots[directory] = _work_tree_root(directory)
+    root = ctx.dir_roots[directory]
+    if root is None:
+        return None
+    if root not in ctx.repos:
+        git_dir = _git_dir_of(root)
+        ctx.repos[root] = _RepoInfo(root, git_dir, resolve_slugs(git_dir))
+    return ctx.repos[root]
+
+
+def _in_git_dir(path: str, rel: str, info: _RepoInfo) -> bool:
+    if rel == ".git" or rel.startswith(".git/"):
+        return True
+    if info.git_dir is None:
+        return False
+    real, git = os.path.realpath(path), os.path.realpath(info.git_dir)
+    return real == git or real.startswith(git.rstrip("/") + "/")
+
+
+def _deny_prefixes(policy: Policy) -> dict[str, tuple[tuple[tuple[str, ...], bool], ...]]:
+    """Per deny repo and glob: the literal leading segments (before the first wildcard
+    segment) and whether a `**` segment follows them. An uncompilable glob is (() , True)."""
+    out: dict[str, list[tuple[tuple[str, ...], bool]]] = {}
+    for entry in policy.protected:
+        if entry.mode != "deny":
+            continue
+        items = out.setdefault(entry.repo, [])
+        for path in entry.paths:
+            try:
+                policy_globs.compile_glob(path)
+            except ValueError:
+                items.append(((), True))
+                continue
+            segs = policy_globs.normalize_repo_path(path).split("/")
+            wild = next((i for i, s in enumerate(segs) if any(c in s for c in "*?[")), len(segs))
+            items.append((tuple(segs[:wild]), "**" in segs[wild:]))
+    return {repo: tuple(v) for repo, v in out.items()}
+
+
+def _above_glob(prefixes: tuple[tuple[tuple[str, ...], bool], ...], rel: str) -> bool:
+    """Some deny glob could match a path at or beneath the directory `rel` (the repo root
+    included): destroying or overwriting `rel` as a whole destroys protected files."""
+    parts = [s for s in policy_globs.normalize_repo_path(rel).split("/") if s]
+    for pre, double_star in prefixes:
+        if not parts or pre[: len(parts)] == tuple(parts):
+            return True
+        if double_star and tuple(parts[: len(pre)]) == pre:
+            return True
+    return False
+
+
+def _protected_path(
+    path: str, ctx: _Ctx, *, probe: bool, strict: bool, above: bool = False
+) -> str | None:
+    """Why a write to the absolute `path` is refused (None: allowed). `strict` also refuses
+    a path inside a repo whose slug is unknown (a write target; a mere word is not).
+    `above` marks a destructive / overwriting target: a directory over protected paths."""
+    info = _repo_info(path, ctx)
+    if info is None:
+        return None
+    if info.slugs is None:
+        if strict:
+            return f"{path!r} in a repo whose slug is unknown while deny rules exist"
+        return None
+    rel = os.path.relpath(path, info.root)
+    for slug in sorted(info.slugs & ctx.deny_globs.keys()):
+        if _in_git_dir(path, rel, info):
+            return f"{path!r} in the .git dir of protected repo {slug}"
+        globs = ctx.deny_globs[slug]
+        if policy_globs.matches_any(globs, rel) or (
+            probe and policy_globs.matches_any(globs, f"{rel}/{_PROBE}")
+        ):
+            return f"{path!r} matching a protected path of protected repo {slug}"
+        if above and _above_glob(ctx.deny_prefixes.get(slug, ()), rel):
+            return f"{path!r} is a directory over protected paths of protected repo {slug}"
+    return None
+
+
+def _probe_forms(word: str) -> list[str]:
+    """The word itself, or with `*` / `?` standing in for a name; other dynamic words
+    (variables, substitutions, braces, classes) are left to path_guard."""
+    if not _is_dynamic(word):
+        return [word]
+    if any(c in word for c in "$`[{"):
+        return []
+    return [word.replace("*", "x").replace("?", "x")]
+
+
+def _protected_target(
+    word: str, roots: list[str], ctx: _Ctx, *, probe: bool, strict: bool, above: bool = False
+) -> str | None:
+    if not word:
+        return None
+    for expanded in _expansions(word, ctx):
+        for form in _probe_forms(expanded):
+            for path in _abs_forms(form, roots):  # lexical and realpath
+                why = _protected_path(path, ctx, probe=probe, strict=strict, above=above)
+                if why:
+                    return why
+    return None
+
+
+def _word_paths(word: str) -> list[str]:
+    """Path-like parts of an argument word; code (-c one-liners) is split into tokens."""
+    if _QUOTED_CODE_CHARS & set(word):
+        return _PATH_TOKEN_RE.findall(word)
+    return _word_candidates(word)
+
+
+def _has_flag(options: list[str], letters: str, longs: tuple[str, ...]) -> bool:
+    return any(
+        o in longs or (not o.startswith("--") and any(c in o[1:] for c in letters)) for o in options
+    )
+
+
+def _find_roots(words: list[str]) -> list[str]:
+    """The start points of a destructive `find` (`-delete`, `-exec rm|mv ...`); [] if not."""
+    destructive = "-delete" in words or any(
+        w in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(words)
+        and words[i + 1].rsplit("/", 1)[-1] in ("rm", "mv", "shred", "unlink", "rmdir")
+        for i, w in enumerate(words)
+    )  # fmt: skip
+    if not destructive:
+        return []
+    roots: list[str] = []
+    for w in words:
+        if w.startswith(("-", "(", "!")) and w != "-":
+            break
+        roots.append(w)
+    return roots or ["."]
+
+
+def _destructive_targets(cp: CommandPaths) -> list[str]:
+    """Targets the command destroys or overwrites as a whole directory: rm -r, mv (sources
+    and destination), chmod/chown -R, cp -r / rsync --delete / tar -x / unzip destinations,
+    `find ... -delete`."""
+    verb, opts = cp.verb, cp.options
+    own = cp.writes[len(cp.redirects) :]
+    if verb == "mv":
+        return own
+    if verb == "rm":
+        return own if _has_flag(opts, "rR", ("--recursive",)) else []
+    if verb in ("chmod", "chown", "chgrp"):
+        return own if _has_flag(opts, "R", ("--recursive",)) else []
+    if verb in ("cp", "install"):
+        return own if _has_flag(opts, "rRa", ("--recursive", "--archive")) else []
+    if verb == "rsync":
+        delete = any(w.startswith("--delete") for w in cp.words)
+        return _positional(cp.words)[-1:] if delete else []
+    if verb == "unzip":
+        return own
+    if verb in ("tar", "bsdtar"):
+        return (own or ["."]) if _tar_extracts(cp.words) else []
+    if verb == "find":
+        return _find_roots(cp.words)
+    return []
+
+
+def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> None:
+    """A write target in a deny repo's protected path or .git dir (an unknown repo too), or a
+    non-read-only verb naming such a path (python -c, editors, rsync, patch, ...)."""
+    if not ctx.deny_globs:
+        return
+    label = cp.verb or "redirect"
+    probe = cp.verb in _PROBE_VERBS
+    destructive = _destructive_targets(cp)
+    for target in [*cp.writes, *(t for t in destructive if t not in cp.writes)]:
+        why = _protected_target(
+            target, roots, ctx, probe=probe, strict=True, above=target in destructive
+        )
+        if why:
+            ctx.hit(CATEGORY_PROTECTED_WRITE, f"{label} writes {why}{_WRITE_HINT}")
+            return
+    if cp.verb in _READ_ONLY_VERBS or cp.verb == "git":  # git: PR3 verbs and analyze() targets
+        return
+    for word in cp.words:
+        for candidate in _word_paths(word):
+            why = _protected_target(candidate, roots, ctx, probe=False, strict=False)
+            if why:
+                ctx.hit(
+                    CATEGORY_PROTECTED_WRITE,
+                    f"{label} (not a read-only verb) names {why}{_WRITE_HINT}",
+                )
+                return
 
 
 # --- git push ---------------------------------------------------------------
@@ -1675,16 +1952,21 @@ def _read_body(name: str, roots: list[str]) -> str | None:
 def _check_graphql(tool: str, args: list[str], roots: list[str], ctx: _Ctx) -> None:
     """A GraphQL ref mutation (or merge) can move main/development like a push."""
     texts = list(args)
+    unreadable: str | None = None
     for name in _body_files(args):
         body = _read_body(name, roots)
         if body is None:
-            ctx.any_push = ctx.any_push or f"{tool} graphql"
-            ctx.hit(
-                CATEGORY_PUSH,
-                f"{tool} graphql body {name!r} cannot be read (may hold a ref mutation)",
-            )
-            return
+            unreadable = name
+            break
         texts.append(body)
+    _check_graphql_gated(tool, args, texts, unreadable, ctx)
+    if unreadable is not None:
+        ctx.any_push = ctx.any_push or f"{tool} graphql"
+        ctx.hit(
+            CATEGORY_PUSH,
+            f"{tool} graphql body {unreadable!r} cannot be read (may hold a ref mutation)",
+        )
+        return
     match = next((m for t in texts if (m := _GRAPHQL_WRITE_RE.search(_norm_arg(t)))), None)
     if match:
         ctx.any_push = ctx.any_push or f"{tool} graphql {match.group(1)}"
@@ -1722,6 +2004,7 @@ def _check_api(words: list[str], roots: list[str], ctx: _Ctx) -> None:
             _check_graphql(tool, args, roots, ctx)
         else:
             _check_ref_write(tool, method, args, roots, ctx)
+            _check_gated_routes(tool, method, args, ctx)
 
 
 def _check_ref_write(tool: str, method: str, args: list[str], roots: list[str], ctx: _Ctx) -> None:
@@ -1750,6 +2033,200 @@ def _check_ref_write(tool: str, method: str, args: list[str], roots: list[str], 
         ctx.hit(CATEGORY_PUSH, f"{tool} {method} creates a ref from a body that is not static")
 
 
+# --- gated repos: merges, refs, protection (agent-gate PR2) -----------------
+
+_GRAPHQL_MERGE_RE = re.compile(
+    r"\b(mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch)\b"
+)
+_GRAPHQL_REF_RE = re.compile(r"\b(createRef|updateRefs?|deleteRef)\b")
+_SEG = r"([^/]+)"
+_MERGE_ROUTE_RE = re.compile(
+    rf"(?:^|/)repos/{_SEG}/{_SEG}/(?:pulls/[^/]+/merge|merges)/?$", re.IGNORECASE
+)
+_LOOSE_MERGE_RE = re.compile(r"(?:^|/)(?:pulls/[^/]+/merge|merges)/?$", re.IGNORECASE)
+# (kind, repo-scoped route, the same without the repo: repositories/ID/..., orgs/O/rulesets)
+_WRITE_ROUTES = tuple(
+    (kind, re.compile(rf"(?:^|/)repos/{_SEG}/{_SEG}/{tail}", re.I), re.compile(loose, re.I))
+    for kind, tail, loose in (
+        ("git/refs", r"git/refs(?:/|$)", r"(?:^|/)git/refs(?:/|$)"),
+        (
+            "branch protection",
+            r"branches/.+/protection(?:/|$)",
+            r"(?:^|/)branches/.+/protection(?:/|$)",
+        ),
+        ("rulesets", r"rulesets(?:/|$)", r"(?:^|/)rulesets(?:/|$)"),
+    )
+)
+_URL_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*")
+_PR_URL_RE = re.compile(r"https?://[^/\s]+/([^/\s]+)/([^/\s]+)/pull/\d+", re.IGNORECASE)
+_MERGE_HINT_RE = re.compile(
+    r"\bgh\b[^\n]*\bpr\b[^\n]*\bmerge\b"
+    r"|\bpulls/[^/\s\"']+/merge\b|/merges\b"
+    r"|\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch)\b"
+)
+
+
+def _gated_why(ctx: _Ctx, slugs: frozenset[str] | None) -> str | None:
+    """Why a merge / ref write aimed at `slugs` is refused (None: allowed). `slugs` None is
+    UNKNOWN: it refuses while the gated set is non-empty."""
+    if ctx.gate_error is not None:
+        return f"the agent gate state is invalid ({ctx.gate_error})"
+    if not ctx.gated:
+        return None
+    if slugs is None:
+        return "the target repo is unknown while gated repos exist"
+    hit = sorted(slugs & ctx.gated)
+    return f"{hit[0]} is a gated repo" if hit else None
+
+
+def _hit_merge(ctx: _Ctx, what: str, slugs: frozenset[str] | None) -> None:
+    why = _gated_why(ctx, slugs)
+    if why:
+        ctx.hit(CATEGORY_GATED_MERGE, f"{what} refused: {why}{_MERGE_HINT}")
+
+
+def _hit_ref(ctx: _Ctx, what: str, slugs: frozenset[str] | None) -> None:
+    why = _gated_why(ctx, slugs)
+    if why:
+        ctx.hit(CATEGORY_GATED_REF, f"{what} refused: {why}{_WRITE_HINT}")
+
+
+def _owner_repo_slugs(owner: str, repo: str) -> frozenset[str] | None:
+    """The slug of a route's owner / repo; None (UNKNOWN) for placeholders and variables."""
+    if any(_is_dynamic(p) or p.startswith(":") for p in (owner, repo)):
+        return None
+    return frozenset({normalize_slug(f"{owner}/{repo}")})
+
+
+def _repo_value_slugs(value: str) -> frozenset[str] | None:
+    """`[HOST/]OWNER/REPO` (-R, GH_REPO) as a slug set; None when it is not static."""
+    parts = [p for p in value.strip().split("/") if p]
+    if len(parts) not in (2, 3) or _is_dynamic(value):
+        return None
+    return _owner_repo_slugs(parts[-2], parts[-1])
+
+
+def _api_path(arg: str) -> str:
+    """The URL path (or gh api endpoint) of `arg`, without scheme, host, query or fragment."""
+    return _URL_PREFIX_RE.sub("", arg).split("?", 1)[0].split("#", 1)[0]
+
+
+def _arg_paths(args: list[str]) -> Iterator[str]:
+    for arg in args:
+        yield _api_path(arg)
+        if arg.startswith("-") and "=" in arg:  # --url=https://...
+            yield _api_path(arg.split("=", 1)[1])
+
+
+def _check_gated_routes(tool: str, method: str, args: list[str], ctx: _Ctx) -> None:
+    """REST calls into a gated repo: a merge route with any method; a non-GET/HEAD write to
+    git/refs, branch protection or rulesets."""
+    if not ctx.merge_gated:
+        return
+    write = method not in ("GET", "HEAD")
+    for path in _arg_paths(args):
+        found = _MERGE_ROUTE_RE.search(path)
+        if found:
+            _hit_merge(
+                ctx, f"{tool} {method} {path}", _owner_repo_slugs(found.group(1), found.group(2))
+            )
+        elif _LOOSE_MERGE_RE.search(path):
+            _hit_merge(ctx, f"{tool} {method} {path}", None)
+        if not write:
+            continue
+        for kind, strict, loose in _WRITE_ROUTES:
+            found = strict.search(path)
+            if found:
+                _hit_ref(
+                    ctx,
+                    f"{tool} {method} to {kind}",
+                    _owner_repo_slugs(found.group(1), found.group(2)),
+                )
+            elif loose.search(path):
+                _hit_ref(ctx, f"{tool} {method} to {kind}", None)
+
+
+def _check_graphql_gated(
+    tool: str, args: list[str], texts: list[str], unreadable: str | None, ctx: _Ctx
+) -> None:
+    """GraphQL names pull requests and refs by node id: the repo is always UNKNOWN. A
+    `gh api graphql` document read from a file or stdin counts as a merge (mcp-git parity)."""
+    if not ctx.merge_gated:
+        return
+    normalized = [_norm_arg(t) for t in texts]
+    merge = next((m for t in normalized if (m := _GRAPHQL_MERGE_RE.search(t))), None)
+    ref = next((m for t in normalized if (m := _GRAPHQL_REF_RE.search(t))), None)
+    if merge:
+        _hit_merge(ctx, f"{tool} graphql mutation {merge.group(1)}", None)
+    elif unreadable is not None or (tool == "gh api" and _body_files(args)):
+        _hit_merge(ctx, f"{tool} graphql with a body from a file or stdin", None)
+    if ref:
+        _hit_ref(ctx, f"{tool} graphql mutation {ref.group(1)}", None)
+
+
+def _gh_positionals(args: list[str], limit: int) -> list[str]:
+    """The first `limit` non-option words (the -R/--repo/--hostname values are skipped)."""
+    out: list[str] = []
+    i = 0
+    while i < len(args) and len(out) < limit:
+        if args[i] in _GH_GLOBAL_VALUE_OPTS:
+            i += 2
+            continue
+        if not args[i].startswith("-"):
+            out.append(args[i])
+        i += 1
+    return out
+
+
+def _cwd_slugs(dirs: list[str] | None, ctx: _Ctx) -> frozenset[str] | None:
+    """The pooled slugs of the repos holding the working directories; None when any is
+    unknown (no repo, a config that cannot be read, a directory that is not tracked)."""
+    if dirs is None or ctx.config_touched:
+        return None
+    pooled: set[str] = set()
+    for d in dirs:
+        info = _repo_info(d, ctx)
+        if info is None or info.slugs is None:
+            return None
+        pooled |= info.slugs
+    return frozenset(pooled)
+
+
+def _gh_merge_targets(
+    args: list[str], gh_repo: str | None, dirs: list[str] | None, ctx: _Ctx
+) -> frozenset[str] | None:
+    """The repos a `gh pr merge` may target: -R/--repo, a PR URL, GH_REPO, else the cwd's."""
+    values: list[frozenset[str] | None] = []
+    for i, arg in enumerate(args):
+        flag = _opt_value(args, i, "-R", "--repo")
+        url = _PR_URL_RE.match(arg)
+        if flag is not None:
+            values.append(_repo_value_slugs(flag))
+        elif url:
+            values.append(_owner_repo_slugs(url.group(1), url.group(2)))
+    if gh_repo:
+        values.append(_repo_value_slugs(gh_repo))
+    if not values:
+        return _cwd_slugs(dirs, ctx)
+    if any(v is None for v in values):
+        return None
+    return frozenset().union(*(v for v in values if v is not None))
+
+
+def _check_gh_merge(
+    words: list[str], dirs: list[str] | None, session: dict[str, str], ctx: _Ctx
+) -> None:
+    """`gh pr merge` (every flag, --auto and --admin included) into a gated repo."""
+    if not ctx.merge_gated:
+        return
+    gi = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), None)
+    if gi is None or _gh_positionals(words[gi + 1 :], 2) != ["pr", "merge"]:
+        return
+    prefix = {m.group(1): m.group(2) for w in words[:gi] if (m := _ASSIGN_RE.match(w))}
+    gh_repo = _GitEnv(prefix, session, ctx.env).get("GH_REPO")
+    _hit_merge(ctx, "gh pr merge", _gh_merge_targets(words[gi + 1 :], gh_repo, dirs, ctx))
+
+
 # --- walk -------------------------------------------------------------------
 
 
@@ -1760,6 +2237,11 @@ def _hints_push(text: str) -> bool:
 def _hints_protected(text: str, ctx: _Ctx) -> bool:
     """`text` may run a protected git verb and the gate would refuse one."""
     return bool(ctx.commit_gated and _GIT_HINT_RE.search(text) and _PROTECTED_VERB_RE.search(text))
+
+
+def _hints_merge(text: str, ctx: _Ctx) -> bool:
+    """`text` may run a merge route and the gate would refuse one."""
+    return bool(ctx.merge_gated and _MERGE_HINT_RE.search(text))
 
 
 def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
@@ -1777,6 +2259,8 @@ def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
     if _API_REFS_RE.search(command) and _PROTECTED_REF_RE.search(command):
         ctx.any_push = ctx.any_push or "GitHub API ref write (unparsed)"
         ctx.hit(CATEGORY_PUSH, f"command {why} and may write a main/development ref")
+    if _hints_merge(command, ctx):
+        ctx.hit(CATEGORY_GATED_MERGE, f"command {why} and may merge a pull request{_MERGE_HINT}")
 
 
 def _roots(cp: CommandPaths, dirs: list[str] | None, ctx: _Ctx) -> list[str]:
@@ -1820,6 +2304,11 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
     elif cp.inline_code and any(_hints_push(c) for c in cp.inline_code):
         ctx.any_push = ctx.any_push or f"{cp.verb} inline code"
         ctx.hit(CATEGORY_PUSH, f"inline {cp.verb} code may run git push (target not known)")
+    elif cp.inline_code and any(_hints_merge(c, ctx) for c in cp.inline_code):
+        ctx.hit(
+            CATEGORY_GATED_MERGE,
+            f"inline {cp.verb} code may merge a pull request (target not known){_MERGE_HINT}",
+        )
     if cp.verb == "eval":
         texts.append(" ".join(cp.words))
     # `git submodule foreach 'cmd'` runs cmd; other git words (commit messages) do not
@@ -1830,7 +2319,7 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
         elif (
             runs_words
             and any(c.isspace() for c in w)
-            and (_hints_push(w) or _hints_protected(w, ctx))
+            and (_hints_push(w) or _hints_protected(w, ctx) or _hints_merge(w, ctx))
         ):
             texts.append(w)
     return list(dict.fromkeys(texts))
@@ -1922,11 +2411,14 @@ def _scan_command(
         words = [_clean(w) for w in raw_words]
         roots = _roots(cp, dirs, ctx)
         _check_write(cp0, shell_words, roots, dirs is None, ctx)  # as written (~, $HOME forms)
+        _check_protected_write(cp0, roots, ctx)
+        _check_protected_write(cp, roots, ctx)  # known variables substituted (redirects too)
         if raw_words != shell_words:
             _check_write(cp, raw_words, roots, dirs is None, ctx)  # known variables substituted
         _note_config_write(cp, ctx)
         _check_git(words, dirs, session, ctx)
         _check_gh(words, ctx)
+        _check_gh_merge(words, dirs, session, ctx)
         _check_api(words, roots, ctx)
         child_env = {**session, **_prefix_env(raw_words)}
         for text in _nested_texts(cp, raw_words, ctx):
@@ -1954,6 +2446,24 @@ def _hidden_scan(command: str, visible: str, ctx: _Ctx) -> None:
             "git commit/merge/rebase in a heredoc or other text that is not analysed; "
             + _COMMIT_HINT,
         )
+    if _hints_merge(command, ctx) and len(_MERGE_HINT_RE.findall(command)) > len(
+        _MERGE_HINT_RE.findall(visible.replace("\n", " "))
+    ):
+        ctx.hit(
+            CATEGORY_GATED_MERGE,
+            f"a merge route in a heredoc or other text that is not analysed{_MERGE_HINT}",
+        )
+
+
+# a category missing from this tuple is silently dropped; the first one found wins
+_VERDICT_ORDER = (
+    CATEGORY_WRITE,
+    CATEGORY_PUSH,
+    CATEGORY_PROTECTED_COMMIT,
+    CATEGORY_GATED_MERGE,
+    CATEGORY_GATED_REF,
+    CATEGORY_PROTECTED_WRITE,
+)
 
 
 def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None:
@@ -1961,9 +2471,15 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None
     ctx = _make_ctx(cwd, env, Path(state.gate_dir))
     if state.policy is not None:
         ctx.deny_repos = deny_repos(state.policy)
+        ctx.deny_globs = _deny_globs(state.policy)
+        ctx.deny_prefixes = _deny_prefixes(state.policy)
     ctx.policy_error = state.policy_error
+    try:
+        ctx.gated = gated_repos()
+    except GateStateError as exc:
+        ctx.gate_error = str(exc)
     _scan_command(command, [ctx.cwd], ctx, 0)
-    for category in (CATEGORY_WRITE, CATEGORY_PUSH, CATEGORY_PROTECTED_COMMIT):
+    for category in _VERDICT_ORDER:
         if category in ctx.findings:
             return GateVerdict(category, ctx.findings[category])
     if state.policy_error is not None and ctx.any_push:
