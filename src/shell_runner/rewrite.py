@@ -21,7 +21,7 @@ import shlex
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from . import offload, write_targets
+from . import executor, offload, write_targets
 from .catalog import Tier
 from .classifier import ClassificationResult
 
@@ -247,9 +247,11 @@ async def _git_c(command: str, cwd: str, agent_id: str, classify: Classify) -> S
         return None
     if not directory or directory.startswith("-") or _DIR_UNSAFE & set(directory):
         return None
-    target = os.path.realpath(os.path.join(cwd, directory))
-    if not os.path.isdir(target):
+    # The suggestion is re-issued with this cwd: it must pass the same cwd-roots check.
+    resolved, error = executor.resolve_cwd(os.path.join(cwd, directory))
+    if resolved is None or error is not None:
         return None
+    target = str(resolved)
     rewritten = f"git {match['rest'].strip()}"
     if not _clean_low(await classify(rewritten, target, agent_id), rewritten, target):
         return None
@@ -315,7 +317,10 @@ async def suggest(
     if not _eligible(command, cwd, cls, detach):
         return None
     for attempt in (_git_c, _split, _drop_stderr_dup):
-        found = await attempt(command, cwd, agent_id, classify)
+        try:
+            found = await attempt(command, cwd, agent_id, classify)
+        except offload.OffloadTimeout:  # includes OffloadOverloaded: fail closed to the prompt
+            return None
         if found is not None:
             return found
     return None

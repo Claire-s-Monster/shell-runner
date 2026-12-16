@@ -544,6 +544,14 @@ def _classify_token(
 
     # 8. Glob (contains *, ?, or unescaped [)
     if any(c in tok for c in "*?") or re.search(r"(?<!\\)\[", tok):
+        # A glob rooted in a credential or system tree keeps that placeholder, so no rule
+        # that accepts <glob> (ls, stat, du, find) can auto-run `ls ~/.ssh/*`.
+        root = re.split(r"[*?\[]", tok, maxsplit=1)[0]
+        if root.startswith(("/", "~", "$HOME")):
+            rooted = classify_path(root, cwd, env)
+            if rooted in ("<cred_path>", "<etc_path>", "<system_path>"):
+                state.record(rooted, tok)
+                return rooted
         return "<glob>"
 
     # 9. Path (starts with /, ./, ../, ~/, ~, ., .., or $HOME)

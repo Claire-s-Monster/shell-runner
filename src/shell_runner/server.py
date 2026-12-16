@@ -2162,9 +2162,12 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
     return await _execute_classified(req, cls, telemetry_writer, catalog_writer, t0)
 
 
-async def _suggestion_banned(suggestion: rewrite.Suggestion) -> bool:
-    """A suggested command that is itself denied-and-banned is never offered."""
-    for command in suggestion.all_commands():
+async def _suggestion_banned(original: str, suggestion: rewrite.Suggestion) -> bool:
+    """A rewrite is never offered when the original or a suggested command is deny-banned.
+
+    The original is rechecked here: a ban may have landed since the initial check.
+    """
+    for command in (original, *suggestion.all_commands()):
         if await asyncio.to_thread(db.get_deny_ban, command) is not None:
             return True
     return False
@@ -2189,6 +2192,7 @@ async def _rewrite_suggested_response(
         "command_tier": int(cls.command_tier),
         "final_tier": int(cls.tier),
         "decision": "rewrite_suggested",
+        **_rule_columns(cls.approval_rule),
         "matched_rule_pattern": cls.matched_rule.pattern if cls.matched_rule else None,
         "matched_rule_category": cls.matched_rule.category if cls.matched_rule else None,
         "exit_code": None,
@@ -2444,7 +2448,7 @@ async def _execute_classified(
     # T3/T4 — issue #219: a command with an equivalent form that needs no approval gets that
     # form suggested instead of a prompt (no banner entry, nothing executed).
     suggestion = await rewrite.suggest(req.command, req.cwd, req.agent_id, cls, detach=req.detach)
-    if suggestion is not None and not await _suggestion_banned(suggestion):
+    if suggestion is not None and not await _suggestion_banned(req.command, suggestion):
         return await _rewrite_suggested_response(req, cls, suggestion, telemetry_writer, t0)
 
     # T3/T4 — re-attach to an identical open prompt or create one (issue #119); the pin

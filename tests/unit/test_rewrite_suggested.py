@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from shell_runner import executor, rewrite
+from shell_runner import executor, offload, rewrite
 from shell_runner.catalog import Rule, Tier
 from shell_runner.classifier import PERMISSIVENESS, ClassificationResult, classify
 
@@ -368,3 +368,23 @@ async def test_candidate_is_classified_in_the_suggested_cwd(work: Path) -> None:
     cmd = "git -C sub status"
     await rewrite.suggest(cmd, str(work), AGENT, _cls(cmd, work), classify=spy)
     assert seen == [("git status", os.path.realpath(work / "sub"))]
+
+
+async def test_git_c_outside_cwd_roots_is_not_suggested(work: Path) -> None:
+    outside = Path("/usr")
+    cmd = f"git -C {outside} status"
+    assert await _suggest(cmd, work) is None
+
+
+async def test_classifier_timeout_falls_back_to_prompt(work: Path) -> None:
+    async def slow(command: str, cwd: str, agent_id: str) -> ClassificationResult:
+        raise offload.OffloadTimeout
+
+    cmd = "git -C sub status"
+    assert await rewrite.suggest(cmd, str(work), AGENT, _cls(cmd, work), classify=slow) is None
+
+
+@pytest.mark.parametrize("command", ["ls ~/.ssh/*", "du ~/.ssh/*", "stat ~/.aws/cred*"])
+def test_credential_rooted_glob_stays_prompting(work: Path, command: str) -> None:
+    home = {"HOME": str(work.parent / "home")}
+    assert classify(command, str(work), AGENT, env=home).tier not in (T1, T2)
