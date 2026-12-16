@@ -177,9 +177,14 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "approve_template_global",
                         "approve_verb",
                         "approve_script",
+                        "routine",
                         "deny",
                     ],
                     "description": (
+                        "routine (issue #219) is the human's 'Should be routine': the server "
+                        "looks for the nearest form of the command that runs without approval; "
+                        "found = the prompt resolves as rewrite_suggested (nothing runs, no "
+                        "rule), none = approve once and log a rule candidate. "
                         "approve_verb promotes the command's VERB for the current cwd "
                         "subtree + agent to the given tier (poll-free auto-exec for later "
                         "variants of that verb in that directory). approve_script (issue "
@@ -261,7 +266,15 @@ TOOLS: dict[str, dict[str, Any]] = {
             "cwd_prefix, reason, cause (the decision, or 'replaced'), rule_prompt_id (the prompt "
             "that created the rule); there agent_id/agent_id_prefix match the approver or the "
             "rule's agent, prompt_id/rule_kind/cause filter (ignored with a note in other "
-            "modes), and decision/flagged_only are ignored with a note. Other filters are "
+            "modes), and decision/flagged_only are ignored with a note. "
+            "mode='routine_candidates' (issue #219) aggregates the human 'Should be routine' "
+            "decisions per normalized template, busiest first, in `summary`: template, count, "
+            "distinct_agents, agents, first_ts, last_ts, match_count, no_match_count, "
+            "top_suggestion (the most common suggested form), example_raw_cmd, and for a "
+            "template with 3 or more no-match hits proposed_rule (a catalog-style regex "
+            "sketch for a reviewed PR; read-only, nothing is applied). agent_id, "
+            "agent_id_prefix, since, until and limit apply; other filters are ignored with a "
+            "note. Other filters are "
             "optional and combine with AND. since/until take ISO-8601 or a "
             "relative age ('30m', '24h', '7d', '2w'). decision is an exact match, e.g. "
             "executed|denied|prompt_required|rewrite_suggested|running|observed_externally. "
@@ -312,7 +325,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["rows", "summary", "revocations", "decisions"],
+                    "enum": ["rows", "summary", "revocations", "decisions", "routine_candidates"],
                     "default": "rows",
                 },
                 "prompt_id": {
@@ -332,6 +345,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                         "approve_template_global",
                         "approve_verb",
                         "approve_script",
+                        "routine",
                         None,
                     ],
                     "description": "mode=decisions only: decision actually applied",

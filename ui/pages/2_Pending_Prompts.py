@@ -13,6 +13,7 @@ from ui.data import (
     get_similar_approvals,
     parse_decision_path,
     reuse_block_reason,
+    routine_eligible,
     script_pinned,
 )
 from ui.refinement import (
@@ -173,7 +174,7 @@ for p in prompts:
             if blocked:
                 st.caption(f"Template/global approval unavailable: {blocked}")
             pinned = script_pinned(p)
-            b1, b2, b3, b4, b5 = st.columns(5)
+            b1, b2, b3, b4, b5, b6 = st.columns(6)
             if b1.button("Approve once", key=f"once_{pid}", type="primary"):
                 _act(pid, "approve_once", reason)
             if not blocked:
@@ -191,5 +192,11 @@ for p in prompts:
                 help="Bound to the script's realpath and sha256",
             ):
                 _act(pid, "approve_script", reason)
+            if routine_eligible(p) and b6.button(
+                "Routine",
+                key=f"routine_{pid}",
+                help="Ask the agent to use the standard form, or log as a rule candidate",
+            ):
+                _act(pid, "routine", reason)
             if b5.button("Deny", key=f"deny_{pid}"):
                 _act(pid, "deny", reason)

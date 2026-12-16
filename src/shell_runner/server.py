@@ -55,6 +55,7 @@ from . import (
     peer_auth,
     restart,
     rewrite,
+    routine,
     script_pin,
     script_store,
 )
@@ -135,6 +136,7 @@ from .persistence import (
     PromotionRule,
     PromptChangedError,
     PromptClosedError,
+    RoutineOutcome,
     RuleMatch,
     ScriptApprovalRule,
     TelemetryWriter,
@@ -2179,9 +2181,14 @@ async def _rewrite_suggested_response(
     suggestion: rewrite.Suggestion,
     telemetry_writer: TelemetryWriter | None,
     t0: float,
+    routine_prompt_id: str | None = None,
 ) -> ExecuteResponse:
-    """Answer `rewrite_suggested` (issue #219): audit row only, no prompt, no execution."""
+    """Answer `rewrite_suggested` (issue #219): audit row only, no prompt, no execution.
+
+    routine_prompt_id: the prompt a human resolved as "routine" that this answers (phase 2).
+    """
     duration_ms = int((time.monotonic() - t0) * 1000)
+    path_tail = [f"routine_decision: prompt {routine_prompt_id}"] if routine_prompt_id else []
     telemetry_id = str(uuid.uuid4())
     row: dict[str, Any] = {
         "call_id": telemetry_id,
@@ -2199,7 +2206,7 @@ async def _rewrite_suggested_response(
         "stdout_bytes": 0,
         "stderr_bytes": 0,
         "duration_ms": duration_ms,
-        "decision_path": [*cls.decision_path, *suggestion.path_steps()],
+        "decision_path": [*cls.decision_path, *suggestion.path_steps(), *path_tail],
         "normalizer_warnings": list(cls.normalizer_warnings),
         "protected_path_match": cls.protected_path_json,
         "flagged": int(cls.flagged),
@@ -2219,12 +2226,40 @@ async def _rewrite_suggested_response(
         stderr_full_path=None,
         duration_ms=duration_ms,
         telemetry_id=telemetry_id,
-        suggested_command=suggestion.command,
-        suggested_cwd=suggestion.cwd,
-        suggested_commands=list(suggestion.commands) or None,
-        rewrite_reason=suggestion.reason,
-        next_steps=suggestion.next_steps(),
+        **_suggestion_fields(suggestion),
     )
+
+
+def _suggestion_fields(suggestion: rewrite.Suggestion) -> dict[str, Any]:
+    """The ExecuteResponse fields that carry a rewrite suggestion."""
+    return {
+        "suggested_command": suggestion.command,
+        "suggested_cwd": suggestion.cwd,
+        "suggested_commands": list(suggestion.commands) or None,
+        "rewrite_reason": suggestion.reason,
+        "next_steps": suggestion.next_steps(),
+    }
+
+
+async def _routine_suggestion_for(req: ExecuteRequest) -> tuple[str, rewrite.Suggestion] | None:
+    """The suggestion a human's "Should be routine" decision stored for exactly this call.
+
+    A re-issued identical shell_execute (the approval_wait_s re-attach path) lands here
+    before it could open a fresh prompt: the prompt it was waiting on was resolved as
+    decision "routine" with the suggestion stored on its row (issue #219 phase 2).
+    A suggestion that is deny-banned now is not served (the normal prompt path follows).
+    """
+    row = await asyncio.to_thread(
+        db.find_routine_suggestion,
+        raw_cmd=req.command,
+        cwd=req.cwd,
+        agent_id=req.agent_id,
+        detach=req.detach,
+    )
+    suggestion = rewrite.Suggestion.from_json(row["routine_suggestion"]) if row else None
+    if row is None or suggestion is None or await _suggestion_banned(req.command, suggestion):
+        return None
+    return row["id"], suggestion
 
 
 async def _execute_classified(
@@ -2444,6 +2479,14 @@ async def _execute_classified(
     if isinstance(applied, ExecuteResponse):
         return applied
     cls = applied
+
+    # T3/T4 — issue #219 phase 2: a human resolved this call's prompt as "Should be routine"
+    # and a form was found: answer with that suggestion (no new prompt, nothing executed).
+    stored = await _routine_suggestion_for(req)
+    if stored is not None:
+        return await _rewrite_suggested_response(
+            req, cls, stored[1], telemetry_writer, t0, routine_prompt_id=stored[0]
+        )
 
     # T3/T4 — issue #219: a command with an equivalent form that needs no approval gets that
     # form suggested instead of a prompt (no banner entry, nothing executed).
@@ -2731,8 +2774,94 @@ def _validate_promotion_tier(promote_to_tier: int | None, original_tier: int) ->
 MAX_PENDING_PINS = 32  # pins (and changed/added/removed paths) carried per /pending row
 
 
+_ROUTINE_REFUSED = "routine refused: "
+_ROUTINE_CACHE_MAX = 512
+# prompt id -> whether the command passes routine.eligible. A prompt's command never changes,
+# so /pending (polled by the banner) classifies each prompt once; bans are rechecked per call.
+_routine_eligible_cache: dict[str, bool] = {}
+
+
+async def _routine_eligible(row: dict) -> bool:
+    """Whether "Should be routine" may be offered for pending-prompt `row` (issue #219).
+
+    A live, attached prompt whose command is not deny-banned and passes routine.eligible.
+    Fails closed (False) when classification times out.
+    """
+    if row.get("approve_decision") is not None or row.get("consumed_at") is not None:
+        return False
+    if (row.get("expires_at") or "") < _now_iso():
+        return False
+    if row.get("detach") or await asyncio.to_thread(db.get_deny_ban, row["raw_cmd"]) is not None:
+        return False
+    cached = _routine_eligible_cache.get(row["id"])
+    if cached is None:
+        try:
+            cls = await offload.classify_async(row["raw_cmd"], row["cwd"], row["agent_id"])
+            cached = await offload.run_bounded(
+                routine.eligible, row["raw_cmd"], row["cwd"], cls, False
+            )
+        except offload.OffloadTimeout:
+            return False
+        if len(_routine_eligible_cache) >= _ROUTINE_CACHE_MAX:
+            _routine_eligible_cache.pop(next(iter(_routine_eligible_cache)))
+        _routine_eligible_cache[row["id"]] = cached
+    return cached
+
+
+async def _routine_scope(cls: ClassificationResult, cwd: str, agent_id: str) -> routine.RuleScope:
+    """The approval rules of `agent_id` at `cwd`, for the rule-proximity stage of the search."""
+    templates = await asyncio.to_thread(db.active_template_texts, agent_id)
+    verb = cls.segments[0].segment.verb if cls.segments else ""
+    verb_rule = bool(verb) and (
+        (await asyncio.to_thread(db.match_verb_approval, verb, cwd, agent_id)).tier is not None
+    )
+
+    async def with_rules(command: str, where: str, agent: str) -> ClassificationResult:
+        base = await offload.classify_async(command, where, agent)
+        return await offload.run_bounded(
+            _apply_template_approval, base, agent, where, False, command
+        )
+
+    return routine.RuleScope(tuple(templates), verb_rule, with_rules)
+
+
+async def _routine_outcome(prompt: dict) -> RoutineOutcome:
+    """Search for the routine form of the live prompt a human clicked "Routine" on.
+
+    409 (detail starting "routine refused:") unless the prompt is eligible; the prompt then
+    stays pending. No form found, a banned suggestion or an exhausted search budget is the
+    no-match outcome (the prompt is approved once). Issue #219 phase 2.
+    """
+    command, cwd, agent = prompt["raw_cmd"], prompt["cwd"], prompt["agent_id"]
+    refusal = HTTPException(
+        status_code=409,
+        detail=(
+            f"{_ROUTINE_REFUSED}this prompt cannot be resolved as routine (already decided, "
+            "banned, detached, or a command that is denied, agent-gated, writes or touches "
+            "a protected path, alters the environment or is flagged); approve once or deny"
+        ),
+    )
+    if (
+        prompt["approve_decision"] is not None
+        or prompt["consumed_at"] is not None
+        or prompt["detach"]
+        or await asyncio.to_thread(db.get_deny_ban, command) is not None
+    ):
+        raise refusal
+    cls = await offload.classify_async(command, cwd, agent)  # fresh: rules may have changed
+    if not await offload.run_bounded(routine.eligible, command, cwd, cls, False):
+        raise refusal
+    scope = await _routine_scope(cls, cwd, agent)
+    suggestion = await routine.find(command, cwd, agent, cls, scope=scope)
+    if suggestion is None or await _suggestion_banned(command, suggestion):
+        return RoutineOutcome(matched=False)
+    return RoutineOutcome(True, suggestion.canonical(), suggestion.to_json())
+
+
 def _prompt_detail(
-    row: dict, script_rules: dict[str, list[dict] | None] | None = None
+    row: dict,
+    script_rules: dict[str, list[dict] | None] | None = None,
+    routine_eligible: bool = False,
 ) -> PendingPromptDetail:
     """Build a PendingPromptDetail from a pending_prompts row dict, so an
     approver can see what they are deciding on before and after approving
@@ -2778,6 +2907,7 @@ def _prompt_detail(
         script_pins=pins,
         script_pins_omitted=max(0, total_pins - MAX_PENDING_PINS),
         script_change=_script_change(all_pins, script_rules.get(template), row.get("created_at")),
+        routine_eligible=routine_eligible,
     )
 
 
@@ -2930,7 +3060,7 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
     # approve_once (and deny) never depends on pinnability (issue #177): the one run it
     # allows simply carries no content binding.
     if (
-        req.decision not in ("deny", "approve_once")
+        req.decision not in ("deny", "approve_once", "routine")
         and prompt_for_guard is not None
         and prompt_for_guard.get("script_sha256") == script_pin.UNPINNABLE
     ):
@@ -2943,6 +3073,16 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
         and (blocked := reuse_block_reason(prompt_for_guard["normalized_template"]))
     ):
         raise HTTPException(status_code=409, detail=f"{req.decision} refused: {blocked}")
+
+    # issue #219 phase 2: "Should be routine" searches for an auto-running form of the prompt's
+    # command (409 when the prompt is not eligible). A match resolves the prompt without a
+    # token; no match is approve_once. Neither creates a rule.
+    routine_outcome = (
+        await _routine_outcome(prompt_for_guard)
+        if req.decision == "routine" and prompt_for_guard is not None
+        else None
+    )
+    routine_matched = routine_outcome is not None and routine_outcome.matched
 
     # issue #153: approve_script is validated up front and never downgraded.
     script_rule = (
@@ -3059,6 +3199,8 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
     # (deny) -- issue #94. The approver is the authenticated human surface (#183).
     # A downgrade stores the decision that was actually granted (issue #96).
     effective_decision = "approve_once" if guarded_note is not None else req.decision
+    if routine_outcome is not None and not routine_matched:
+        effective_decision = "approve_once"  # no form found: the command runs once
     try:
         try:
             outcome = await asyncio.to_thread(
@@ -3070,6 +3212,7 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
                 reason=req.reason,
                 requested_decision=req.decision,
                 script_rule=script_rule,
+                routine=routine_outcome,
             )
         except Exception:
             if script_rule is not None:  # the copy written for the refused rule is now orphaned
@@ -3094,7 +3237,11 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
     if outcome.revoked_rules > 0:  # a deny / re-decision may have revoked a script rule
         await asyncio.to_thread(_gc_script_store)
     token = outcome.token
-    if token is None and req.decision != "deny":
+    if (
+        token is None
+        and req.decision != "deny"
+        and not (routine_matched and outcome.prompt_updated)
+    ):
         if script_rule is not None:
             await asyncio.to_thread(_gc_script_store)
         raise HTTPException(status_code=404, detail=f"prompt {req.prompt_id} not found")
@@ -3119,6 +3266,10 @@ async def approve_route(request: Request, req: ApproveRequest) -> ApproveRespons
         approved=detail,
         scope_warning=guarded_note or (detail.scope_warning if detail is not None else None),
         script_approval_id=outcome.script_approval_id,
+        routine_outcome=(
+            None if routine_outcome is None else "match" if routine_matched else "no_match"
+        ),
+        routine_canonical=routine_outcome.canonical if routine_outcome else None,
     )
 
 
@@ -3135,11 +3286,16 @@ async def get_pending_route(body: GetPendingRequest) -> GetPendingResponse:
         if row is None:
             raise HTTPException(status_code=404, detail=f"prompt {body.prompt_id} not found")
         rules = await asyncio.to_thread(_load_script_rules, [row])
-        return GetPendingResponse(prompts=[_prompt_detail(row, rules)])
+        return GetPendingResponse(
+            prompts=[_prompt_detail(row, rules, await _routine_eligible(row))]
+        )
     rows, total, total_t4 = db.list_pending_with_totals(include_resolved=body.include_resolved)
     rules = await asyncio.to_thread(_load_script_rules, rows)
+    eligible = [await _routine_eligible(r) for r in rows]
     return GetPendingResponse(
-        prompts=[_prompt_detail(r, rules) for r in rows], total=total, total_t4=total_t4
+        prompts=[_prompt_detail(r, rules, ok) for r, ok in zip(rows, eligible, strict=True)],
+        total=total,
+        total_t4=total_t4,
     )
 
 
@@ -3579,16 +3735,21 @@ def _wait_error(
     )
 
 
-def _prompt_wait_state(row: dict) -> Literal["approved", "denied", "expired", "waiting", "error"]:
+def _prompt_wait_state(
+    row: dict,
+) -> Literal["approved", "denied", "expired", "waiting", "error", "rewrite_suggested"]:
     """Where a pending prompt stands for its requester. A spent token is "error"
     (nothing left to hand out); a denial wins over expiry; expiry gates the
-    token, so an approved-but-expired prompt reports "expired", not "approved"."""
+    token, so an approved-but-expired prompt reports "expired", not "approved".
+    A prompt a human resolved as "routine" reports "rewrite_suggested" (issue #219)."""
     if row["approve_decision"] == "deny":
         return "denied"
     if row["consumed_at"] is not None:
         return "error"
     if row["expires_at"] < _now_iso():
         return "expired"
+    if row["approve_decision"] == "routine":
+        return "rewrite_suggested"
     if row["approve_decision"] is not None and row["approve_token"]:
         return "approved"
     return "waiting"
@@ -3627,6 +3788,7 @@ _EXECUTE_PROMPT_STATES: dict[str, ExecutePromptState] = {
     "expired": "expired",
     "waiting": "waiting",
     "error": "consumed",
+    "rewrite_suggested": "rewrite_suggested",
 }
 
 
@@ -3662,6 +3824,10 @@ _WAIT_NEXT_STEPS: dict[ExecutePromptState, str] = {
         "approval_wait_s=15 to keep waiting; it re-attaches to prompt {id}. Keep re-issuing "
         "it until state is 'approved' (then re-issue once more to run it), 'denied' or "
         "'expired'; stop on 'denied'; on 'expired' re-issue to open a fresh prompt. " + _SILENT_WAIT
+    ),
+    "rewrite_suggested": (
+        "Prompt {id} was resolved by a human as 'should be routine': nothing runs for it. "
+        "Re-issue the identical shell_execute call to get the form to use instead."
     ),
 }
 _DENIED_NO_BAN_STEPS = (
@@ -3737,6 +3903,15 @@ async def _wait_on_prompt(
         # (it may have been revoked since the deny). A failed lookup takes the same
         # read-error fallback as the wait itself.
         active_ban = await asyncio.to_thread(db.get_deny_ban, prompt.raw_cmd)
+        # issue #219 phase 2: a human resolved the prompt as "routine": answer with the stored
+        # suggestion, exactly as the re-issued call would (unless it is banned or unreadable)
+        routine_form = (
+            rewrite.Suggestion.from_json(row.get("routine_suggestion") if row else None)
+            if state == "rewrite_suggested" and active_ban is None
+            else None
+        )
+        if routine_form is not None and await _suggestion_banned(prompt.raw_cmd, routine_form):
+            routine_form = None
     except Exception:  # not BaseException: cancellation still propagates
         logger.warning(
             "approval wait on prompt %s failed; returning unwaited", prompt.id, exc_info=True
@@ -3753,6 +3928,14 @@ async def _wait_on_prompt(
             }
         )
         return resp.model_copy(update={"prompt": busy_prompt})
+    if routine_form is not None:
+        return resp.model_copy(
+            update={
+                "decision": "rewrite_suggested",
+                "prompt": None,
+                **_suggestion_fields(routine_form),
+            }
+        )
     next_steps = _WAIT_NEXT_STEPS[state].format(id=prompt.id)
     busy_update: dict[str, Any] = {}
     if retry_after is not None:
@@ -3833,12 +4016,18 @@ async def _wait_for_prompt(
         return _wait_error(
             None, f"prompt {prompt_id} was already consumed", started, prompt_id=prompt_id
         )
+    extra = _busy_fields(retry_after, state == "waiting")
+    if state == "rewrite_suggested":  # issue #219 phase 2: nothing to run, only a form to use
+        form = rewrite.Suggestion.from_json(row.get("routine_suggestion"))
+        extra["next_steps"] = (
+            form.next_steps() if form else _WAIT_NEXT_STEPS[state].format(id=prompt_id)
+        )
     return ShellWaitResponse(
         prompt_id=prompt_id,
         state=state,
         approve_token=row["approve_token"] if state == "approved" else None,
         elapsed_s=time.monotonic() - started,
-        **_busy_fields(retry_after, state == "waiting"),
+        **extra,
     )
 
 

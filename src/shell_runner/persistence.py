@@ -128,6 +128,21 @@ def _merge_pins(old: str | None, new: str | None) -> str | None:
 
 
 @dataclass(frozen=True)
+class RoutineOutcome:
+    """What a human "Should be routine" decision found (issue #219, phase 2).
+
+    matched: an auto-running form exists; the prompt is resolved as decision "routine" and
+    ``suggestion_json`` (the stored rewrite.Suggestion) is what a re-issued call is answered
+    with. Not matched: the prompt is approved once and only a candidate row is recorded.
+    ``canonical`` is the suggested command text (None without a match).
+    """
+
+    matched: bool
+    canonical: str | None = None
+    suggestion_json: str | None = None
+
+
+@dataclass(frozen=True)
 class RevocationContext:
     """Who/why for rule_revocations rows written during a decision (issue #100)."""
 
@@ -423,6 +438,26 @@ CREATE TABLE IF NOT EXISTS deny_bans (
     denied_at TEXT NOT NULL,
     denied_by TEXT
 );
+
+-- issue #219 (phase 2): one row per human "Should be routine" decision. outcome 'match': an
+-- auto-running form was found and suggested (suggestion = that command); 'no_match': the
+-- command was approved once and its template is a rule candidate. Never purged by retention.
+-- shell_audit(mode='routine_candidates') aggregates it; nothing here changes a rule.
+CREATE TABLE IF NOT EXISTS routine_candidates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    prompt_id TEXT,
+    agent_id TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    raw_cmd TEXT NOT NULL,
+    normalized_template TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('match','no_match')),
+    suggestion TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_routine_candidates_template
+    ON routine_candidates(normalized_template);
+CREATE INDEX IF NOT EXISTS idx_routine_candidates_ts ON routine_candidates(ts);
 """
 
 # Informational schema marker stored in PRAGMA user_version; nothing gates on it.
@@ -459,6 +494,9 @@ ApprovalDecision = Literal[
     "approve_template_global",
     "approve_verb",
     "approve_script",
+    # issue #219 phase 2: not an approval. The prompt resolves with a stored suggestion (the
+    # agent is told to re-issue an auto-running form) or, with no form found, as approve_once.
+    "routine",
 ]
 _VALID_DECISIONS = frozenset(get_args(ApprovalDecision))
 # Decisions that let the prompt's own command run once (token, or a token-less re-submit).
@@ -518,6 +556,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("pending_prompts", "untrusted_path_dirs", "TEXT"),
     # #183: sha256 of the per-prompt capability only the creating shell_execute call receives
     ("pending_prompts", "wait_secret_sha", "TEXT"),
+    # issue #219 phase 2: JSON of the rewrite.Suggestion a decision "routine" resolved with
+    ("pending_prompts", "routine_suggestion", "TEXT"),
 )
 
 JOB_KINDS = frozenset({"process", "monitor", "unit"})
@@ -601,6 +641,51 @@ def command_key(command: str) -> str:
 
 
 MAX_AUDIT_LIMIT = 1000
+
+# issue #219 phase 2: routine_candidates audit. A template with this many no-match hits
+# gets a proposed_rule sketch; at most MAX_ROUTINE_ROWS (newest) rows are aggregated.
+ROUTINE_PROPOSE_AFTER = 3
+MAX_ROUTINE_ROWS = 20_000
+_PLACEHOLDER_TOKEN_RE = re.compile(r"^<[a-z_]+>$")
+
+
+def routine_rule_sketch(template: str) -> str:
+    """A catalog-style regex (`^\\s*verb\\s+arg...\\s*$`) built from a normalized template.
+
+    Literal tokens are escaped; a placeholder token (`<cwd_path>`, `<glob>`, ...) becomes
+    `\\S+`. A sketch for a reviewed PR to tighten, not a rule that is ever applied.
+    """
+    parts = [
+        r"\S+" if _PLACEHOLDER_TOKEN_RE.match(tok) else re.escape(tok) for tok in template.split()
+    ]
+    return r"^\s*" + r"\s+".join(parts) + r"\s*$"
+
+
+def _routine_entry(template: str, rows: list[sqlite3.Row]) -> dict[str, Any]:
+    """One aggregated template of routine_candidates (rows are oldest first)."""
+    matched = [r for r in rows if r["outcome"] == "match"]
+    no_match = len(rows) - len(matched)
+    counts: dict[str, int] = {}
+    for r in matched:
+        counts[r["suggestion"]] = counts.get(r["suggestion"], 0) + 1
+    top = min(counts, key=lambda s: (-counts[s], s)) if counts else None
+    agents = sorted({r["agent_id"] for r in rows})
+    return {
+        "template": template,
+        "count": len(rows),
+        "distinct_agents": len(agents),
+        "agents": agents[:20],
+        "first_ts": rows[0]["ts"],
+        "last_ts": rows[-1]["ts"],
+        "match_count": len(matched),
+        "no_match_count": no_match,
+        "top_suggestion": top,
+        "example_raw_cmd": rows[-1]["raw_cmd"],
+        "proposed_rule": routine_rule_sketch(template)
+        if no_match >= ROUTINE_PROPOSE_AFTER
+        else None,
+    }
+
 
 # Optional shell_calls filters, keyed by request flag: flag -> (column, SQL
 # condition). A filter is applied only if the column exists in the database
@@ -1346,8 +1431,15 @@ class Persistence:
         reason: str | None = None,
         requested_decision: str | None = None,
         script_rule: ScriptApprovalRule | None = None,
+        routine: RoutineOutcome | None = None,
     ) -> PromptDecision:
         """Atomically record a decision and apply its rule side effects (issue #94).
+
+        Issue #219 phase 2: ``routine`` carries a "Should be routine" outcome and appends a
+        routine_candidates row in the decision's transaction. A match is decision "routine":
+        no token, no one-run grant, the suggestion stored on the prompt and its expiry
+        refreshed so the waiting agent can still be answered. No match is decision
+        "approve_once" (requested_decision "routine"), with no stored suggestion.
 
         Issue #96: a non-deny decision on a consumed or expired prompt raises
         PromptClosedError before any write. A deny on a closed prompt only
@@ -1387,9 +1479,15 @@ class Persistence:
         self._validate_rule_for_decision(decision, rule)
         if (decision == "approve_script") != (script_rule is not None):
             raise ValueError("approve_script needs a script_rule, and only it may carry one")
-        is_approved = decision != "deny"
-        token = str(uuid.uuid4()) if is_approved else None
-        ctx = RevocationContext(prompt_id, decision, approver_agent_id, reason)
+        self._validate_routine(decision, routine)
+        token = None if decision in ("deny", "routine") else str(uuid.uuid4())
+        # a routine decision revokes nothing it did not create: recorded as a re-decision
+        ctx = RevocationContext(
+            prompt_id,
+            "approve_once" if decision == "routine" else decision,
+            approver_agent_id,
+            reason,
+        )
         history = _DecisionHistory(
             prompt_id, approver_agent_id, reason, requested_decision or decision, decision
         )
@@ -1400,7 +1498,7 @@ class Persistence:
             now = now_dt.isoformat()
             row = conn.execute(
                 "SELECT id, approve_decision, consumed_at, expires_at, created_at, script_paths, "
-                "normalized_template, raw_cmd, cwd FROM pending_prompts WHERE id = ?",
+                "normalized_template, raw_cmd, cwd, agent_id FROM pending_prompts WHERE id = ?",
                 (prompt_id,),
             ).fetchone()
             if row is not None and decision == "deny":
@@ -1479,7 +1577,9 @@ class Persistence:
                 # TTL: production never passes ttl_seconds and the original expiry
                 # is not stored.
                 new_expires_at = row["expires_at"]
-                if row["approve_decision"] in _ONE_RUN_DECISIONS:
+                if decision == "routine":  # the waiting agent must still be answerable
+                    new_expires_at = (now_dt + timedelta(seconds=DEFAULT_PROMPT_TTL_S)).isoformat()
+                elif row["approve_decision"] in _ONE_RUN_DECISIONS:
                     original = (
                         datetime.fromisoformat(row["created_at"])
                         + timedelta(seconds=DEFAULT_PROMPT_TTL_S)
@@ -1498,6 +1598,8 @@ class Persistence:
                     (token, decision, now, new_expires_at, approver_agent_id, prompt_id),
                 )
             revoked = self._revoke_rules_for_prompt(conn, ctx)
+            if routine is not None:
+                self._record_routine(conn, row, routine, now)
             # issue #98: the rule binds to the runner manifests the approver saw (the
             # prompt's own pin: a promotable runner command only has manifest refs).
             rule_id = (
@@ -1633,6 +1735,74 @@ class Persistence:
         kind, is_global = expected
         if rule.kind != kind or (kind == "template" and (rule.agent_id is None) != is_global):
             raise ValueError(f"rule kind {rule.kind!r} does not match decision {decision!r}")
+
+    @staticmethod
+    def _validate_routine(decision: str, routine: RoutineOutcome | None) -> None:
+        """A match is exactly decision "routine"; no match is approve_once; nothing else."""
+        if decision == "routine":
+            if routine is None or not routine.matched or not routine.suggestion_json:
+                raise ValueError("decision 'routine' needs a matched RoutineOutcome")
+        elif routine is not None and (routine.matched or decision != "approve_once"):
+            raise ValueError("an unmatched RoutineOutcome goes with approve_once only")
+
+    @staticmethod
+    def _record_routine(
+        conn: sqlite3.Connection, row: sqlite3.Row, routine: RoutineOutcome, now: str
+    ) -> None:
+        """Store a match's suggestion on the prompt and append the routine_candidates row,
+        on the caller's open write transaction (issue #219 phase 2)."""
+        conn.execute(
+            "UPDATE pending_prompts SET routine_suggestion = ? WHERE id = ?",
+            (routine.suggestion_json if routine.matched else None, row["id"]),
+        )
+        conn.execute(
+            "INSERT INTO routine_candidates (ts, prompt_id, agent_id, cwd, raw_cmd, "
+            "normalized_template, outcome, suggestion) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                now,
+                row["id"],
+                row["agent_id"],
+                row["cwd"],
+                row["raw_cmd"],
+                row["normalized_template"],
+                "match" if routine.matched else "no_match",
+                routine.canonical if routine.matched else None,
+            ),
+        )
+
+    def find_routine_suggestion(
+        self, *, raw_cmd: str, cwd: str, agent_id: str, detach: bool = False
+    ) -> dict | None:
+        """The prompt a human resolved as "routine" for exactly this call, if still live.
+
+        This is how a re-issued identical shell_execute finds its suggestion (issue #219
+        phase 2): newest decision "routine" prompt for (raw_cmd, cwd, agent_id, detach) that
+        has not expired. It is not consumed: the agent may poll more than once.
+        Returns {"id", "routine_suggestion"} or None.
+        """
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, routine_suggestion FROM pending_prompts "
+                "WHERE raw_cmd = ? AND cwd = ? AND agent_id = ? AND detach = ? "
+                "AND approve_decision = 'routine' AND routine_suggestion IS NOT NULL "
+                "AND consumed_at IS NULL AND expires_at >= ? "
+                "ORDER BY approved_at DESC, rowid DESC LIMIT 1",
+                (raw_cmd, cwd, agent_id, int(detach), _now_utc()),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def active_template_texts(self, agent_id: str, limit: int = 2000) -> list[str]:
+        """Templates of the template rules that apply to ``agent_id`` (its own and global).
+
+        Sentinel templates are never matched by a rule, so they are left out here too.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT template FROM template_approvals "
+                "WHERE agent_id IS NULL OR agent_id = ? LIMIT ?",
+                (agent_id, limit),
+            ).fetchall()
+        return [r["template"] for r in rows if not template_has_sentinel(r["template"])]
 
     @staticmethod
     def _record_revocation(
@@ -2185,7 +2355,7 @@ class Persistence:
                        command_tier, matched_rule_category, expires_at,
                        approve_token, approve_decision, approved_at, consumed_at,
                        created_at, detach, script_sha256, script_approval_sha256,
-                       untrusted_path_dirs, script_paths
+                       untrusted_path_dirs, script_paths, routine_suggestion
                 FROM pending_prompts WHERE id = ?
                 """,
                 (prompt_id,),
@@ -3158,6 +3328,30 @@ class Persistence:
             result["mode"] = mode
             result["notes"] = notes
             return result
+        if mode == "routine_candidates":
+            for name, supplied in (
+                ("prompt_id", prompt_id is not None),
+                ("decision", decision is not None),
+                ("flagged_only", flagged_only),
+                ("approval_rule_kind", approval_rule_kind is not None),
+                ("approval_rule_outcome", approval_rule_outcome is not None),
+                ("rule_kind", rule_kind is not None),
+                ("cause", cause is not None),
+            ):
+                if supplied:
+                    notes.append(f"{name} ignored: it does not apply to mode='routine_candidates'.")
+            with self._conn() as conn:
+                result = self._audit_routine_candidates(
+                    conn,
+                    agent_id=agent_id,
+                    agent_id_prefix=agent_id_prefix,
+                    since=since,
+                    until=until,
+                    limit=limit,
+                )
+            result["mode"] = mode
+            result["notes"] = notes
+            return result
         if prompt_id is not None:
             notes.append(
                 "prompt_id ignored: it applies only to mode='revocations' and mode='decisions'."
@@ -3294,6 +3488,41 @@ class Persistence:
         ).fetchall()
         rows = [dict(r) for r in fetched[:limit]]
         return {"rows": rows, "count": len(rows), "truncated": len(fetched) > limit}
+
+    @staticmethod
+    def _audit_routine_candidates(
+        conn: sqlite3.Connection,
+        *,
+        agent_id: str | None,
+        agent_id_prefix: str | None,
+        since: str | None,
+        until: str | None,
+        limit: int,
+    ) -> dict[str, Any]:
+        """routine_candidates aggregated per normalized template (issue #219 phase 2).
+
+        Busiest template first (then template text). Read-only: `proposed_rule` is a sketch
+        for a reviewed PR, never applied. At most MAX_ROUTINE_ROWS rows are read (newest).
+        """
+        fetched = conn.execute(
+            "SELECT ts, agent_id, raw_cmd, normalized_template, outcome, suggestion "
+            "FROM routine_candidates "
+            "WHERE (?1 IS NULL OR agent_id = ?1) "
+            "AND (?2 IS NULL OR substr(agent_id, 1, length(?2)) = ?2) "
+            "AND (?3 IS NULL OR ts >= ?3) AND (?4 IS NULL OR ts <= ?4) "
+            "ORDER BY id DESC LIMIT ?5",
+            (agent_id, agent_id_prefix or None, since, until, MAX_ROUTINE_ROWS),
+        ).fetchall()
+        groups: dict[str, list[sqlite3.Row]] = {}
+        for r in reversed(fetched):  # oldest first, so the last row is the newest
+            groups.setdefault(r["normalized_template"], []).append(r)
+        entries = [_routine_entry(template, rows) for template, rows in groups.items()]
+        entries.sort(key=lambda e: (-e["count"], e["template"]))
+        return {
+            "summary": entries[:limit],
+            "count": min(len(entries), limit),
+            "truncated": len(entries) > limit or len(fetched) >= MAX_ROUTINE_ROWS,
+        }
 
     @staticmethod
     def _audit_rows(
