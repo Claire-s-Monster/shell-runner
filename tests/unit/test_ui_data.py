@@ -234,9 +234,29 @@ def test_routine_eligible_is_false_when_the_server_cannot_be_asked() -> None:
         assert routine_eligible({"id": "p1"}) is False
 
 
+def test_routine_eligible_ids_is_one_bulk_request() -> None:
+    from ui.data import routine_eligible_ids
+
+    payload = {
+        "prompts": [
+            {"id": "a", "routine_eligible": True},
+            {"id": "b", "routine_eligible": False},
+            {"id": "c", "routine_eligible": "yes"},
+            {"id": "d", "routine_eligible": True},
+        ]
+    }
+    with patch("ui.data.httpx.post", return_value=_fake_http_response(payload)) as m:
+        assert routine_eligible_ids(api_url="http://x") == {"a", "d"}
+    assert m.call_count == 1
+    assert m.call_args.kwargs["json"] == {}
+    with patch("ui.data.httpx.post", side_effect=OSError("down")):
+        assert routine_eligible_ids() == set()
+
+
 def test_the_pending_page_offers_the_routine_button_behind_the_server_gate() -> None:
     page = (Path(__file__).parents[2] / "ui" / "pages" / "2_Pending_Prompts.py").read_text()
-    assert "routine_eligible(p) and b6.button(" in page
+    assert "pid in routine_ids and b6.button(" in page
+    assert page.count("routine_eligible_ids(") == 1  # one bulk request, not one per prompt
     assert '_act(pid, "routine", reason)' in page
     assert "Ask the agent to use the standard form, or log as a rule candidate" in page
 

@@ -54,7 +54,11 @@ def _execute(
 def _prompt(client: TestClient, command: str, cwd: Path, agent: str = AGENT, **extra: Any) -> str:
     got = _execute(client, command, cwd, agent, **extra)
     assert got["decision"] == "prompt_required", got
+    _SECRETS[got["prompt"]["id"]] = got["prompt"]["wait_secret"]
     return got["prompt"]["id"]
+
+
+_SECRETS: dict[str, str] = {}  # prompt id -> the wait_secret returned with it
 
 
 def _decide(client: TestClient, pid: str, decision: str = "routine") -> Any:
@@ -225,7 +229,7 @@ def test_a_match_resolves_the_prompt_and_the_reissued_call_gets_the_suggestion(
     assert body["approved"]["routine_eligible"] is False
 
     for _ in range(2):  # the suggestion is not consumed: the agent may poll more than once
-        got = _execute(client, GLOB_CMD, work, approval_wait_s=15)
+        got = _execute(client, GLOB_CMD, work, approval_wait_s=15, wait_secret=_SECRETS[pid])
         assert got["decision"] == "rewrite_suggested"
         assert got["suggested_command"] == "cat notes.txt"
         assert got["suggested_cwd"] is None
@@ -299,17 +303,24 @@ def test_a_waiting_call_is_answered_with_the_suggestion(
 def test_shell_wait_reports_the_suggestion(client: TestClient, work: Path) -> None:
     pid = _prompt(client, GLOB_CMD, work)
     _decide(client, pid)
-    resp = client.post("/tools/shell_wait", json={"prompt_id": pid, "agent_id": AGENT, "wait_s": 0})
-    assert resp.status_code == 200
-    body = resp.json()
+    body = _wait(client, pid)
     assert body["state"] == "rewrite_suggested"
     assert body["approve_token"] is None
     assert "cat notes.txt" in body["next_steps"]
+    assert body["suggested_command"] == "cat notes.txt"  # structured, not only prose
+    assert body["rewrite_reason"]
 
 
-def test_a_suggestion_that_became_banned_is_not_served(client: TestClient, work: Path) -> None:
-    pid = _prompt(client, GLOB_CMD, work)
-    _decide(client, pid)
+def _wait(client: TestClient, pid: str) -> dict[str, Any]:
+    resp = client.post(
+        "/tools/shell_wait",
+        json={"prompt_id": pid, "agent_id": AGENT, "wait_s": 0, "wait_secret": _SECRETS[pid]},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _ban_cat_notes(work: Path) -> None:
     twin = srv.db.create_pending_prompt(
         agent_id="x",
         cwd=str(work),
@@ -320,7 +331,66 @@ def test_a_suggestion_that_became_banned_is_not_served(client: TestClient, work:
         decision_path=[],
     )
     srv.db.decide_prompt(prompt_id=twin, decision="deny")
-    assert _execute(client, GLOB_CMD, work)["decision"] == "prompt_required"
+
+
+def test_a_suggestion_that_became_banned_is_not_served(client: TestClient, work: Path) -> None:
+    pid = _prompt(client, GLOB_CMD, work)
+    _decide(client, pid)
+    _ban_cat_notes(work)
+    got = _execute(client, GLOB_CMD, work, wait_secret=_SECRETS[pid])
+    assert got["decision"] == "prompt_required"
+
+
+def test_shell_wait_does_not_point_at_a_banned_suggestion(client: TestClient, work: Path) -> None:
+    pid = _prompt(client, GLOB_CMD, work)
+    _decide(client, pid)
+    _ban_cat_notes(work)
+    body = _wait(client, pid)
+    assert body["suggested_command"] is None
+    assert "cat notes.txt" not in (body["next_steps"] or "")
+
+
+def test_the_suggestion_needs_the_prompts_wait_secret(client: TestClient, work: Path) -> None:
+    pid = _prompt(client, GLOB_CMD, work)
+    _decide(client, pid)
+    assert _execute(client, GLOB_CMD, work, wait_secret="wrong")["decision"] == "prompt_required"
+
+
+def test_a_decision_that_landed_during_the_search_is_not_overwritten(
+    client: TestClient, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = _prompt(client, GLOB_CMD, work)
+    real = srv.routine.find
+
+    async def deny_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        srv.db.decide_prompt(prompt_id=pid, decision="deny")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(srv.routine, "find", deny_meanwhile)
+    resp = _decide(client, pid)
+    assert resp.status_code == 409, resp.text
+    assert srv.db.get_pending_prompt(pid)["approve_decision"] == "deny"  # type: ignore[index]
+    assert _count("routine_candidates") == 0
+
+
+def test_a_classification_timeout_before_the_search_is_no_match(
+    client: TestClient, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = _prompt(client, NO_FORM_CMD, work)
+    real = srv.offload.classify_async
+    calls = 0
+
+    async def flaky(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:  # the preliminary classification of the Routine request
+            raise srv.offload.OffloadTimeout("slow")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(srv.offload, "classify_async", flaky)
+    body = _decide(client, pid).json()
+    assert body["routine_outcome"] == "no_match"
+    assert body["approve_token"]
 
 
 # --- the no-match path ------------------------------------------------------------------------------

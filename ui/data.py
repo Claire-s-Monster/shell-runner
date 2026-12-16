@@ -148,6 +148,21 @@ def routine_eligible(
         return False
 
 
+def routine_eligible_ids(api_url: str = DEFAULT_API_URL, timeout: float = 5.0) -> set[str]:
+    """Ids of the pending prompts the server offers "Should be routine" for, in ONE request.
+
+    POST /pending without a prompt_id lists every outstanding prompt with its
+    `routine_eligible` flag. Any failure is the empty set (no button without a positive answer).
+    """
+    try:
+        r = httpx.post(f"{api_url}/pending", json={}, timeout=timeout)
+        r.raise_for_status()
+        rows = r.json().get("prompts") or []
+        return {str(p["id"]) for p in rows if p.get("routine_eligible") is True and "id" in p}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def _decide_socket(environ: Mapping[str, str] | None = None) -> Path | None:
     """The human-only decision socket (#183); mirrors shell_runner.decide_path.socket_path
     (a drift test compares them). None when SHELL_RUNNER_DECIDE_SOCKET=off."""

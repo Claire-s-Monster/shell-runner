@@ -26,6 +26,7 @@ T2, T3 = Tier.AUTO_CAPPED, Tier.APPROVE_ONCE
 def _roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(executor, "_CWD_ROOTS", [tmp_path.resolve()])
     monkeypatch.setenv("SHELL_RUNNER_CONFIG_DIR", str(tmp_path / "no-rules"))
+    monkeypatch.setenv("LC_ALL", "C")  # glob expansion is only suggested in byte order
 
 
 @pytest.fixture
@@ -224,9 +225,58 @@ async def test_a_variant_that_still_prompts_is_not_offered(work: Path) -> None:
 
 
 async def test_variants_are_only_built_for_one_simple_command(work: Path) -> None:
-    stub = Stub(work, {"ls dir | wc", "ls dir; ls"})
+    # every variant a broken implementation would build is accepted by the stub
+    stub = Stub(work, {"ls dir | wc", "ls dir; ls", "ls dir > out", "ls dir >out"})
     assert await _find("ls --color=auto dir | wc", work, stub) is None
     assert await _find("ls --color=auto dir > out", work, stub) is None
+    assert stub.calls == []  # no candidate was even classified for a non-simple command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -e --color file",  # the spelling is the value of -e
+        "grep -- --color file",  # an operand after --
+        "grep foo -- --no-pager",
+        "rg --regexp --color src",
+    ],
+)
+async def test_a_cosmetic_spelling_used_as_an_operand_or_value_is_kept(
+    work: Path, command: str
+) -> None:
+    dropped = " ".join(w for w in command.split() if w not in ("--color", "--no-pager"))
+    stub = Stub(work, {dropped})
+    assert await _find(command, work, stub) is None
+    assert stub.calls == []
+
+
+async def test_a_trailing_stderr_merge_is_still_dropped_after_double_dash(work: Path) -> None:
+    got = await _find("cat -- notes.txt 2>&1", work, Stub(work, {"cat -- notes.txt"}))
+    assert got is not None
+    assert got.command == "cat -- notes.txt"
+
+
+async def test_several_glob_matches_need_the_c_collation(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (work / "a.txt").write_text("x")
+    (work / "B.txt").write_text("x")
+    stub = Stub(work, {"cat B.txt a.txt"})
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    assert await _find("cat *.txt", work, stub) is None
+    monkeypatch.setenv("LC_ALL", "C")
+    assert (await _find("cat *.txt", work, stub)) is not None
+
+
+async def test_glob_expansion_is_skipped_while_the_glob_pool_is_busy(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (work / "a.txt").write_text("x")
+    monkeypatch.setattr(routine, "_glob_busy", routine._GLOB_WORKERS)
+    assert await _find("cat *.txt", work, Stub(work, {"cat a.txt"})) is None
+    monkeypatch.setattr(routine, "_glob_busy", 0)
+    assert await _find("cat *.txt", work, Stub(work, {"cat a.txt"})) is not None
+    assert routine._glob_busy == 0  # released after the job
 
 
 async def test_the_original_is_never_reclassified_as_a_variant(work: Path) -> None:
@@ -744,8 +794,9 @@ def test_audit_filters_by_window_agent_and_limit(db: Persistence) -> None:
 
 
 def test_audit_notes_the_filters_that_do_not_apply(db: Persistence) -> None:
+    _candidate(db, "t1", "no_match", agent="a1", ts="2026-12-01T00:00:00+00:00")
     out = _audit(db, decision="executed", flagged_only=True, prompt_id="p")
-    assert out["summary"] == []
+    assert [e["template"] for e in out["summary"]] == ["t1"]  # ignored filters hide nothing
     assert sorted(n.split(" ")[0] for n in out["notes"]) == [
         "decision",
         "flagged_only",
@@ -755,10 +806,23 @@ def test_audit_notes_the_filters_that_do_not_apply(db: Persistence) -> None:
 
 def test_audit_is_read_only(db: Persistence) -> None:
     _candidate(db, "t1", "no_match")
-    before = (_rows(db, "routine_candidates"), _rows(db, "template_approvals"))
+    _prompt(db)
+    with db._conn() as conn:
+        tables = sorted(
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        )
+
+    def snapshot() -> dict[str, list[dict]]:
+        return {t: _rows(db, t) for t in tables}
+
+    before = snapshot()
+    assert before["pending_prompts"] and before["routine_candidates"]
     for _ in range(4):
         _audit(db)
-    assert (_rows(db, "routine_candidates"), _rows(db, "template_approvals")) == before
+    assert snapshot() == before  # every table, including prompt_decisions and the rules
 
 
 def test_proposed_rule_json_is_serializable(db: Persistence) -> None:

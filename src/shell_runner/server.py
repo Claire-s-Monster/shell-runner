@@ -2259,6 +2259,10 @@ async def _routine_suggestion_for(req: ExecuteRequest) -> tuple[str, rewrite.Sug
     suggestion = rewrite.Suggestion.from_json(row["routine_suggestion"]) if row else None
     if row is None or suggestion is None or await _suggestion_banned(req.command, suggestion):
         return None
+    # #183: command, cwd and agent_id are all self-asserted; the prompt's wait_secret is the
+    # capability that binds it to its creator, as on every other re-attach path.
+    if not await asyncio.to_thread(db.wait_secret_matches, row["id"], req.wait_secret):
+        return None
     return row["id"], suggestion
 
 
@@ -2808,6 +2812,31 @@ async def _routine_eligible(row: dict) -> bool:
     return cached
 
 
+_ROUTINE_ELIGIBLE_CONCURRENCY = 8
+_ROUTINE_ELIGIBLE_DEADLINE_S = 3.0
+
+
+async def _routine_eligible_many(rows: list[dict]) -> list[bool]:
+    """_routine_eligible for every row, at most 8 at a time and 3.0 s in total.
+
+    A row not answered within the deadline is not offered "Routine" (fail closed) on this
+    poll; classifications that finished are cached, so the next poll completes the rest.
+    """
+    gate = asyncio.Semaphore(_ROUTINE_ELIGIBLE_CONCURRENCY)
+
+    async def one(row: dict) -> bool:
+        async with gate:
+            return await _routine_eligible(row)
+
+    tasks = [asyncio.ensure_future(one(r)) for r in rows]
+    if tasks:
+        _done, pending = await asyncio.wait(tasks, timeout=_ROUTINE_ELIGIBLE_DEADLINE_S)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    return [t.done() and not t.cancelled() and t.exception() is None and t.result() for t in tasks]
+
+
 async def _routine_scope(cls: ClassificationResult, cwd: str, agent_id: str) -> routine.RuleScope:
     """The approval rules of `agent_id` at `cwd`, for the rule-proximity stage of the search."""
     templates = await asyncio.to_thread(db.active_template_texts, agent_id)
@@ -2848,11 +2877,26 @@ async def _routine_outcome(prompt: dict) -> RoutineOutcome:
         or await asyncio.to_thread(db.get_deny_ban, command) is not None
     ):
         raise refusal
-    cls = await offload.classify_async(command, cwd, agent)  # fresh: rules may have changed
-    if not await offload.run_bounded(routine.eligible, command, cwd, cls, False):
-        raise refusal
-    scope = await _routine_scope(cls, cwd, agent)
-    suggestion = await routine.find(command, cwd, agent, cls, scope=scope)
+    started = time.monotonic()
+    try:
+        # the preliminary classification spends the same time and candidate budgets as the
+        # search; a timeout or an overloaded pool is the documented no-match outcome
+        async with asyncio.timeout(routine.SEARCH_BUDGET_S):
+            cls = await offload.classify_async(command, cwd, agent)  # fresh: rules may change
+            if not await offload.run_bounded(routine.eligible, command, cwd, cls, False):
+                raise refusal
+            scope = await _routine_scope(cls, cwd, agent)
+    except (TimeoutError, offload.OffloadTimeout):
+        return RoutineOutcome(matched=False)
+    suggestion = await routine.find(
+        command,
+        cwd,
+        agent,
+        cls,
+        scope=scope,
+        budget_s=max(routine.SEARCH_BUDGET_S - (time.monotonic() - started), 0.001),
+        max_candidates=routine.MAX_CANDIDATES - 1,
+    )
     if suggestion is None or await _suggestion_banned(command, suggestion):
         return RoutineOutcome(matched=False)
     return RoutineOutcome(True, suggestion.canonical(), suggestion.to_json())
@@ -3291,7 +3335,7 @@ async def get_pending_route(body: GetPendingRequest) -> GetPendingResponse:
         )
     rows, total, total_t4 = db.list_pending_with_totals(include_resolved=body.include_resolved)
     rules = await asyncio.to_thread(_load_script_rules, rows)
-    eligible = [await _routine_eligible(r) for r in rows]
+    eligible = await _routine_eligible_many(rows)
     return GetPendingResponse(
         prompts=[_prompt_detail(r, rules, ok) for r, ok in zip(rows, eligible, strict=True)],
         total=total,
@@ -4019,9 +4063,12 @@ async def _wait_for_prompt(
     extra = _busy_fields(retry_after, state == "waiting")
     if state == "rewrite_suggested":  # issue #219 phase 2: nothing to run, only a form to use
         form = rewrite.Suggestion.from_json(row.get("routine_suggestion"))
-        extra["next_steps"] = (
-            form.next_steps() if form else _WAIT_NEXT_STEPS[state].format(id=prompt_id)
-        )
+        if form is not None and await _suggestion_banned(raw_cmd, form):
+            form = None  # a ban landed since the decision: never point the agent at it
+        if form is None:
+            extra["next_steps"] = _WAIT_NEXT_STEPS[state].format(id=prompt_id)
+        else:
+            extra.update(_suggestion_fields(form))
     return ShellWaitResponse(
         prompt_id=prompt_id,
         state=state,

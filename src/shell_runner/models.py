@@ -572,6 +572,12 @@ class ShellWaitResponse(BaseModel):
     slots_busy: bool = False
     retry_after_s: float | None = None
     next_steps: str | None = None
+    # state="rewrite_suggested" (issue #219 phase 2): the form a human found for the prompt,
+    # as on ExecuteResponse
+    suggested_command: str | None = None
+    suggested_cwd: str | None = None
+    suggested_commands: list[str] | None = None
+    rewrite_reason: str | None = None
 
 
 class ShellMonitorRequest(BaseModel):

@@ -13,7 +13,7 @@ from ui.data import (
     get_similar_approvals,
     parse_decision_path,
     reuse_block_reason,
-    routine_eligible,
+    routine_eligible_ids,
     script_pinned,
 )
 from ui.refinement import (
@@ -144,6 +144,7 @@ if not prompts:
     st.stop()
 
 st.write(f"**{len(prompts)} prompt(s) awaiting decision**")
+routine_ids = routine_eligible_ids()  # one request for the whole list
 
 for p in prompts:
     pid = p["id"]
@@ -192,7 +193,7 @@ for p in prompts:
                 help="Bound to the script's realpath and sha256",
             ):
                 _act(pid, "approve_script", reason)
-            if routine_eligible(p) and b6.button(
+            if pid in routine_ids and b6.button(
                 "Routine",
                 key=f"routine_{pid}",
                 help="Ask the agent to use the standard form, or log as a rule candidate",

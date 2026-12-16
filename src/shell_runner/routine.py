@@ -28,7 +28,9 @@ import asyncio
 import glob
 import os
 import shlex
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from . import offload, rewrite
@@ -86,10 +88,36 @@ def _words(command: str) -> list[str] | None:
     return words
 
 
-def _cosmetic(word: str, index: int, count: int) -> bool:
-    if word == _STDERR_DUP:
-        return index == count - 1
+def _is_cosmetic_word(word: str) -> bool:
     return word in COSMETIC_FLAGS or word.startswith(COSMETIC_PREFIXES)
+
+
+def _cosmetic_indexes(words: list[str]) -> list[int]:
+    """Positions of droppable cosmetic words, only where they are certainly flags.
+
+    Not after `--` (every later word is an operand) and not right behind another option
+    (`-e --color`: the spelling may be that option's value). A trailing `2>&1` is a
+    redirection wherever it stands, so `--` does not hide it.
+    """
+    out: list[int] = []
+    operands = False
+    for i, word in enumerate(words):
+        if i == 0:
+            continue
+        if word == _STDERR_DUP:
+            if i == len(words) - 1:
+                out.append(i)
+            continue
+        if word == "--":
+            operands = True
+            continue
+        if operands or not _is_cosmetic_word(word):
+            continue
+        prev = words[i - 1]
+        if prev.startswith("-") and not _is_cosmetic_word(prev):
+            continue  # possibly the value of the previous option
+        out.append(i)
+    return out
 
 
 def distance(a: str, b: str) -> int:
@@ -108,11 +136,56 @@ def distance(a: str, b: str) -> int:
 
 
 def _drop_cosmetic(words: list[str]) -> Iterator[tuple[str, str]]:
-    idx = [i for i, w in enumerate(words) if i > 0 and _cosmetic(w, i, len(words))]
+    idx = _cosmetic_indexes(words)
     for i in idx:
         yield "drop_cosmetic", " ".join(w for k, w in enumerate(words) if k != i)
     if len(idx) > 1:
         yield "drop_cosmetic", " ".join(w for k, w in enumerate(words) if k not in idx)
+
+
+def _byte_order_collation() -> bool:
+    """Whether shell pathname expansion sorts by byte value (the C/POSIX collation) here.
+
+    Several matches are only suggested then: sorted() is that order, and any other locale
+    could order the same names differently, changing arguments of order-sensitive commands.
+    """
+    for var in ("LC_ALL", "LC_COLLATE", "LANG"):
+        value = os.environ.get(var, "")
+        if value:
+            return value in ("C", "POSIX") or value.upper().startswith(("C.", "POSIX."))
+    return True  # nothing set: the C locale
+
+
+# Glob expansion is blocking I/O that a timed-out search cannot cancel: it gets its own
+# small pool and is skipped (no variant) while that pool is already busy.
+_GLOB_WORKERS = 2
+_glob_pool = ThreadPoolExecutor(max_workers=_GLOB_WORKERS, thread_name_prefix="routine-glob")
+_glob_lock = threading.Lock()
+_glob_busy = 0
+
+
+def _glob_job(words: list[str], cwd: str) -> tuple[str, int] | None:
+    global _glob_busy
+    try:
+        return _expand_globs(words, cwd)
+    finally:
+        with _glob_lock:
+            _glob_busy -= 1
+
+
+async def _expand_globs_bounded(words: list[str], cwd: str) -> tuple[str, int] | None:
+    global _glob_busy
+    with _glob_lock:
+        if _glob_busy >= _GLOB_WORKERS:
+            return None
+        _glob_busy += 1
+    try:
+        fut = asyncio.get_running_loop().run_in_executor(_glob_pool, _glob_job, words, cwd)
+    except BaseException:
+        with _glob_lock:
+            _glob_busy -= 1
+        raise
+    return await fut
 
 
 def _expand_globs(words: list[str], cwd: str) -> tuple[str, int] | None:
@@ -133,6 +206,8 @@ def _expand_globs(words: list[str], cwd: str) -> tuple[str, int] | None:
         matches = sorted(glob.glob(w, root_dir=cwd))
         if not 0 < len(matches) <= MAX_GLOB_PATHS:
             return None
+        if len(matches) > 1 and not _byte_order_collation():
+            return None  # the shell's order would follow the locale, not sorted()
         for m in matches:
             real = os.path.realpath(os.path.join(cwd, m))
             if m.startswith("-") or not (real == root or real.startswith(root + os.sep)):
@@ -183,7 +258,7 @@ async def _variants(
     candidates: list[tuple[str, str, dict[str, object]]] = [
         (kind, text, {}) for kind, text in _drop_cosmetic(words)
     ]
-    glob_variant = await asyncio.to_thread(_expand_globs, words, cwd)
+    glob_variant = await _expand_globs_bounded(words, cwd)
     if glob_variant is not None:
         candidates.append(("expand_glob", glob_variant[0], {"n": glob_variant[1]}))
     for kind, text, fmt in candidates:

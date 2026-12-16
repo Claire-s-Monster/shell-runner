@@ -441,7 +441,8 @@ CREATE TABLE IF NOT EXISTS deny_bans (
 
 -- issue #219 (phase 2): one row per human "Should be routine" decision. outcome 'match': an
 -- auto-running form was found and suggested (suggestion = that command); 'no_match': the
--- command was approved once and its template is a rule candidate. Never purged by retention.
+-- command was approved once and its template is a rule candidate. Trimmed to the newest rows
+-- (ROUTINE_RETAIN_ROWS) on insert; not part of the shell_calls retention.
 -- shell_audit(mode='routine_candidates') aggregates it; nothing here changes a rule.
 CREATE TABLE IF NOT EXISTS routine_candidates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -646,6 +647,9 @@ MAX_AUDIT_LIMIT = 1000
 # gets a proposed_rule sketch; at most MAX_ROUTINE_ROWS (newest) rows are aggregated.
 ROUTINE_PROPOSE_AFTER = 3
 MAX_ROUTINE_ROWS = 20_000
+# routine_candidates keeps only the newest rows (trimmed on insert): older ones are past the
+# audit read window anyway, and the table must not grow without bound.
+ROUTINE_RETAIN_ROWS = 2 * MAX_ROUTINE_ROWS
 _PLACEHOLDER_TOKEN_RE = re.compile(r"^<[a-z_]+>$")
 
 
@@ -1543,6 +1547,10 @@ class Persistence:
                 and row["approve_decision"] != script_rule.prior_decision
             ):
                 raise PromptChangedError(prompt_id, row["approve_decision"])  # rolls back
+            if routine is not None and row["approve_decision"] is not None:
+                # a routine outcome was searched for an undecided prompt: never overwrite a
+                # decision that landed meanwhile
+                raise PromptChangedError(prompt_id, row["approve_decision"])  # rolls back
             reusable = rule is not None or script_rule is not None
             if reusable and template_has_sentinel(row["normalized_template"]):
                 raise ValueError(  # rolls back, no write (issue #117)
@@ -1768,6 +1776,12 @@ class Persistence:
                 "match" if routine.matched else "no_match",
                 routine.canonical if routine.matched else None,
             ),
+        )
+        # bounded log: rows older than the newest ROUTINE_RETAIN_ROWS are never read again
+        conn.execute(
+            "DELETE FROM routine_candidates "
+            "WHERE id <= (SELECT MAX(id) FROM routine_candidates) - ?",
+            (ROUTINE_RETAIN_ROWS,),
         )
 
     def find_routine_suggestion(
