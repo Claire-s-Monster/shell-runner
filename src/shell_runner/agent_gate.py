@@ -83,6 +83,7 @@ CATEGORY_CONFIG = "agent_gate_config_error"
 CATEGORY_PROTECTED_COMMIT = "agent_gate_protected_commit"
 CATEGORY_GATED_MERGE = "agent_gate_gated_merge"
 CATEGORY_GATED_REF = "agent_gate_gated_ref"
+CATEGORY_GATED_APPROVE = "agent_gate_gated_approve"
 CATEGORY_PROTECTED_WRITE = "agent_gate_protected_write"
 
 PROTECTED_BRANCHES = frozenset({"main", "development"})
@@ -2024,6 +2025,7 @@ def _check_graphql(tool: str, args: list[str], roots: list[str], ctx: _Ctx) -> N
             break
         texts.append(body)
     _check_graphql_gated(tool, args, texts, unreadable, ctx)
+    _check_graphql_approve(tool, texts, unreadable, ctx)
     if unreadable is not None:
         ctx.any_push = ctx.any_push or f"{tool} graphql"
         ctx.hit(
@@ -2069,6 +2071,7 @@ def _check_api(words: list[str], roots: list[str], ctx: _Ctx) -> None:
         else:
             _check_ref_write(tool, method, args, roots, ctx)
             _check_gated_routes(tool, method, args, ctx)
+            _check_review_routes(tool, method, args, roots, ctx)
 
 
 def _check_ref_write(tool: str, method: str, args: list[str], roots: list[str], ctx: _Ctx) -> None:
@@ -2291,6 +2294,155 @@ def _check_gh_merge(
     _hit_merge(ctx, "gh pr merge", _gh_merge_targets(words[gi + 1 :], gh_repo, dirs, ctx))
 
 
+# --- gated repos: PR approvals ------------------------------------------------
+
+_APPROVE_HINT = "; the owner approves gated repos by hand"
+_REVIEW_ROUTE_TAIL = r"pulls/[^/]+/reviews(?:/[^/]+/events)?/?$"
+_REVIEW_ROUTE_RE = re.compile(rf"(?:^|/)repos/{_SEG}/{_SEG}/{_REVIEW_ROUTE_TAIL}", re.IGNORECASE)
+_LOOSE_REVIEW_RE = re.compile(rf"(?:^|/){_REVIEW_ROUTE_TAIL}", re.IGNORECASE)
+_GRAPHQL_REVIEW_RE = re.compile(r"\b(addPullRequestReview|submitPullRequestReview)\b")
+_APPROVE_HINT_RE = re.compile(
+    r"\bgh\b[^\n]*\bpr\b[^\n]*\breview\b[^\n]*(?:--approve\b|\s-[A-Za-z]*a[A-Za-z]*\b)"
+    r"|\bpulls/[^/\s\"']+/reviews\b|\b(?:addPullRequestReview|submitPullRequestReview)\b"
+)
+_SAFE_EVENT_RE = re.compile(r"\bevent\W+(?:comment|request_changes)\b", re.IGNORECASE)
+_EVENT_RE = re.compile(r"event\b[\"']?\s*[=:]\s*[\"']?([^\s\"'&,})]*)", re.IGNORECASE)
+_APPROVE_WORD_RE = re.compile(r"\bapprove\b", re.IGNORECASE)
+_SHELL_DYN_RE = re.compile(r"[$`]")
+_GH_VALUE_SHORTS = "bFR"  # `gh pr review` short flags that take a value
+
+
+def _hit_approve(ctx: _Ctx, what: str, slugs: frozenset[str] | None) -> None:
+    why = _gated_why(ctx, slugs)
+    if why:
+        ctx.hit(CATEGORY_GATED_APPROVE, f"{what} refused: {why}{_APPROVE_HINT}")
+
+
+def _flag_approves(arg: str) -> bool:
+    """`--approve`, or `-a` alone or in a short-flag cluster (`-ab TEXT`, `-aRo/r`)."""
+    if arg.startswith("--"):
+        return arg == "--approve" or arg.startswith("--approve=")
+    if not arg.startswith("-") or len(arg) < 2:
+        return False
+    for char in arg[1:]:
+        if char == "a":
+            return True
+        if char in _GH_VALUE_SHORTS:
+            return False
+    return False
+
+
+def _check_gh_approve(
+    words: list[str], dirs: list[str] | None, session: dict[str, str], ctx: _Ctx
+) -> None:
+    """`gh pr review --approve` (-a) in a gated repo."""
+    if not ctx.merge_gated:
+        return
+    gi = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), None)
+    if gi is None or _gh_positionals(words[gi + 1 :], 2) != ["pr", "review"]:
+        return
+    if not any(_flag_approves(a) for a in words[gi + 1 :]):
+        return
+    prefix = {m.group(1): m.group(2) for w in words[:gi] if (m := _ASSIGN_RE.match(w))}
+    gh_repo = _GitEnv(prefix, session, ctx.env).get("GH_REPO")
+    targets = _gh_merge_targets(words[gi + 1 :], gh_repo, dirs, ctx)
+    _hit_approve(ctx, "gh pr review --approve", targets)
+
+
+def _review_args(args: list[str]) -> list[str]:
+    """`args` without `key=@FILE` fields of other keys (a review body file is not the event)."""
+    return [a for a in args if "=@" not in a or a.startswith("-") or a.startswith("event=@")]
+
+
+def _var_values(name: str, texts: list[str]) -> list[str]:
+    """Values given to the GraphQL variable `name` (`-f name=V`, `"name": "V"`); the
+    `$name: Type` declaration is not a value."""
+    pattern = re.compile(rf"(?<![\w$]){re.escape(name)}\b\W{{0,3}}[=:]\s*[\"']?([^\s\"'&,}})]*)")
+    return [m.group(1) for t in texts for m in pattern.finditer(t)]
+
+
+def _event_values(texts: list[str], graphql: bool) -> list[str]:
+    """The review events named in `texts`; a GraphQL `event: $var` is resolved to its value."""
+    out: list[str] = []
+    for text in texts:
+        for match in _EVENT_RE.finditer(text):
+            value = match.group(1)
+            if graphql and re.fullmatch(r"\$\w+", value):
+                out += _var_values(value[1:], texts) or [value]
+            else:
+                out.append(value)
+    return out
+
+
+def _review_problem(args: list[str], roots: list[str], graphql: bool) -> str | None:
+    """Why a review create / submit call cannot be allowed (None: it is not an approval)."""
+    texts = [a.replace('\\"', '"') for a in args]
+    unreadable = False
+    for name in _body_files(_review_args(args)):
+        body = _read_body(name, roots)
+        if body is None:
+            unreadable = True
+        else:
+            texts.append(_norm_arg(body).replace('\\"', '"'))
+    values = _event_values(texts, graphql)
+    word = any(_APPROVE_WORD_RE.search(t) for t in texts)
+    if any(v.upper() == "APPROVE" for v in values) or (word and (graphql or not values)):
+        return "approves the pull request"
+    if unreadable:
+        return "has a body that is not visible, so its event is unknown"
+    if any(not v or _is_dynamic(v) for v in values):
+        return "has an event that is not static"
+    if not values and (graphql or any(_SHELL_DYN_RE.search(t) for t in texts)):
+        return "has no static event"
+    return None
+
+
+def _check_review_routes(
+    tool: str, method: str, args: list[str], roots: list[str], ctx: _Ctx
+) -> None:
+    """REST review create / submit (`pulls/N/reviews`, `.../reviews/ID/events`) approving a
+    gated repo, or whose event cannot be determined."""
+    if not ctx.merge_gated or method in ("GET", "HEAD"):
+        return
+    for path in _arg_paths(args):
+        found = _REVIEW_ROUTE_RE.search(path)
+        if found:
+            slugs = _owner_repo_slugs(found.group(1), found.group(2))
+        elif _LOOSE_REVIEW_RE.search(path):
+            slugs = None
+        else:
+            continue
+        if _gated_why(ctx, slugs) is None:
+            continue
+        problem = _review_problem(args, roots, graphql=False)
+        if problem:
+            _hit_approve(ctx, f"{tool} {method} {path} ({problem})", slugs)
+
+
+def _check_graphql_approve(tool: str, texts: list[str], unreadable: str | None, ctx: _Ctx) -> None:
+    """GraphQL review mutations name the pull request by node id: the repo is always unknown,
+    so an approval (or an event that cannot be read) is refused whenever the gated set is
+    non-empty."""
+    if not ctx.merge_gated:
+        return
+    normalized = [_norm_arg(t) for t in texts]
+    match = next((m for t in normalized if (m := _GRAPHQL_REVIEW_RE.search(t))), None)
+    if match is None:
+        return
+    problem = "has a body that is not visible, so its event is unknown" if unreadable else None
+    problem = problem or _review_problem(normalized, [], graphql=True)
+    if problem:
+        _hit_approve(ctx, f"{tool} graphql mutation {match.group(1)} ({problem})", None)
+
+
+def _hints_approve(text: str, ctx: _Ctx) -> bool:
+    """`text` may approve a pull request and the gate would refuse it (a review route whose
+    event is a literal COMMENT / REQUEST_CHANGES is not a hint)."""
+    if not ctx.merge_gated or not _APPROVE_HINT_RE.search(text):
+        return False
+    return bool(_APPROVE_WORD_RE.search(text) or not _SAFE_EVENT_RE.search(text))
+
+
 # --- walk -------------------------------------------------------------------
 
 
@@ -2325,6 +2477,10 @@ def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
         ctx.hit(CATEGORY_PUSH, f"command {why} and may write a main/development ref")
     if _hints_merge(command, ctx):
         ctx.hit(CATEGORY_GATED_MERGE, f"command {why} and may merge a pull request{_MERGE_HINT}")
+    if _hints_approve(command, ctx):
+        ctx.hit(
+            CATEGORY_GATED_APPROVE, f"command {why} and may approve a pull request{_APPROVE_HINT}"
+        )
 
 
 def _roots(cp: CommandPaths, dirs: list[str] | None, ctx: _Ctx) -> list[str]:
@@ -2373,6 +2529,11 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
             CATEGORY_GATED_MERGE,
             f"inline {cp.verb} code may merge a pull request (target not known){_MERGE_HINT}",
         )
+    elif cp.inline_code and any(_hints_approve(c, ctx) for c in cp.inline_code):
+        ctx.hit(
+            CATEGORY_GATED_APPROVE,
+            f"inline {cp.verb} code may approve a pull request (target not known){_APPROVE_HINT}",
+        )
     if cp.verb == "eval":
         texts.append(" ".join(cp.words))
     # `git submodule foreach 'cmd'` runs cmd; other git words (commit messages) do not
@@ -2383,7 +2544,12 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
         elif (
             runs_words
             and any(c.isspace() for c in w)
-            and (_hints_push(w) or _hints_protected(w, ctx) or _hints_merge(w, ctx))
+            and (
+                _hints_push(w)
+                or _hints_protected(w, ctx)
+                or _hints_merge(w, ctx)
+                or _hints_approve(w, ctx)
+            )
         ):
             texts.append(w)
     return list(dict.fromkeys(texts))
@@ -2483,6 +2649,7 @@ def _scan_command(
         _check_git(words, dirs, session, ctx)
         _check_gh(words, ctx)
         _check_gh_merge(words, dirs, session, ctx)
+        _check_gh_approve(words, dirs, session, ctx)
         _check_api(words, roots, ctx)
         child_env = {**session, **_prefix_env(raw_words)}
         for text in _nested_texts(cp, raw_words, ctx):
@@ -2517,6 +2684,13 @@ def _hidden_scan(command: str, visible: str, ctx: _Ctx) -> None:
             CATEGORY_GATED_MERGE,
             f"a merge route in a heredoc or other text that is not analysed{_MERGE_HINT}",
         )
+    if _hints_approve(command, ctx) and len(_APPROVE_HINT_RE.findall(command)) > len(
+        _APPROVE_HINT_RE.findall(visible.replace("\n", " "))
+    ):
+        ctx.hit(
+            CATEGORY_GATED_APPROVE,
+            f"a review route in a heredoc or other text that is not analysed{_APPROVE_HINT}",
+        )
 
 
 # a category missing from this tuple is silently dropped; the first one found wins
@@ -2526,6 +2700,7 @@ _VERDICT_ORDER = (
     CATEGORY_PROTECTED_COMMIT,
     CATEGORY_GATED_MERGE,
     CATEGORY_GATED_REF,
+    CATEGORY_GATED_APPROVE,
     CATEGORY_PROTECTED_WRITE,
 )
 
