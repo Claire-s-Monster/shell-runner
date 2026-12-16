@@ -99,7 +99,14 @@ class ExecutePromptInfo(BaseModel):
 
 
 class ExecuteResponse(BaseModel):
-    decision: Literal["executed", "denied", "prompt_required", "reformulate_suggested", "running"]
+    decision: Literal[
+        "executed",
+        "denied",
+        "prompt_required",
+        "reformulate_suggested",
+        "rewrite_suggested",
+        "running",
+    ]
     tier: int
     matched_rule: str | None
     exit_code: int | None
@@ -123,6 +130,15 @@ class ExecuteResponse(BaseModel):
     # budget). Like approval_note, this field NEVER proposes an alternative
     # command or any way around a gate — it only reports what happened.
     execution_note: str | None = None
+    # issue #219 — decision="rewrite_suggested": nothing was executed and no prompt exists.
+    # The command is an equivalence-rewritable form of a routine read that classifies at T2
+    # or lower on its own; re-issue exactly suggested_command (with suggested_cwd if set),
+    # or suggested_commands one by one, in order. Never set for T0/banned/gated commands.
+    suggested_command: str | None = None
+    suggested_cwd: str | None = None
+    suggested_commands: list[str] | None = None
+    rewrite_reason: str | None = None
+    next_steps: str | None = None
 
 
 class ClassifyRequest(BaseModel):

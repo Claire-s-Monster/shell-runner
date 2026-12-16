@@ -54,6 +54,7 @@ from . import (
     path_guard,
     peer_auth,
     restart,
+    rewrite,
     script_pin,
     script_store,
 )
@@ -2161,6 +2162,67 @@ async def execute_route(request: Request, req: ExecuteRequest) -> ExecuteRespons
     return await _execute_classified(req, cls, telemetry_writer, catalog_writer, t0)
 
 
+async def _suggestion_banned(suggestion: rewrite.Suggestion) -> bool:
+    """A suggested command that is itself denied-and-banned is never offered."""
+    for command in suggestion.all_commands():
+        if await asyncio.to_thread(db.get_deny_ban, command) is not None:
+            return True
+    return False
+
+
+async def _rewrite_suggested_response(
+    req: ExecuteRequest,
+    cls: ClassificationResult,
+    suggestion: rewrite.Suggestion,
+    telemetry_writer: TelemetryWriter | None,
+    t0: float,
+) -> ExecuteResponse:
+    """Answer `rewrite_suggested` (issue #219): audit row only, no prompt, no execution."""
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    telemetry_id = str(uuid.uuid4())
+    row: dict[str, Any] = {
+        "call_id": telemetry_id,
+        "agent_id": req.agent_id,
+        "cwd": req.cwd,
+        "raw_cmd": req.command,
+        "normalized_template": cls.template,
+        "command_tier": int(cls.command_tier),
+        "final_tier": int(cls.tier),
+        "decision": "rewrite_suggested",
+        "matched_rule_pattern": cls.matched_rule.pattern if cls.matched_rule else None,
+        "matched_rule_category": cls.matched_rule.category if cls.matched_rule else None,
+        "exit_code": None,
+        "stdout_bytes": 0,
+        "stderr_bytes": 0,
+        "duration_ms": duration_ms,
+        "decision_path": [*cls.decision_path, *suggestion.path_steps()],
+        "normalizer_warnings": list(cls.normalizer_warnings),
+        "protected_path_match": cls.protected_path_json,
+        "flagged": int(cls.flagged),
+    }
+    if telemetry_writer is not None:
+        await telemetry_writer.submit(**row)
+    else:
+        await asyncio.to_thread(db.record_call, **row)
+    return ExecuteResponse(
+        decision="rewrite_suggested",
+        tier=int(cls.tier),
+        matched_rule=cls.matched_rule.pattern if cls.matched_rule else None,
+        exit_code=None,
+        stdout="",
+        stderr="",
+        stdout_full_path=None,
+        stderr_full_path=None,
+        duration_ms=duration_ms,
+        telemetry_id=telemetry_id,
+        suggested_command=suggestion.command,
+        suggested_cwd=suggestion.cwd,
+        suggested_commands=list(suggestion.commands) or None,
+        rewrite_reason=suggestion.reason,
+        next_steps=suggestion.next_steps(),
+    )
+
+
 async def _execute_classified(
     req: ExecuteRequest,
     cls: ClassificationResult,
@@ -2378,6 +2440,12 @@ async def _execute_classified(
     if isinstance(applied, ExecuteResponse):
         return applied
     cls = applied
+
+    # T3/T4 — issue #219: a command with an equivalent form that needs no approval gets that
+    # form suggested instead of a prompt (no banner entry, nothing executed).
+    suggestion = await rewrite.suggest(req.command, req.cwd, req.agent_id, cls, detach=req.detach)
+    if suggestion is not None and not await _suggestion_banned(suggestion):
+        return await _rewrite_suggested_response(req, cls, suggestion, telemetry_writer, t0)
 
     # T3/T4 — re-attach to an identical open prompt or create one (issue #119); the pin
     # is computed before the transaction, compared inside it.

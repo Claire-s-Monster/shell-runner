@@ -34,7 +34,22 @@ def check(cp: CommandPaths) -> Verdict | None:
         return _sed(cp.words)
     if cp.verb == "git":
         return _git(cp.words)
+    if cp.verb == "find":
+        return _find(cp.words)
     return None
+
+
+# find actions that run a command, delete, or write a file. The normalizer strips find's
+# flags, so `find . -delete` and `find * -fprint out` share the template of a plain
+# listing: the verdict is approval-proof and never lets a T1 listing rule cover them.
+_FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls"})
+
+
+def _find(words: list[str]) -> Verdict | None:
+    action = next((w for w in words if w in _FIND_ACTIONS or w.startswith("-fprint")), None)
+    if action is None:
+        return None
+    return (_T3, "find_action", f"find {action} runs a command, deletes or writes files", True)
 
 
 def _prefix_of(name: str, options: tuple[str, ...], *, min_len: int = 3) -> bool:
