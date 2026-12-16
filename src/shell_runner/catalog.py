@@ -388,6 +388,9 @@ _FD_DUP = r"(?:\s+<n>\s+>&\s+<n>)?"
 # Any non-credential path the classifier can resolve. Excludes <etc_path>,
 # <system_path>, <cred_path> (credential stores) and <var_path> (path built from $VAR).
 _RO_PATH = r"<(?:cwd|tmp|home|abs)_path>"
+# The same plus an unexpanded glob operand: only for metadata verbs (ls, stat, du, find),
+# never content readers (cat, head, tail, grep, wc, ...).
+_RO_GLOB = rf"(?:{_RO_PATH}|<glob>)"
 # A bare word operand (grep/pgrep pattern): no leading '-' or '~', no shell syntax.
 _WORD = r"[^\s<>|;&$`()'\"~{}*?\[\]-][^\s<>|;&$`(){}]*"
 _PAT = rf"(?:<arg>|{_WORD})"
@@ -427,7 +430,7 @@ T1_AUTO_LOG: list[Rule] = [
     # diff, cmp) take the same plus <file_arg>. <cred_path>, <etc_path>,
     # <system_path> and <var_path> never match any of them.
     Rule(
-        rf"^ls(\s+-[a-zA-Z]+)?(\s+{_RO_PATH})*{_FD_DUP}$",
+        rf"^ls(\s+-[a-zA-Z]+)?(\s+{_RO_GLOB})*{_FD_DUP}$",
         Tier.AUTO_LOG,
         "fs-read",
     ),
@@ -448,7 +451,7 @@ T1_AUTO_LOG: list[Rule] = [
         "fs-read",
     ),
     Rule(
-        rf"^stat(\s+-[a-zA-Z]+(\s+<arg>)?)*(\s+{_RO_PATH})+{_FD_DUP}$",
+        rf"^stat(\s+-[a-zA-Z]+(\s+<arg>)?)*(\s+{_RO_GLOB})+{_FD_DUP}$",
         Tier.AUTO_LOG,
         "fs-read",
     ),
@@ -458,7 +461,7 @@ T1_AUTO_LOG: list[Rule] = [
         "fs-read",
     ),
     Rule(
-        rf"^du(\s+-[a-zA-Z]+(\s+<n>)?)*(\s+{_RO_PATH})*{_FD_DUP}$",
+        rf"^du(\s+-[a-zA-Z]+(\s+<n>)?)*(\s+{_RO_GLOB})*{_FD_DUP}$",
         Tier.AUTO_LOG,
         "fs-read",
     ),
@@ -485,7 +488,9 @@ T1_AUTO_LOG: list[Rule] = [
     ),
     # FS-search
     Rule(
-        r"^find\s+(<(cwd|tmp)_path>|<file_arg>)(\s+-(name|type|iname|maxdepth)\s+(<arg>|<n>|\w+))*$",
+        # Only -name/-type/-iname/-maxdepth are allowed, so -exec/-execdir/-ok/-delete/
+        # -fprint*/-fls never match; <glob> roots are metadata-only like ls.
+        r"^find\s+(<(cwd|tmp)_path>|<file_arg>|<glob>)(\s+-(name|type|iname|maxdepth)\s+(<arg>|<n>|\w+))*$",
         Tier.AUTO_LOG,
         "fs-search",
     ),
@@ -663,8 +668,11 @@ T2_AUTO_CAPPED: list[Rule] = [
     ),
     Rule(r"^wget\s+-q\s+<safe_url>$", Tier.AUTO_CAPPED, "network-read"),
     # Safe git read-ops
+    # `git -C <path>` (any non-credential resolved path) is the same read as plain git run
+    # there: a -C into another repo is still resolved by agent_gate / path_guard, which see
+    # the raw command. Global options other than -C (-c, --exec-path, ...) stay unmatched.
     Rule(
-        r"^git\s+(status|log|diff|show|fetch|branch|tag|remote|rev-parse|describe|stash)(\s+\S+)*$",
+        rf"^git(?:\s+-C\s+{_RO_PATH})*\s+(status|log|diff|show|fetch|branch|tag|remote|rev-parse|describe|stash)(\s+\S+)*$",
         Tier.AUTO_CAPPED,
         "git-read",
     ),
