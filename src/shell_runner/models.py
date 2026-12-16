@@ -15,7 +15,9 @@ DEFAULT_MAX_TIMEOUT_S = 3600  # 1 hour
 MAX_TIMEOUT_S = int(os.environ.get("SHELL_RUNNER_MAX_TIMEOUT_S", str(DEFAULT_MAX_TIMEOUT_S)))
 
 # issue #119: where a prompt stands after shell_execute(approval_wait_s) waited on it.
-ExecutePromptState = Literal["approved", "denied", "expired", "consumed", "waiting"]
+ExecutePromptState = Literal[
+    "approved", "denied", "expired", "consumed", "waiting", "rewrite_suggested"
+]
 
 
 class ExecuteRequest(BaseModel):
@@ -219,6 +221,10 @@ class PendingPromptDetail(BaseModel):
     script_pins: dict[str, str] | None = None
     script_pins_omitted: int = 0
     script_change: ScriptChange | None = None
+    # issue #219 phase 2: the human "Should be routine" decision may be offered (server-side
+    # gate: a live prompt that is not T0/banned, agent-gated, protected/write-targeting,
+    # env-altering, detached or flagged). The banner and web UI show the action only then.
+    routine_eligible: bool = False
 
 
 class ApproveRequest(BaseModel):
@@ -246,6 +252,11 @@ class ApproveResponse(BaseModel):
     # issue #181: a deny wrote the command's permanent ban, even when the prompt was already
     # consumed/expired (applied is True then too: it includes a successful ban write).
     ban_written: bool = False
+    # issue #219 phase 2: what a decision "routine" found. "match": the prompt resolved as
+    # rewrite_suggested (nothing runs, no token); "no_match": approved once (approve_token
+    # set), template logged as a rule candidate. routine_canonical: the suggested command.
+    routine_outcome: Literal["match", "no_match"] | None = None
+    routine_canonical: str | None = None
 
 
 class GetPendingRequest(BaseModel):
@@ -278,7 +289,7 @@ class AuditRequest(BaseModel):
     approval_rule_outcome: Literal["honoured", "manifest_not_approved", "script_changed"] | None = (
         None
     )
-    mode: Literal["rows", "summary", "revocations", "decisions"] = "rows"
+    mode: Literal["rows", "summary", "revocations", "decisions", "routine_candidates"] = "rows"
     limit: int = 100
     # prompt_id: modes "revocations" (issue #100) and "decisions" (issue #106);
     # ignored with a note elsewhere.
@@ -304,7 +315,7 @@ class AuditRequest(BaseModel):
 
 
 class AuditResponse(BaseModel):
-    mode: Literal["rows", "summary", "revocations", "decisions"]
+    mode: Literal["rows", "summary", "revocations", "decisions", "routine_candidates"]
     count: int
     truncated: bool
     rows: list[dict] | None = None
@@ -547,7 +558,7 @@ class ShellWaitRequest(BaseModel):
 class ShellWaitResponse(BaseModel):
     job_id: str | None = None
     prompt_id: str | None = None
-    state: Literal["done", "waiting", "error", "approved", "denied", "expired"]
+    state: Literal["done", "waiting", "error", "approved", "denied", "expired", "rewrite_suggested"]
     # Set only for state="approved", and only to the agent that created the prompt.
     approve_token: str | None = None
     job_status: JobStatus | None = None
@@ -561,6 +572,12 @@ class ShellWaitResponse(BaseModel):
     slots_busy: bool = False
     retry_after_s: float | None = None
     next_steps: str | None = None
+    # state="rewrite_suggested" (issue #219 phase 2): the form a human found for the prompt,
+    # as on ExecuteResponse
+    suggested_command: str | None = None
+    suggested_cwd: str | None = None
+    suggested_commands: list[str] | None = None
+    rewrite_reason: str | None = None
 
 
 class ShellMonitorRequest(BaseModel):

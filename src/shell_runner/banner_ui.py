@@ -59,6 +59,7 @@ BUTTON_CLASSES = {
     banner.APPROVE_TEMPLATE: "banner-templ",
     banner.APPROVE_GLOBAL: "banner-glob",
     banner.APPROVE_SCRIPT: "banner-script",
+    banner.ROUTINE: "banner-routine",
     banner.TRUST_PATH: "banner-trust",
 }
 CSS = f"""
@@ -82,6 +83,7 @@ CSS = f"""
 .banner-once {{ color: {ONCE_FG}; }}
 .banner-deny {{ color: {DENY_FG}; }}
 .banner-templ, .banner-glob, .banner-script, .banner-trust {{ color: {REUSE_FG}; }}
+.banner-routine {{ color: {NOTE_FG}; }}
 .banner-root button.banner-more {{ color: {MORE_FG}; background-color: transparent; border: none; }}
 .banner-root button.banner-more:disabled {{ color: {MUTED_FG}; }}
 """
@@ -94,9 +96,11 @@ ACTIONS = (
     (banner.APPROVE_TEMPLATE, "Templ."),
     (banner.APPROVE_GLOBAL, "Glob."),
     (banner.APPROVE_SCRIPT, "Script"),  # shown only for rows with a script pin (#153)
+    (banner.ROUTINE, "Routine"),  # shown only when the server says it is eligible (#219)
     (banner.TRUST_PATH, "Trust PATH dir"),  # only for rows with untrusted PATH dirs (#157)
 )
 BUTTON_LABELS = dict(ACTIONS)
+ROUTINE_TOOLTIP = "Ask the agent to use the standard form, or log as a rule candidate"
 # Persistent grants: each asks for confirmation in a dialog first.
 CONFIRMED_DECISIONS = banner.TEMPLATE_DECISIONS | {banner.APPROVE_SCRIPT, banner.TRUST_PATH}
 PAN_STEP_PX = 3
@@ -619,6 +623,8 @@ class _Banner:
             if self._allowed(row, decision):  # also gated here: sensitivity alone is not a guard
                 self._open_dialog(row, decision)
             return
+        if decision == banner.ROUTINE and not row.routine_eligible:
+            return  # hidden unless the server offers it; a stray signal is ignored (#219)
         self._start(row.id, decision)
 
     def _start(self, prompt_id: str, decision: str) -> None:
@@ -961,6 +967,9 @@ class _Banner:
             button.set_tooltip_text(row.reuse_block_reason if blocked else None)
             if decision == banner.APPROVE_SCRIPT:  # only offered for a pinned script (#153)
                 button.set_visible(row.script_pinned)
+            elif decision == banner.ROUTINE:  # only when the server says eligible (#219)
+                button.set_visible(row.routine_eligible)
+                button.set_tooltip_text(ROUTINE_TOOLTIP)
             elif decision == banner.TRUST_PATH:  # only for untrusted spawn PATH dirs (#157)
                 button.set_visible(bool(row.untrusted_path_dirs))
 

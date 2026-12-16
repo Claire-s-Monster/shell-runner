@@ -1449,6 +1449,7 @@ def test_the_widgets_carry_their_style_classes(monkeypatch: pytest.MonkeyPatch) 
         banner.APPROVE_TEMPLATE: {"banner-templ"},
         banner.APPROVE_GLOBAL: {"banner-glob"},
         banner.APPROVE_SCRIPT: {"banner-script"},
+        banner.ROUTINE: {"banner-routine"},
         banner.TRUST_PATH: {"banner-trust"},
     }
     assert "banner-more" in ban.slots[-1].more.classes
@@ -2031,6 +2032,65 @@ def test_a_script_confirm_after_the_pin_went_away_sends_nothing(
     ban.view = _full_view(_row("p1"))  # the row no longer carries a script pin
     dialogs[0].response(ban.gtk.ResponseType.OK)
     assert calls == []
+
+
+# --- "Should be routine" (issue #219 phase 2) ---------------------------------------------------
+
+
+def _routine(prompt_id: str) -> dict[str, Any]:
+    return {**_prompt(prompt_id), "routine_eligible": True}
+
+
+def test_the_routine_action_shows_only_for_eligible_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _routine("p1"), _prompt("p2"))
+    eligible, plain = ban.slots[0].buttons, ban.slots[1].buttons
+    assert eligible[banner.ROUTINE].visible
+    assert eligible[banner.ROUTINE].sensitive
+    assert eligible[banner.ROUTINE].label == "Routine"
+    assert eligible[banner.ROUTINE].tooltip == (
+        "Ask the agent to use the standard form, or log as a rule candidate"
+    )
+    assert not plain[banner.ROUTINE].visible
+    # the other actions and their layout are unchanged
+    for decision in (banner.APPROVE_ONCE, banner.DENY, *banner.TEMPLATE_DECISIONS):
+        assert plain[decision].sensitive
+    assert [d for d, _label in banner_ui.ACTIONS].index(banner.ROUTINE) > [
+        d for d, _label in banner_ui.ACTIONS
+    ].index(banner.APPROVE_SCRIPT)
+
+
+def test_the_routine_action_follows_the_row_when_a_slot_is_reused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, _dialogs = _live(monkeypatch, _routine("p1"))
+    button = ban.slots[0].buttons[banner.ROUTINE]
+    assert button.visible
+    ban._apply(notifier.Snapshot(prompts=(_prompt("p2"),), status="ok"))
+    assert not button.visible
+
+
+def test_clicking_routine_sends_the_decision_without_a_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _routine("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.ROUTINE)
+    _drain_one(ban)
+    assert dialogs == []  # not a persistent grant: no confirmation
+    assert [(c[1], c[2]) for c in calls] == [("p1", banner.ROUTINE)]
+
+
+def test_a_click_on_the_routine_action_of_an_ineligible_row_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ban, dialogs = _live(monkeypatch, _prompt("p1"))
+    calls = _fake_approve(monkeypatch, APPLIED)
+    _click(ban, 0, banner.ROUTINE)  # hidden, but a stray signal must still be ignored
+    assert dialogs == []
+    assert calls == []
+    assert ban.busy == set()
 
 
 # --- trusting untrusted PATH dirs (issue #157) ---------------------------------------------

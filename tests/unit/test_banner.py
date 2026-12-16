@@ -1528,6 +1528,50 @@ def test_a_refused_script_approval_keeps_the_row_actionable() -> None:
     assert "script changed" in (result.detail or "")
 
 
+# --- "Should be routine" (issue #219 phase 2) ------------------------------------------------
+
+
+def test_routine_request_has_its_reason_and_no_promotion_tier() -> None:
+    body = banner.build_request("p1", banner.ROUTINE)
+    assert body["decision"] == "routine"
+    assert body["reason"] == "banner:routine"
+    assert "promote_to_tier" not in body
+
+
+@pytest.mark.parametrize(
+    ("extra", "eligible"),
+    [
+        ({"routine_eligible": True}, True),
+        ({"routine_eligible": False}, False),
+        ({}, False),
+        ({"routine_eligible": "yes"}, False),  # only a JSON true counts
+        ({"routine_eligible": True, "detach": True}, False),
+    ],
+)
+def test_rows_carry_the_routine_eligibility_flag(extra: dict[str, Any], eligible: bool) -> None:
+    [row] = banner.ordered_rows([{**prompt("p1"), **extra}])
+    assert row.routine_eligible is eligible
+
+
+def test_a_resolved_routine_is_applied_in_both_outcomes() -> None:
+    for outcome in ("match", "no_match"):
+        raw = json.dumps({"applied": True, "routine_outcome": outcome}).encode()
+        assert banner.classify(banner.ROUTINE, 200, raw).outcome is O.APPLIED
+
+
+def test_an_ineligible_routine_is_refused_and_keeps_the_row_actionable() -> None:
+    raw = json.dumps({"detail": "routine refused: this prompt cannot be resolved"}).encode()
+    result = banner.classify(banner.ROUTINE, 409, raw)
+    assert result.outcome is O.REFUSED
+    assert result.outcome not in banner.SETTLING_OUTCOMES
+    assert "routine refused" in (result.detail or "")
+
+
+def test_a_closed_prompt_is_gone_for_routine_as_for_every_decision() -> None:
+    raw = json.dumps({"detail": "prompt p1 is expired: it can no longer be approved"}).encode()
+    assert banner.classify(banner.ROUTINE, 409, raw).outcome is O.GONE
+
+
 # --- trusting untrusted PATH dirs (issue #157) ---------------------------------------------
 
 

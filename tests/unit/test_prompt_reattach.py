@@ -243,6 +243,7 @@ _DEFAULTED_COLUMNS = (
     "approver_agent_id",
     "untrusted_path_dirs",
     "wait_secret_sha",
+    "routine_suggestion",
 )
 
 

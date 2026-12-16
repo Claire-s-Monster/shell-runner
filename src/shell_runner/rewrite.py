@@ -15,6 +15,7 @@ Rewrites:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -83,6 +84,45 @@ class Suggestion:
 
     def all_commands(self) -> tuple[str, ...]:
         return self.commands or ((self.command,) if self.command else ())
+
+    def canonical(self) -> str:
+        """The suggested command text; several commands are joined with ' ; '."""
+        return " ; ".join(self.all_commands())
+
+    def to_json(self) -> str:
+        """Stored on a pending prompt (issue #219 phase 2) so a re-issued call can be answered."""
+        return json.dumps(
+            {
+                "kind": self.kind,
+                "reason": self.reason,
+                "command": self.command,
+                "cwd": self.cwd,
+                "commands": list(self.commands),
+                "note": self.note,
+            }
+        )
+
+    @classmethod
+    def from_json(cls, raw: str | None) -> Suggestion | None:
+        """The suggestion stored by to_json; None for anything malformed (fail closed)."""
+        try:
+            data = json.loads(raw) if raw else None
+            if not isinstance(data, dict):
+                return None
+            commands = tuple(str(c) for c in data.get("commands") or ())
+            command = data.get("command")
+            if not (commands or isinstance(command, str)):
+                return None
+            return cls(
+                kind=str(data["kind"]),
+                reason=str(data["reason"]),
+                command=command if isinstance(command, str) else None,
+                cwd=data["cwd"] if isinstance(data.get("cwd"), str) else None,
+                commands=commands,
+                note=data["note"] if isinstance(data.get("note"), str) else None,
+            )
+        except (ValueError, KeyError, TypeError):
+            return None
 
     def path_steps(self) -> list[str]:
         """decision_path entries recording the suggestion on the shell_calls row."""

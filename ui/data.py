@@ -130,6 +130,39 @@ def script_pinned(prompt: Mapping[str, Any]) -> bool:
     )
 
 
+def routine_eligible(
+    prompt: Mapping[str, Any], api_url: str = DEFAULT_API_URL, timeout: float = 2.0
+) -> bool:
+    """True when the server offers "Should be routine" for this prompt (issue #219 phase 2).
+
+    The gate is server-side (T0/banned, agent-gate, protected or write targets, env-altering,
+    detached and flagged commands are excluded), so this asks POST /pending for the prompt's
+    `routine_eligible`. Any failure is False: the button is only offered on a positive answer.
+    """
+    try:
+        r = httpx.post(f"{api_url}/pending", json={"prompt_id": prompt.get("id")}, timeout=timeout)
+        r.raise_for_status()
+        rows = r.json().get("prompts") or []
+        return bool(rows) and rows[0].get("routine_eligible") is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def routine_eligible_ids(api_url: str = DEFAULT_API_URL, timeout: float = 5.0) -> set[str]:
+    """Ids of the pending prompts the server offers "Should be routine" for, in ONE request.
+
+    POST /pending without a prompt_id lists every outstanding prompt with its
+    `routine_eligible` flag. Any failure is the empty set (no button without a positive answer).
+    """
+    try:
+        r = httpx.post(f"{api_url}/pending", json={}, timeout=timeout)
+        r.raise_for_status()
+        rows = r.json().get("prompts") or []
+        return {str(p["id"]) for p in rows if p.get("routine_eligible") is True and "id" in p}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def _decide_socket(environ: Mapping[str, str] | None = None) -> Path | None:
     """The human-only decision socket (#183); mirrors shell_runner.decide_path.socket_path
     (a drift test compares them). None when SHELL_RUNNER_DECIDE_SOCKET=off."""

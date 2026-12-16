@@ -192,6 +192,75 @@ def test_approve_prompt_raises_on_http_error() -> None:
         approve_prompt("pid-x", "deny")
 
 
+def test_ui_approve_prompt_sends_the_routine_decision() -> None:
+    from ui.data import approve_prompt
+
+    client = _fake_decide_client()
+    with patch("ui.data._decide_client", return_value=client):
+        approve_prompt("pid-x", "routine", "ui:routine")
+    body = client.post.call_args.kwargs["json"]
+    assert (body["decision"], body["reason"]) == ("routine", "ui:routine")
+    assert "promote_to_tier" not in body
+
+
+@pytest.mark.parametrize(
+    ("payload", "offered"),
+    [
+        ({"prompts": [{"id": "p1", "routine_eligible": True}]}, True),
+        ({"prompts": [{"id": "p1", "routine_eligible": False}]}, False),
+        ({"prompts": [{"id": "p1"}]}, False),
+        ({"prompts": [{"id": "p1", "routine_eligible": "yes"}]}, False),  # only a JSON true
+        ({"prompts": []}, False),
+        ({}, False),
+    ],
+)
+def test_routine_eligible_follows_the_server_gate(payload: dict, offered: bool) -> None:
+    from ui.data import routine_eligible
+
+    with patch("ui.data.httpx.post", return_value=_fake_http_response(payload)) as m:
+        assert routine_eligible({"id": "p1"}, api_url="http://x") is offered
+    assert m.call_args.args == ("http://x/pending",)
+    assert m.call_args.kwargs["json"] == {"prompt_id": "p1"}
+
+
+def test_routine_eligible_is_false_when_the_server_cannot_be_asked() -> None:
+    from ui.data import routine_eligible
+
+    with patch("ui.data.httpx.post", side_effect=OSError("down")):
+        assert routine_eligible({"id": "p1"}) is False
+    broken = _fake_http_response({})
+    broken.raise_for_status.side_effect = RuntimeError("500")
+    with patch("ui.data.httpx.post", return_value=broken):
+        assert routine_eligible({"id": "p1"}) is False
+
+
+def test_routine_eligible_ids_is_one_bulk_request() -> None:
+    from ui.data import routine_eligible_ids
+
+    payload = {
+        "prompts": [
+            {"id": "a", "routine_eligible": True},
+            {"id": "b", "routine_eligible": False},
+            {"id": "c", "routine_eligible": "yes"},
+            {"id": "d", "routine_eligible": True},
+        ]
+    }
+    with patch("ui.data.httpx.post", return_value=_fake_http_response(payload)) as m:
+        assert routine_eligible_ids(api_url="http://x") == {"a", "d"}
+    assert m.call_count == 1
+    assert m.call_args.kwargs["json"] == {}
+    with patch("ui.data.httpx.post", side_effect=OSError("down")):
+        assert routine_eligible_ids() == set()
+
+
+def test_the_pending_page_offers_the_routine_button_behind_the_server_gate() -> None:
+    page = (Path(__file__).parents[2] / "ui" / "pages" / "2_Pending_Prompts.py").read_text()
+    assert "pid in routine_ids and b6.button(" in page
+    assert page.count("routine_eligible_ids(") == 1  # one bulk request, not one per prompt
+    assert '_act(pid, "routine", reason)' in page
+    assert "Ask the agent to use the standard form, or log as a rule candidate" in page
+
+
 def _fake_http_response(payload: dict) -> MagicMock:
     response = MagicMock()
     response.json.return_value = payload

@@ -101,6 +101,8 @@ class BannerRow:
     script_change: dict[str, Any] | None = field(default=None, compare=False)
     script_pins_omitted: int = field(default=0, compare=False)  # pins the server left out
     display_command: str = ""
+    # issue #219 phase 2: the server says "Routine" may be offered for this prompt
+    routine_eligible: bool = False
 
 
 LABEL_LIMIT = 44  # longest session label before the ellipsis
@@ -545,6 +547,7 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
         script_change=_script_change(raw.get("script_change")),
         script_pins_omitted=_omitted_count(raw.get("script_pins_omitted")),
         display_command=shorten_tmp_paths(command_text),
+        routine_eligible=raw.get("routine_eligible") is True and raw.get("detach") is not True,
     )
     return named_row(row) if resolve else row
 
@@ -716,6 +719,10 @@ APPROVE_TEMPLATE = "approve_template"
 APPROVE_GLOBAL = "approve_template_global"
 APPROVE_SCRIPT = "approve_script"  # issue #153: only for prompts with a script pin
 DENY = "deny"
+# issue #219 phase 2: "Should be routine": the server looks for an auto-running form of the
+# command and tells the waiting agent to use it, else approves the prompt once (no rule)
+ROUTINE = "routine"
+ROUTINE_REFUSED_PREFIX = "routine refused:"  # the 409 detail of an ineligible prompt
 # issue #157: not a decision on the prompt: trusts its untrusted PATH dirs (POST /extra_path_dirs)
 TRUST_PATH = "trust_path_dirs"
 TEMPLATE_DECISIONS = frozenset({APPROVE_TEMPLATE, APPROVE_GLOBAL})
@@ -724,6 +731,7 @@ REASONS = {
     APPROVE_TEMPLATE: "banner:template",
     APPROVE_GLOBAL: "banner:global",
     APPROVE_SCRIPT: "banner:script",
+    ROUTINE: "banner:routine",
     DENY: "banner:deny",
 }
 TRUST_REASON = "banner:trust-path-dir"
@@ -945,6 +953,8 @@ def _classify_ok(decision: str, data: Any) -> ApproveResult:
 def classify(decision: str, status: int, raw: bytes) -> ApproveResult:
     data = _decode(raw)
     detail = _text(data.get("detail")) if isinstance(data, dict) else None
+    if status == 409 and decision == ROUTINE and (detail or "").startswith(ROUTINE_REFUSED_PREFIX):
+        return ApproveResult(Outcome.REFUSED, detail)  # the prompt is still pending: retryable
     if status in (404, 409):
         return ApproveResult(Outcome.GONE, detail)
     if status == 403:
