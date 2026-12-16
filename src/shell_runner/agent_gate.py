@@ -2008,7 +2008,9 @@ def _read_body(name: str, roots: list[str]) -> str | None:
     for path in _abs_forms(os.path.expanduser(name), roots):
         try:
             with open(path, "rb") as fh:
-                return fh.read(_MAX_BODY_BYTES).decode("utf-8", errors="replace")
+                data = fh.read(_MAX_BODY_BYTES + 1)
+            # a body past the limit is not read in full: unreadable, never silently truncated
+            return None if len(data) > _MAX_BODY_BYTES else data.decode("utf-8", errors="replace")
         except OSError:
             continue
     return None
@@ -2306,7 +2308,8 @@ _APPROVE_HINT_RE = re.compile(
     r"|\bpulls/[^/\s\"']+/reviews\b|\b(?:addPullRequestReview|submitPullRequestReview)\b"
 )
 _SAFE_EVENT_RE = re.compile(r"\bevent\W+(?:comment|request_changes)\b", re.IGNORECASE)
-_EVENT_RE = re.compile(r"event\b[\"']?\s*[=:]\s*[\"']?([^\s\"'&,})]*)", re.IGNORECASE)
+# `event=V`, `event: V`, JSON `"event":"V"`, HTTPie raw JSON `event:='"V"'`
+_EVENT_RE = re.compile(r"event\b[\"']?\s*(?::=|[=:])\s*[\"']*([^\s\"'&,})]*)", re.IGNORECASE)
 _APPROVE_WORD_RE = re.compile(r"\bapprove\b", re.IGNORECASE)
 _SHELL_DYN_RE = re.compile(r"[$`]")
 _GH_VALUE_SHORTS = "bFR"  # `gh pr review` short flags that take a value

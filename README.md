@@ -1443,6 +1443,9 @@ the command (`agent_gate_config_error`).
 - Approvals: a `--input`/`-d @file` body overwritten earlier in the same command line is read
   at classify time (same as ref writes).
 - Approvals: library calls (PyGithub, octokit) and scripts are not analysed.
+- Approvals: `gh alias` expansions are not resolved (gh keeps aliases in its own config); only
+  literal `gh pr review --approve` is matched. A body file over 1 MiB counts as unreadable
+  (refused), and a body file replaced between classify and run is not re-checked.
 - Approvals: GraphQL review mutations cannot resolve the repo, so with any gated repo they are
   denied for every repo when the event is APPROVE or undeterminable, or the text says `approve`.
 - Scripts, `make` or `pixi` tasks that write to protected paths or merge: only the command

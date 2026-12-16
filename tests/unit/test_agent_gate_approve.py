@@ -36,8 +36,9 @@ def _denied(command: str, cwd: Path, env: dict[str, str] | None = None) -> str:
 
 
 def _not(command: str, cwd: Path) -> None:
+    """The gate allows `command` outright: no verdict at all, not just no approve verdict."""
     v = _verdict(command, cwd)
-    assert v is None or v.category != CATEGORY_GATED_APPROVE, (command, v)
+    assert v is None, (command, v)
 
 
 @pytest.fixture
@@ -332,6 +333,31 @@ def test_rest_spaced_json_non_approve_allowed(plain: Path, gated: Path) -> None:
 def test_rest_no_event_approve_word_refused(gated: Path) -> None:
     url = "https://api.github.com/repos/o/r/pulls/5/reviews"
     _denied(f'curl -X POST {url} -d \'{{"body": "please approve"}}\'', gated)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "http POST https://api.github.com/repos/o/r/pulls/5/reviews event:='\"APPROVE\"'",
+        "http POST https://api.github.com/repos/o/r/pulls/5/reviews event=APPROVE",
+        "xh POST https://api.github.com/repos/o/r/pulls/5/reviews event:='\"approve\"'",
+    ],
+)
+def test_httpie_raw_json_event_approve_refused(plain: Path, command: str) -> None:
+    _denied(command, plain)
+
+
+def test_httpie_raw_json_event_comment_allowed(gated: Path) -> None:
+    url = "https://api.github.com/repos/o/r/pulls/5/reviews"
+    _not(f"http POST {url} event:='\"COMMENT\"'", gated)
+
+
+def test_oversized_body_file_is_unreadable_not_truncated(plain: Path, tmp_path: Path) -> None:
+    big = tmp_path / "big.json"
+    pad = " " * (agent_gate._MAX_BODY_BYTES + 10)
+    big.write_text('{"body": "x"' + pad + ', "event": "APPROVE"}')
+    assert agent_gate._read_body(str(big), [str(tmp_path)]) is None
+    _denied(f"gh api repos/o/r/pulls/5/reviews --input {big}", plain)
 
 
 def test_detected_toml_gates_approve(tmp_path: Path, gate: Path) -> None:
