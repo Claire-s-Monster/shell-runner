@@ -3342,6 +3342,27 @@ class Persistence:
             result["mode"] = mode
             result["notes"] = notes
             return result
+        if mode == "placeholder_rules":
+            for name, supplied in (
+                ("since", since is not None),
+                ("until", until is not None),
+                ("prompt_id", prompt_id is not None),
+                ("decision", decision is not None),
+                ("flagged_only", flagged_only),
+                ("approval_rule_kind", approval_rule_kind is not None),
+                ("approval_rule_outcome", approval_rule_outcome is not None),
+                ("rule_kind", rule_kind is not None),
+                ("cause", cause is not None),
+            ):
+                if supplied:
+                    notes.append(f"{name} ignored: it does not apply to mode='placeholder_rules'.")
+            with self._conn() as conn:
+                result = self._audit_placeholder_rules(
+                    conn, agent_id=agent_id, agent_id_prefix=agent_id_prefix, limit=limit
+                )
+            result["mode"] = mode
+            result["notes"] = notes
+            return result
         if mode == "routine_candidates":
             for name, supplied in (
                 ("prompt_id", prompt_id is not None),
@@ -3502,6 +3523,90 @@ class Persistence:
         ).fetchall()
         rows = [dict(r) for r in fetched[:limit]]
         return {"rows": rows, "count": len(rows), "truncated": len(fetched) > limit}
+
+    @staticmethod
+    def _audit_placeholder_rules(
+        conn: sqlite3.Connection,
+        *,
+        agent_id: str | None,
+        agent_id_prefix: str | None,
+        limit: int,
+    ) -> dict[str, Any]:
+        """Active template/verb rules that still contain a path placeholder (issue #221).
+
+        Read-only. A template rule is listed when its template has a placeholder. A verb
+        rule stores no template, so it is judged by the normalized_template of the prompt
+        it was approved from (approved_via_prompt_id); a rule whose prompt is gone or was
+        never linked cannot be identified and is not listed. Hits count only
+        approval_rule_outcome='honoured' calls. `totals` ignore limit and agent filters.
+        """
+        from .normalizer import PATH_PLACEHOLDERS, reuse_block_reason  # circular at import time
+
+        hits = {
+            (r["approval_rule_kind"], r["approval_rule_id"]): (r["n"], r["last_used"])
+            for r in conn.execute(
+                "SELECT approval_rule_kind, approval_rule_id, COUNT(*) AS n, MAX(ts) AS last_used "
+                "FROM shell_calls WHERE approval_rule_outcome = 'honoured' "
+                "AND approval_rule_kind IN ('template', 'template_global', 'verb') "
+                "GROUP BY approval_rule_kind, approval_rule_id"
+            )
+        }
+        templates = conn.execute(
+            "SELECT id, template, agent_id, approved_at, approved_by FROM template_approvals"
+        ).fetchall()
+        verbs = conn.execute(
+            "SELECT v.id, v.verb, v.cwd_prefix, v.agent_id, v.approved_at, v.approved_by, "
+            "p.normalized_template AS template "
+            "FROM verb_approvals v LEFT JOIN pending_prompts p ON p.id = v.approved_via_prompt_id"
+        ).fetchall()
+
+        by_kind = {"template": 0, "template_global": 0, "verb": 0}
+        found: list[dict[str, Any]] = []
+        for r in [*templates, *verbs]:
+            template = r["template"]
+            if reuse_block_reason(template) is None:
+                continue
+            is_verb = "verb" in r.keys()  # noqa: SIM118  (sqlite3.Row has no __contains__)
+            kind = "verb" if is_verb else ("template" if r["agent_id"] else "template_global")
+            by_kind[kind] += 1
+            n, last_used = hits.get((kind, r["id"]), (0, None))
+            row: dict[str, Any] = {
+                "kind": kind,
+                "rule_id": r["id"],
+                "template": template,
+                "agent_id": r["agent_id"],
+                "approved_at": r["approved_at"],
+                "approved_by": r["approved_by"],
+                "tokens": [p for p in PATH_PLACEHOLDERS if p in template],
+                "hits": n,
+                "last_used": last_used,
+            }
+            if is_verb:
+                row["verb"] = r["verb"]
+                row["cwd_prefix"] = r["cwd_prefix"]
+            found.append(row)
+
+        def _wanted(row: dict[str, Any]) -> bool:
+            owner = row["agent_id"]
+            if agent_id is not None and owner != agent_id:
+                return False
+            return not agent_id_prefix or (owner is not None and owner.startswith(agent_id_prefix))
+
+        shown = sorted(
+            (r for r in found if _wanted(r)),
+            key=lambda r: (-r["hits"], r["approved_at"], r["kind"], r["rule_id"]),
+        )
+        return {
+            "rows": shown[:limit],
+            "count": min(len(shown), limit),
+            "truncated": len(shown) > limit,
+            "totals": {
+                "by_kind": by_kind,
+                "placeholder_rules": len(found),
+                "active_template_rules": len(templates),
+                "active_verb_rules": len(verbs),
+            },
+        }
 
     @staticmethod
     def _audit_routine_candidates(

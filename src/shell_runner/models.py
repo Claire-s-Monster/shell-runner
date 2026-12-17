@@ -289,7 +289,9 @@ class AuditRequest(BaseModel):
     approval_rule_outcome: Literal["honoured", "manifest_not_approved", "script_changed"] | None = (
         None
     )
-    mode: Literal["rows", "summary", "revocations", "decisions", "routine_candidates"] = "rows"
+    mode: Literal[
+        "rows", "summary", "revocations", "decisions", "routine_candidates", "placeholder_rules"
+    ] = "rows"
     limit: int = 100
     # prompt_id: modes "revocations" (issue #100) and "decisions" (issue #106);
     # ignored with a note elsewhere.
@@ -315,10 +317,13 @@ class AuditRequest(BaseModel):
 
 
 class AuditResponse(BaseModel):
-    mode: Literal["rows", "summary", "revocations", "decisions", "routine_candidates"]
+    mode: Literal[
+        "rows", "summary", "revocations", "decisions", "routine_candidates", "placeholder_rules"
+    ]
     count: int
     truncated: bool
     rows: list[dict] | None = None
+    totals: dict | None = None  # placeholder_rules mode: per-kind and overall rule counts
     summary: list[dict] | None = None
     revocations: int | None = None  # summary mode: rule revocations in the window
     decisions: int | None = None  # summary mode: prompt decisions in the window

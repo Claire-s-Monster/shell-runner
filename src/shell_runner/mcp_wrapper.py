@@ -274,7 +274,12 @@ TOOLS: dict[str, dict[str, Any]] = {
             "template with 3 or more no-match hits proposed_rule (a catalog-style regex "
             "sketch for a reviewed PR; read-only, nothing is applied). agent_id, "
             "agent_id_prefix, since, until and limit apply; other filters are ignored with a "
-            "note. Other filters are "
+            "note. mode='placeholder_rules' (issue #221) lists the active stored template and "
+            "verb rules that still contain a path placeholder (they match any path in that "
+            "category), most-used first: kind, rule_id, template (verb rules: verb, cwd_prefix and "
+            "the template of the prompt they were approved from), agent_id, approved_at, "
+            "approved_by, tokens, hits (honoured calls), last_used, plus `totals`. Read-only; "
+            "agent_id, agent_id_prefix and limit apply. Other filters are "
             "optional and combine with AND. since/until take ISO-8601 or a "
             "relative age ('30m', '24h', '7d', '2w'). decision is an exact match, e.g. "
             "executed|denied|prompt_required|rewrite_suggested|running|observed_externally. "
@@ -325,7 +330,14 @@ TOOLS: dict[str, dict[str, Any]] = {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["rows", "summary", "revocations", "decisions", "routine_candidates"],
+                    "enum": [
+                        "rows",
+                        "summary",
+                        "revocations",
+                        "decisions",
+                        "routine_candidates",
+                        "placeholder_rules",
+                    ],
                     "default": "rows",
                 },
                 "prompt_id": {

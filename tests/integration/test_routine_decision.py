@@ -490,11 +490,39 @@ def test_mcp_audit_is_read_only_and_listed(client: TestClient, work: Path) -> No
     _no_rules_created()
 
 
+def test_mcp_audit_placeholder_rules_mode(client: TestClient) -> None:
+    with srv.db._write_conn() as conn:
+        Persistence._insert_template_approval(
+            conn,
+            template="rm -f <cwd_path>",
+            agent_id=None,
+            approved_tier=2,
+            approved_via_prompt_id=None,
+            approved_by="primary",
+        )
+    resp = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "shell_audit", "arguments": {"mode": "placeholder_rules"}},
+        },
+    )
+    out = json.loads(resp.json()["result"]["content"][0]["text"])
+    assert out["mode"] == "placeholder_rules"
+    assert [(r["kind"], r["hits"], r["tokens"]) for r in out["rows"]] == [
+        ("template_global", 0, ["<cwd_path>"])
+    ]
+    assert out["totals"]["placeholder_rules"] == 1
+
+
 def test_the_tool_texts_describe_the_new_decision_and_mode() -> None:
     from shell_runner.mcp_wrapper import TOOLS
 
     audit = TOOLS["shell_audit"]
     assert "routine_candidates" in audit["schema"]["properties"]["mode"]["enum"]
+    assert "placeholder_rules" in audit["schema"]["properties"]["mode"]["enum"]
     assert "proposed_rule" in audit["description"]
     assert "routine" in audit["schema"]["properties"]["effective_decision"]["enum"]
     approve = TOOLS["shell_approve_pending"]
