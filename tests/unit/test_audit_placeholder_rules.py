@@ -259,6 +259,85 @@ def test_unidentified_list_is_bounded_by_limit(db: Persistence) -> None:
     assert len(out["verb_rules_unidentified"]) == 2
 
 
+def test_unidentified_list_respects_agent_filters_but_totals_stay_global(db: Persistence) -> None:
+    mine = _verb_rule(db, "cat", None, agent="worker")
+    _verb_rule(db, "rm", None, agent="other")
+    _verb_rule(db, "ls", None, agent=None)
+
+    out = _audit(db, agent_id="worker")
+    assert [r["rule_id"] for r in out["verb_rules_unidentified"]] == [mine]
+    assert out["totals"]["unidentifiable_verb_rules"] == 3
+
+    pre = _audit(db, agent_id_prefix="oth")
+    assert {r["agent_id"] for r in pre["verb_rules_unidentified"]} == {"other"}
+
+
+def test_unidentified_truncation_is_reported_and_order_is_deterministic(db: Persistence) -> None:
+    ids = [_verb_rule(db, f"v{i}", None) for i in range(3)]
+    _hit(db, "verb", ids[2])
+
+    out = _audit(db, limit=2)
+
+    assert out["truncated"] is True
+    assert out["verb_rules_unidentified_truncated"] is True
+    assert out["rows"] == []
+    assert [r["rule_id"] for r in out["verb_rules_unidentified"]] == [ids[2], ids[0]]
+    full = _audit(db, limit=5)
+    assert full["truncated"] is False
+    assert full["verb_rules_unidentified_truncated"] is False
+
+
+def test_verb_rule_with_sentinel_source_prompt_is_inert_and_not_active(db: Persistence) -> None:
+    from shell_runner.shellprep import SENTINEL_PREFIX
+
+    live = _verb_rule(db, "rm", _prompt(db, PH_TEMPLATE))
+    inert = _verb_rule(db, "cat", _prompt(db, f"cat <cwd_path> {SENTINEL_PREFIX}1"))
+
+    out = _audit(db)
+
+    rows = {r["rule_id"]: r for r in out["rows"]}
+    assert rows[inert]["inert"] is True
+    assert rows[live]["inert"] is False
+    assert out["totals"]["placeholder_rules"] == 1
+    assert out["totals"]["inert_placeholder_rules"] == 1
+    assert out["totals"]["active_verb_rules"] == 1
+
+
+def test_inert_sentinel_template_without_placeholder_is_not_an_active_rule(
+    db: Persistence,
+) -> None:
+    from shell_runner.shellprep import SENTINEL_PREFIX
+
+    rid = _template_rule(db, "git status", "worker")
+    _template_rule(db, "ls", "worker")
+    with db._write_conn() as conn:
+        conn.execute(
+            "UPDATE template_approvals SET template = ? WHERE id = ?",
+            (f"echo {SENTINEL_PREFIX}1", rid),
+        )
+    assert _audit(db)["totals"]["active_template_rules"] == 1
+
+
+def test_hits_ignore_unrelated_and_out_of_scope_rules(db: Persistence) -> None:
+    mine = _template_rule(db, PH_TEMPLATE, "worker")
+    other = _template_rule(db, PH_TEMPLATE_2, "other")
+    _hit(db, "template", mine)
+    _hit(db, "template", other)
+    _hit(db, "template", 9999)  # deleted rule
+    out = _audit(db, agent_id="worker")
+    assert [(r["rule_id"], r["hits"]) for r in out["rows"]] == [(mine, 1)]
+
+
+def test_audit_leaves_no_open_transaction_and_writes_nothing(db: Persistence) -> None:
+    _template_rule(db, PH_TEMPLATE, "worker")
+    _verb_rule(db, "cat", None)
+    before = db.audit_query(mode="rows", limit=100)["count"]
+    _audit(db)
+    with db._write_conn() as conn:
+        assert conn.in_transaction is False
+    assert db.audit_query(mode="rows", limit=100)["count"] == before
+
+
 def test_sentinel_plus_placeholder_row_is_inert_and_not_active(db: Persistence) -> None:
     from shell_runner.shellprep import SENTINEL_PREFIX
 
@@ -304,6 +383,23 @@ def test_route_exposes_totals(client: TestClient, db: Persistence, tmp_path: Pat
     assert body["mode"] == "placeholder_rules"
     assert body["rows"][0]["hits"] == 1
     assert body["totals"]["placeholder_rules"] == 1
+
+
+def test_route_exposes_unidentified_verb_rules(client: TestClient, db: Persistence) -> None:
+    _verb_rule(db, "cat", None)
+    body = client.post("/audit", json={"mode": "placeholder_rules"}).json()
+    assert [r["verb"] for r in body["verb_rules_unidentified"]] == ["cat"]
+    assert body["verb_rules_unidentified_truncated"] is False
+
+
+def test_route_keeps_ignored_notes_for_empty_time_bounds(
+    client: TestClient, db: Persistence
+) -> None:
+    resp = client.post("/audit", json={"mode": "placeholder_rules", "since": "", "until": ""})
+    assert resp.status_code == 200, resp.text
+    notes = " ".join(resp.json()["notes"])
+    assert "since ignored" in notes
+    assert "until ignored" in notes
 
 
 def test_route_ignores_malformed_since_until(client: TestClient, db: Persistence) -> None:

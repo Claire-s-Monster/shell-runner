@@ -3352,7 +3352,8 @@ async def audit_route(body: AuditRequest) -> AuditResponse:
     """
     if body.mode == "placeholder_rules":
         # since/until do not apply: pass them through unparsed so the mode notes them as ignored
-        since, until = body.since or None, body.until or None
+        # (an explicit empty string is still "supplied", so it keeps its ignored note)
+        since, until = body.since, body.until
     else:
         try:
             since = parse_time_bound(body.since) if body.since else None

@@ -324,6 +324,9 @@ class AuditResponse(BaseModel):
     truncated: bool
     rows: list[dict] | None = None
     totals: dict | None = None  # placeholder_rules mode: per-kind and overall rule counts
+    # placeholder_rules mode: verb rules whose source prompt is gone (cannot be classified)
+    verb_rules_unidentified: list[dict] | None = None
+    verb_rules_unidentified_truncated: bool | None = None
     summary: list[dict] | None = None
     revocations: int | None = None  # summary mode: rule revocations in the window
     decisions: int | None = None  # summary mode: prompt decisions in the window

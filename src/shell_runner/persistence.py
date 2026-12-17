@@ -3537,108 +3537,147 @@ class Persistence:
         Read-only. A template rule is listed when its template has a placeholder. A verb
         rule stores no template, so it is judged by the normalized_template of the prompt
         it was approved from (approved_via_prompt_id); a rule whose prompt is gone or was
-        never linked cannot be identified and is not listed. Hits count only
-        approval_rule_outcome='honoured' calls. `totals` ignore limit and agent filters.
+        never linked cannot be identified and is listed under verb_rules_unidentified.
+        Hits count only approval_rule_outcome='honoured' calls and are aggregated only for
+        the rules that pass the agent filters. `totals` ignore limit and agent filters;
+        active_* counts exclude inert rules (sentinel-bearing templates the matchers
+        always reject). All reads share one SQLite snapshot (read transaction, no writes).
         """
         from .normalizer import PATH_PLACEHOLDERS, reuse_block_reason  # circular at import time
 
-        hits = {
-            (r["approval_rule_kind"], r["approval_rule_id"]): (r["n"], r["last_used"])
-            for r in conn.execute(
-                "SELECT approval_rule_kind, approval_rule_id, COUNT(*) AS n, MAX(ts) AS last_used "
-                "FROM shell_calls WHERE approval_rule_outcome = 'honoured' "
-                "AND approval_rule_kind IN ('template', 'template_global', 'verb') "
-                "GROUP BY approval_rule_kind, approval_rule_id"
-            )
-        }
-        templates = conn.execute(
-            "SELECT id, template, agent_id, approved_at, approved_by FROM template_approvals"
-        ).fetchall()
-        verbs = conn.execute(
-            "SELECT v.id, v.verb, v.cwd_prefix, v.agent_id, v.approved_at, v.approved_by, "
-            "p.normalized_template AS template "
-            "FROM verb_approvals v LEFT JOIN pending_prompts p ON p.id = v.approved_via_prompt_id"
-        ).fetchall()
-
-        by_kind = {"template": 0, "template_global": 0, "verb": 0}
-        found: list[dict[str, Any]] = []
-        inert_count = 0
-        unidentified: list[dict[str, Any]] = []
-        for r in [*templates, *verbs]:
-            template = r["template"]
-            is_verb = "verb" in r.keys()  # noqa: SIM118  (sqlite3.Row has no __contains__)
-            if is_verb and template is None:
-                n, last_used = hits.get(("verb", r["id"]), (0, None))
-                unidentified.append(
-                    {
-                        "rule_id": r["id"],
-                        "verb": r["verb"],
-                        "cwd_prefix": r["cwd_prefix"],
-                        "agent_id": r["agent_id"],
-                        "approved_at": r["approved_at"],
-                        "hits": n,
-                        "last_used": last_used,
-                    }
-                )
-                continue
-            if reuse_block_reason(template) is None:
-                continue
-            # match_template_approval: only SQL NULL is global; '' is an ordinary agent id.
-            kind = (
-                "verb" if is_verb else ("template_global" if r["agent_id"] is None else "template")
-            )
-            inert = not is_verb and template_has_sentinel(template)  # matcher always rejects
-            if inert:
-                inert_count += 1
-            else:
-                by_kind[kind] += 1
-            n, last_used = hits.get((kind, r["id"]), (0, None))
-            row: dict[str, Any] = {
-                "kind": kind,
-                "rule_id": r["id"],
-                "template": template,
-                "agent_id": r["agent_id"],
-                "approved_at": r["approved_at"],
-                "approved_by": r["approved_by"],
-                "tokens": [p for p in PATH_PLACEHOLDERS if p in template],
-                "hits": n,
-                "last_used": last_used,
-                "inert": inert,
-            }
-            if inert:
-                row["inert_reason"] = (
-                    "template holds a masking sentinel; the matcher never honours it"
-                )
-            if is_verb:
-                row["verb"] = r["verb"]
-                row["cwd_prefix"] = r["cwd_prefix"]
-            found.append(row)
-
-        def _wanted(row: dict[str, Any]) -> bool:
-            owner = row["agent_id"]
+        def _wanted(owner: str | None) -> bool:
             if agent_id is not None and owner != agent_id:
                 return False
             return not agent_id_prefix or (owner is not None and owner.startswith(agent_id_prefix))
 
+        conn.execute("BEGIN")  # deferred read transaction: one consistent snapshot
+        try:
+            templates = conn.execute(
+                "SELECT id, template, agent_id, approved_at, approved_by FROM template_approvals"
+            ).fetchall()
+            verbs = conn.execute(
+                "SELECT v.id, v.verb, v.cwd_prefix, v.agent_id, v.approved_at, v.approved_by, "
+                "p.normalized_template AS template "
+                "FROM verb_approvals v "
+                "LEFT JOIN pending_prompts p ON p.id = v.approved_via_prompt_id"
+            ).fetchall()
+
+            by_kind = {"template": 0, "template_global": 0, "verb": 0}
+            found: list[dict[str, Any]] = []
+            inert_count = 0
+            active_templates = 0
+            active_verbs = 0
+            unidentified: list[dict[str, Any]] = []
+            for r in [*templates, *verbs]:
+                template = r["template"]
+                is_verb = "verb" in r.keys()  # noqa: SIM118  (sqlite3.Row has no __contains__)
+                # match_template_approval / match_verb_approval ignore any rule whose
+                # (source) template holds a raw masking sentinel.
+                inert = template is not None and template_has_sentinel(template)
+                if not inert:
+                    if is_verb:
+                        active_verbs += 1
+                    else:
+                        active_templates += 1
+                if is_verb and template is None:
+                    unidentified.append(
+                        {
+                            "rule_id": r["id"],
+                            "verb": r["verb"],
+                            "cwd_prefix": r["cwd_prefix"],
+                            "agent_id": r["agent_id"],
+                            "approved_at": r["approved_at"],
+                            "hits": 0,
+                            "last_used": None,
+                        }
+                    )
+                    continue
+                if reuse_block_reason(template) is None:
+                    continue
+                # match_template_approval: only SQL NULL is global; '' is an ordinary agent id.
+                kind = (
+                    "verb"
+                    if is_verb
+                    else ("template_global" if r["agent_id"] is None else "template")
+                )
+                if inert:
+                    inert_count += 1
+                else:
+                    by_kind[kind] += 1
+                row: dict[str, Any] = {
+                    "kind": kind,
+                    "rule_id": r["id"],
+                    "template": template,
+                    "agent_id": r["agent_id"],
+                    "approved_at": r["approved_at"],
+                    "approved_by": r["approved_by"],
+                    "tokens": [p for p in PATH_PLACEHOLDERS if p in template],
+                    "hits": 0,
+                    "last_used": None,
+                    "inert": inert,
+                }
+                if inert:
+                    row["inert_reason"] = (
+                        "template holds a masking sentinel; the matcher never honours it"
+                    )
+                if is_verb:
+                    row["verb"] = r["verb"]
+                    row["cwd_prefix"] = r["cwd_prefix"]
+                found.append(row)
+
+            wanted_rows = [r for r in found if _wanted(r["agent_id"])]
+            wanted_unid = [r for r in unidentified if _wanted(r["agent_id"])]
+
+            # Hits only for the rules in scope (not the whole shell_calls history).
+            ids_by_kind: dict[str, list[int]] = {"template": [], "template_global": [], "verb": []}
+            for r in wanted_rows:
+                ids_by_kind[r["kind"]].append(r["rule_id"])
+            ids_by_kind["verb"].extend(r["rule_id"] for r in wanted_unid)
+            hits: dict[tuple[str, int], tuple[int, str | None]] = {}
+            for hit_kind, ids in ids_by_kind.items():
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for h in conn.execute(
+                        "SELECT approval_rule_id, COUNT(*) AS n, MAX(ts) AS last_used "  # noqa: S608
+                        "FROM shell_calls WHERE approval_rule_outcome = 'honoured' "
+                        f"AND approval_rule_kind = ? AND approval_rule_id IN ({marks}) "
+                        "GROUP BY approval_rule_id",
+                        (hit_kind, *chunk),
+                    ):
+                        hits[(hit_kind, h["approval_rule_id"])] = (h["n"], h["last_used"])
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+
+        for r in [*wanted_rows, *wanted_unid]:
+            n, last_used = hits.get((r.get("kind", "verb"), r["rule_id"]), (0, None))
+            r["hits"], r["last_used"] = n, last_used
+
         shown = sorted(
-            (r for r in found if _wanted(r)),
+            wanted_rows,
             key=lambda r: (-r["hits"], r["approved_at"], r["kind"], r["rule_id"]),
         )
+        unid_shown = sorted(
+            wanted_unid, key=lambda r: (-r["hits"], r["approved_at"], r["verb"], r["rule_id"])
+        )
+        unid_truncated = len(unid_shown) > limit
         result: dict[str, Any] = {
             "rows": shown[:limit],
             "count": min(len(shown), limit),
-            "truncated": len(shown) > limit,
+            "truncated": len(shown) > limit or unid_truncated,
             "totals": {
                 "by_kind": by_kind,
                 "placeholder_rules": len(found) - inert_count,
                 "inert_placeholder_rules": inert_count,
                 "unidentifiable_verb_rules": len(unidentified),
-                "active_template_rules": len(templates),
-                "active_verb_rules": len(verbs),
+                "active_template_rules": active_templates,
+                "active_verb_rules": active_verbs,
             },
         }
         if unidentified:
-            result["verb_rules_unidentified"] = unidentified[:limit]
+            result["verb_rules_unidentified"] = unid_shown[:limit]
+            result["verb_rules_unidentified_truncated"] = unid_truncated
             result["notes"] = [
                 f"{len(unidentified)} verb rule(s) have no linked or surviving source prompt, "
                 "so they cannot be classified and may still auto-approve."

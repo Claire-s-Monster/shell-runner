@@ -500,6 +500,15 @@ def test_mcp_audit_placeholder_rules_mode(client: TestClient) -> None:
             approved_via_prompt_id=None,
             approved_by="primary",
         )
+        Persistence._insert_verb_approval(
+            conn,
+            verb="cat",
+            cwd_prefix="/work",
+            agent_id=None,
+            approved_tier=2,
+            approved_via_prompt_id=None,
+            approved_by="primary",
+        )
     resp = client.post(
         "/mcp",
         json={
@@ -511,6 +520,10 @@ def test_mcp_audit_placeholder_rules_mode(client: TestClient) -> None:
     )
     out = json.loads(resp.json()["result"]["content"][0]["text"])
     assert out["mode"] == "placeholder_rules"
+    assert [(r["verb"], r["cwd_prefix"]) for r in out["verb_rules_unidentified"]] == [
+        ("cat", "/work")
+    ]
+    assert out["verb_rules_unidentified_truncated"] is False
     assert [(r["kind"], r["hits"], r["tokens"]) for r in out["rows"]] == [
         ("template_global", 0, ["<cwd_path>"])
     ]
