@@ -1361,6 +1361,16 @@ right after the catalog, on every repo:
     `policy.toml` or a `detected.toml` that never loaded refuses them all.
   - Unparseable text, a heredoc, `sh -c`/`eval` bodies or interpreter `-c` code that names a
     merge route refuse while the gated set is non-empty. Non-gated repos merge as before.
+- **`agent_gate_gated_approve`** (non-promotable T0): a PR approval in a gated repo (same
+  repo resolution and unknown-repo rule as merges): `gh pr review --approve`/`-a`, REST
+  `POST repos/{o}/{r}/pulls/{n}/reviews` and `.../reviews/{id}/events` with `event=APPROVE`
+  (`-f`/`-F`/`--field`/`--raw-field`, JSON `-d`, case-insensitive; `gh api`/`curl`/`wget`/
+  HTTPie), GraphQL `addPullRequestReview`/`submitPullRequestReview` with `APPROVE`. Fails
+  closed when the event cannot be read (`--input FILE|-`, `-d @-`, `$VARS`, `$(..)`). COMMENT /
+  REQUEST_CHANGES, GET reads and non-gated repos are unchanged. Limits as for merges:
+  aliases, scripts and programs are not analysed (inline `-c` code and heredocs naming a
+  review route refuse unless the event is a literal COMMENT / REQUEST_CHANGES). The reason
+  ends with `; the owner approves gated repos by hand`.
 - **`agent_gate_gated_ref`**: `gh api` / `curl` / `wget` / HTTPie writes (any method but
   GET/HEAD) to `repos/{o}/{r}/git/refs` (create, update or delete any branch or tag, feature
   branches included), to `repos/{o}/{r}/branches/*/protection` and to `rulesets` (repo or org),
@@ -1428,6 +1438,16 @@ the command (`agent_gate_config_error`).
   subcommands that change branches.
 - Repos gated only by a GitHub ruleset that mcp-git has not recorded in `detected.toml`
   yet are not known to the gate (no ruleset lookup).
+- Approvals: a review route held in an unknown variable or `$(...)` path is not failed
+  closed (same as the merge gate).
+- Approvals: a `--input`/`-d @file` body overwritten earlier in the same command line is read
+  at classify time (same as ref writes).
+- Approvals: library calls (PyGithub, octokit) and scripts are not analysed.
+- Approvals: `gh alias` expansions are not resolved (gh keeps aliases in its own config); only
+  literal `gh pr review --approve` is matched. A body file over 1 MiB counts as unreadable
+  (refused), and a body file replaced between classify and run is not re-checked.
+- Approvals: GraphQL review mutations cannot resolve the repo, so with any gated repo they are
+  denied for every repo when the event is APPROVE or undeterminable, or the text says `approve`.
 - Scripts, `make` or `pixi` tasks that write to protected paths or merge: only the command
   line is analysed. Dynamic targets (`$VAR`, `$(..)`, braces, classes) are left to
   `path_guard`; a bare `patch < diff` names its files only inside the diff; `curl -O` and
