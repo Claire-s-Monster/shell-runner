@@ -284,7 +284,6 @@ def test_config_is_read_once_per_evaluate(
         "gh pr view 5",
         "gh issue list",
         "gh pr checkout 5",
-        "gh co 5",
         "gh api repos/o/r/pulls/5",
         "gh -R o/r pr view 5",
         "gh --version",
@@ -431,10 +430,11 @@ def test_load_reads_a_file(tmp_path: Path) -> None:
         ("pr merge $1 --squash", ["5"], ["pr", "merge", "5", "--squash"]),
         ("pr review $1 -R $2", ["5", "o/r"], ["pr", "review", "5", "-R", "o/r"]),
         ("pr 'view me'", [], ["pr", "view me"]),
-        ("pr merge $1", [], ["pr", "merge", "$1"]),  # gh refuses to run it; stay conservative
+        ("pr merge $1", [], None),  # gh refuses to run it: unresolvable
+        ("pr view $2", ["1"], None),
     ],
 )
-def test_expansion_mirrors_gh(value: str, args: list[str], expected: list[str]) -> None:
+def test_expansion_mirrors_gh(value: str, args: list[str], expected: list[str] | None) -> None:
     assert agent_gate._expand_gh_alias(value, args) == expected
 
 
@@ -443,9 +443,307 @@ def test_expansion_of_an_unsplittable_value_is_none() -> None:
 
 
 def test_builtin_list_is_complete() -> None:
-    needed = {"alias", "api", "attestation", "auth", "browse", "cache", "co", "codespace"}
+    needed = {"alias", "api", "attestation", "auth", "browse", "cache", "codespace"}
     needed |= {"completion", "config", "extension", "gist", "gpg-key", "issue", "label", "org"}
     needed |= {"pr", "project", "release", "repo", "ruleset", "run", "search", "secret"}
     needed |= {"ssh-key", "status", "variable", "workflow", "help", "version", "copilot"}
-    needed |= {"preview", "agent-task"}
+    needed |= {"preview", "agent-task", "skills", "licenses"}
     assert needed <= agent_gate._GH_BUILTINS
+    assert "co" not in agent_gate._GH_BUILTINS  # a default alias, redefinable
+
+
+# --- review fixes (#230 codex) --------------------------------------------------------
+
+
+def test_co_is_the_default_alias_for_pr_checkout(gated: Path, ghcfg) -> None:
+    _not("gh co 5", gated)  # no config: the default `co: pr checkout`
+    ghcfg("aliases:\n    v: pr view\n")
+    _not("gh co 5", gated)
+
+
+def test_co_redefined_in_the_config_is_expanded(gated: Path, ghcfg) -> None:
+    ghcfg("aliases:\n    co: pr review --approve\n")
+    _hit("gh co 5", gated, CATEGORY_GATED_APPROVE)
+    ghcfg("aliases:\n    co: pr merge\n")
+    _hit("gh co 5", gated, CATEGORY_GATED_MERGE)
+    ghcfg("aliases:\n    co: '!gh pr merge $1'\n")
+    _hit("gh co 5", gated, CATEGORY_GH_ALIAS)
+
+
+def test_co_with_an_unreadable_config_fails_closed(gated: Path) -> None:
+    (Path(os.environ["GH_CONFIG_DIR"]) / "config.yml").mkdir()
+    _hit("gh co 5", gated, CATEGORY_GH_ALIAS)
+
+
+def test_alias_chain_is_t0(gated: Path, ghcfg) -> None:
+    ghcfg("aliases:\n    ap: pr review --approve\n    chain: ap\n    c2: 'ap $1'\n")
+    assert "alias chains" in _hit("gh chain 5", gated, CATEGORY_GH_ALIAS)
+    _hit("gh c2 5", gated, CATEGORY_GH_ALIAS)
+
+
+def test_alias_expanding_to_an_alias_write_is_t0(gated: Path, ghcfg) -> None:
+    ghcfg("aliases:\n    bad: alias set x 'pr merge'\n    bad2: 'alias import -'\n")
+    _hit("gh bad", gated, CATEGORY_GH_ALIAS)
+    _hit("gh bad2", gated, CATEGORY_GH_ALIAS)
+
+
+LAUNCHERS = [
+    "pixi run gh ap 5",
+    "pixi exec gh ap 5",
+    "uv run gh ap 5",
+    "uvx gh ap 5",
+    "npx gh ap 5",
+    "npm exec gh ap 5",
+    "conda run gh ap 5",
+    "mamba run -n x gh ap 5",
+    "cargo run gh ap 5",
+    "poetry run gh ap 5",
+    "pipx run gh ap 5",
+    "env gh ap 5",
+    "nohup gh ap 5",
+    "timeout 5 gh ap 5",
+    "xargs gh ap 5",
+    "sudo gh ap 5",
+    "time gh ap 5",
+    "nice gh ap 5",
+    "command gh ap 5",
+    "exec gh ap 5",
+    "somewrapper gh pr gh ap 5",
+]
+
+
+@pytest.mark.parametrize("command", LAUNCHERS)
+def test_launchers_that_run_gh_are_resolved(gated: Path, ghcfg, command: str) -> None:
+    ghcfg(APPROVE_ALIAS)
+    _hit(command, gated, CATEGORY_GATED_APPROVE)
+
+
+@pytest.mark.parametrize("command", [c.replace(" ap 5", " frobnicate") for c in LAUNCHERS[:-1]])
+def test_launchers_with_an_unknown_word_are_t0(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo gh frobnicate",
+        "printf 'gh %s' frobnicate",
+        "which gh frobnicate",
+        "type gh frobnicate",
+        "man gh frobnicate",
+        "command -v gh frobnicate",
+        "whatis gh frobnicate",
+        "apropos gh frobnicate",
+        "apt install gh frobnicate",
+        "brew install gh frobnicate",
+        "pixi add gh frobnicate",
+        "conda install gh frobnicate",
+        "pip install gh frobnicate",
+    ],
+)
+def test_verbs_that_never_execute_their_arguments_are_exempt(gated: Path, command: str) -> None:
+    _not(command, gated)
+
+
+# --- config source ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "HOME=/x gh ap 5",
+        "env HOME=/x gh ap 5",
+        "export HOME=/x; gh ap 5",
+        "env -i gh ap 5",
+        "env --ignore-environment gh ap 5",
+        "env -u HOME gh ap 5",
+        "env -u GH_CONFIG_DIR gh ap 5",
+        "env --unset=XDG_CONFIG_HOME gh ap 5",
+        "unset GH_CONFIG_DIR; gh ap 5",
+        "sh -c 'HOME=/x gh ap 5'",
+        "sh <<EOF\nexport HOME=/x\ngh ap 5\nEOF",
+    ],
+)
+def test_config_override_anywhere_is_t0(gated: Path, ghcfg, command: str) -> None:
+    ghcfg(APPROVE_ALIAS)
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+def test_home_in_the_command_leaves_builtins_alone(gated: Path) -> None:
+    _not("HOME=/x gh pr view 5", gated)
+    _not("cat $HOME/x; gh pr view 5", gated)
+
+
+def test_relative_config_dir_with_cd_is_t0(gated: Path) -> None:
+    (gated / "relcfg").mkdir()
+    (gated / "relcfg" / "config.yml").write_text(APPROVE_ALIAS)
+    env = {"GH_CONFIG_DIR": "relcfg"}
+    _hit("gh ap 5", gated, CATEGORY_GATED_APPROVE, env)
+    _hit("cd /tmp && gh ap 5", gated, CATEGORY_GH_ALIAS, env)
+    _hit("pushd .. && gh ap 5", gated, CATEGORY_GH_ALIAS, env)
+
+
+def test_config_cache_is_keyed_on_the_path(gated: Path, ghcfg) -> None:
+    ghcfg(APPROVE_ALIAS)
+    ctx = agent_gate._make_ctx(str(gated), {}, Path(os.environ["GH_CONFIG_DIR"]))
+    first = agent_gate._gh_aliases(ctx)
+    ctx.env["GH_CONFIG_DIR"] = str(gated)  # another path: not the cached result
+    assert first == {"ap": "pr review --approve"}
+    assert agent_gate._gh_aliases(ctx) == {}
+
+
+# --- YAML shapes -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "aliases:\n    a: b\naliases:\n    c: d\n",
+        "---\naliases:\n    a: b\n",
+        "aliases:\n    a: b\n---\n",
+        "aliases:\n    a: b\n...\n",
+        "﻿﻿aliases:\n    a: b\n",
+        "﻿---\naliases:\n    a: b\n",
+        "aliases:\n    a: b\n\t# tab\n",
+        "aliases:\n \tb: c\n",
+        "aliases :\n    a: b\n",
+        "'aliases':\n    a: b\n",
+        "%YAML 1.2\naliases:\n    a: b\n",
+        "aliases:\n    a: b     c: d\n",
+        "aliases:\n    a: b\x0b    c: d\n",
+        "aliases:\n    a: b\x00\n",
+    ],
+)
+def test_parser_fails_closed_on_odd_shapes(text: str) -> None:
+    assert parse(text) is None
+
+
+def test_parser_reads_a_plain_bom() -> None:
+    assert parse("﻿aliases:\n    a: pr view\n") == {"a": "pr view"}
+
+
+def test_duplicate_aliases_key_is_t0_end_to_end(gated: Path, ghcfg) -> None:
+    ghcfg("aliases:\n    v: pr view\naliases:\n    ap: pr review --approve\n")
+    _hit("gh v 5", gated, CATEGORY_GH_ALIAS)
+    _not("gh pr view 5", gated)
+
+
+# --- -R=o/r and friends ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flag", ["-R=o/r", "-Ro/r", "--repo=o/r", "-R o/r", "--repo o/r"])
+def test_repo_flag_forms_name_the_repo(gated: Path, plain: Path, ghcfg, flag: str) -> None:
+    ghcfg(APPROVE_ALIAS + "    mg: pr merge\n")
+    for cwd in (gated, plain):
+        _hit(f"gh pr merge 5 {flag}", cwd, CATEGORY_GATED_MERGE)
+        _hit(f"gh pr review 5 --approve {flag}", cwd, CATEGORY_GATED_APPROVE)
+        _hit(f"gh ap 5 {flag}", cwd, CATEGORY_GATED_APPROVE)
+        _hit(f"gh mg 5 {flag}", cwd, CATEGORY_GATED_MERGE)
+
+
+@pytest.mark.parametrize("flag", ["-R=x/y", "-Rx/y", "--repo=x/y"])
+def test_repo_flag_forms_name_another_repo(gated: Path, ghcfg, flag: str) -> None:
+    ghcfg(APPROVE_ALIAS)
+    _not(f"gh pr merge 5 {flag}", gated)
+    _not(f"gh pr review 5 --approve {flag}", gated)
+    _not(f"gh ap 5 {flag}", gated)
+
+
+def test_opt_value_strips_the_equals_of_a_short_option() -> None:
+    assert agent_gate._opt_value(["-R=o/r"], 0, "-R", "--repo") == "o/r"
+    assert agent_gate._opt_value(["-Ro/r"], 0, "-R", "--repo") == "o/r"
+    assert agent_gate._opt_value(["--repo=o/r"], 0, "-R", "--repo") == "o/r"
+
+
+# --- stdin scripts, heredocs, alias-write variants ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -s <<EOF\ngh ap 5\nEOF",
+        "sh <<EOF\ngh -R o/r ap 5\nEOF",
+        "sh <<< 'gh ap 5'",
+        'bash <<< "gh frobnicate"',
+        "echo 'gh ap 5' | sh",
+        "printf 'gh ap 5\\n' | bash -s",
+        "echo 'gh ap 5' | sh -s -- x",
+        "cat <<EOF | sh\ngh ap 5\nEOF",
+        "python3 - <<EOF\nimport os\nos.system('gh ap 5')\nEOF",
+        "echo 'gh ap 5' | . /dev/stdin",
+        "echo 'gh ap 5' | source /dev/stdin",
+        "cat <<EOF\ngh ap 5\nEOF",  # any heredoc text is judged as the other hidden scans do
+    ],
+)
+def test_hidden_or_stdin_gh_word_is_t0_while_gated(gated: Path, ghcfg, command: str) -> None:
+    ghcfg("aliases:\n    v: pr view\n")  # even a benign alias is not resolved in hidden text
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh <<EOF\ngh pr view 5\nEOF",
+        "echo 'gh pr view 5' | sh",
+        "bash script.sh && gh v 5",
+    ],
+)
+def test_builtins_and_plain_text_are_not_t0(gated: Path, ghcfg, command: str) -> None:
+    ghcfg("aliases:\n    v: pr view\n")
+    _not(command, gated)
+
+
+def test_hidden_gh_word_is_allowed_when_nothing_is_gated(gate: Path, nowhere: Path) -> None:
+    _write(gate / "policy.toml", EMPTY_POLICY)
+    _not("sh <<EOF\ngh ap 5\nEOF", nowhere)
+    _not("echo 'gh ap 5' | sh", nowhere)
+
+
+ALIAS_WRITE_VARIANTS = [
+    "gh alias set --clobber x 'pr merge'",
+    "gh  alias   set x y",
+    "gh alias \\\n  set x y",
+    "gh \\\n alias set x y",
+    "gh alias import --clobber -",
+    "gh alias delete --all",
+    "sh <<EOF\ngh alias set --clobber x y\nEOF",
+    "sh <<EOF\ngh  alias   set x y\nEOF",
+    "sh <<EOF\ngh alias \\\n  set x y\nEOF",
+    "bash <<< 'gh alias \\\n set x y'",
+    "cat <<EOF | sh\ngh alias delete x\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", ALIAS_WRITE_VARIANTS)
+def test_alias_write_variants_are_t0_everywhere(gated: Path, plain: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+    _hit(command, plain, CATEGORY_GH_ALIAS)
+
+
+def test_printed_alias_write_is_a_known_fail_closed_false_positive(
+    gated: Path, plain: Path
+) -> None:
+    command = "python -c 'print(\"gh alias set\")'"
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+    _hit(command, plain, CATEGORY_GH_ALIAS)
+
+
+# --- argv reconstruction -----------------------------------------------------------------
+
+
+def test_double_dash_before_the_alias_is_t0(gated: Path, ghcfg) -> None:
+    ghcfg(APPROVE_ALIAS)
+    _hit("gh -- ap 5", gated, CATEGORY_GH_ALIAS)
+    _hit("gh -R o/r -- ap 5", gated, CATEGORY_GH_ALIAS)
+
+
+def test_unresolved_placeholder_is_t0(gated: Path, ghcfg) -> None:
+    ghcfg("aliases:\n    mg: 'pr merge $1'\n    two: 'pr merge $1 $2'\n")
+    assert "cannot be parsed" in _hit("gh mg", gated, CATEGORY_GH_ALIAS)
+    _hit("gh two 5", gated, CATEGORY_GH_ALIAS)
+    _hit("gh mg 5", gated, CATEGORY_GATED_MERGE)
+
+
+def test_double_dash_after_the_alias_is_an_argument(gated: Path, ghcfg) -> None:
+    ghcfg("aliases:\n    mg: pr merge\n")
+    _hit("gh mg -- 5", gated, CATEGORY_GATED_MERGE)
