@@ -1368,9 +1368,42 @@ right after the catalog, on every repo:
   HTTPie), GraphQL `addPullRequestReview`/`submitPullRequestReview` with `APPROVE`. Fails
   closed when the event cannot be read (`--input FILE|-`, `-d @-`, `$VARS`, `$(..)`). COMMENT /
   REQUEST_CHANGES, GET reads and non-gated repos are unchanged. Limits as for merges:
-  aliases, scripts and programs are not analysed (inline `-c` code and heredocs naming a
-  review route refuse unless the event is a literal COMMENT / REQUEST_CHANGES). The reason
-  ends with `; the owner approves gated repos by hand`.
+  scripts and programs are not analysed (inline `-c` code and heredocs naming a
+  review route refuse unless the event is a literal COMMENT / REQUEST_CHANGES); gh aliases
+  are resolved by `agent_gate_gh_alias` below. The reason ends with `; the owner approves
+  gated repos by hand`.
+- **`agent_gate_gh_alias`** (non-promotable T0): gh aliases cannot hide a gated merge or
+  approval (`gh alias set ap 'pr review --approve'; gh ap 5`).
+  - On every repo, gated or not: `gh alias set` (`--shell`/`-s` included), `gh alias import`
+    (`-` / stdin included) and `gh alias delete`, also inside `sh -c`, inline `-c` code and
+    heredocs (a text match on `gh ... alias ... set|import|delete`). `gh alias list` stays
+    allowed. The reason ends with `; the owner manages gh aliases by hand`.
+  - While the gated set is non-empty (or the gate state is untrusted): `gh <word>`, where
+    `<word>` is the first non-option word after the gh global options (`-R`, `--repo`,
+    `--hostname`), is left alone when it is a gh top-level command (a fixed list in
+    `agent_gate.py`: `alias`, `api`, `pr`, `issue`, `co`, ... `copilot`, `agent-task`).
+    Otherwise it is looked up in the gh config (`$GH_CONFIG_DIR/config.yml`, else
+    `$XDG_CONFIG_HOME/gh/config.yml`, else `~/.config/gh/config.yml`; request env first, then
+    the server's; a missing file means no aliases; read at most once per command) and expanded
+    the way gh does (`$1`... are replaced and the remaining arguments appended; a value with
+    no `$` takes all arguments). The expansion then goes through the merge and approve checks,
+    so an alias that merges or approves is refused as `agent_gate_gated_merge` /
+    `agent_gate_gated_approve` (and `gh api` / `gh repo sync` expansions are checked too).
+  - Fail closed as `agent_gate_gh_alias`: a shell alias (`!...`); an unknown word (not a
+    builtin, not an alias: a typo, or an **installed gh extension**, which therefore counts
+    as unknown and is refused in gated setups); a config that cannot be read or parsed
+    (over 1 MiB, an OS error, an unsupported YAML shape) when the word is not a builtin;
+    and any command line that assigns `GH_CONFIG_DIR=` or `XDG_CONFIG_HOME=` (prefix
+    assignment, `env`, `export`, an earlier assignment), since the config is then unknown.
+    Builtins such as `gh pr view` are never affected by the config.
+  - The config is read with a small built-in parser (no YAML dependency): the top-level
+    `aliases:` key with `name: value` lines at one indent; plain, single-quoted (`''`
+    escape) and double-quoted (`\"`, `\\` escapes only) one-line values; comments and blank
+    lines ignored; `aliases: {}` is empty. Block scalars, flow maps or lists, anchors,
+    aliases, tags, multi-line values, quoted keys, duplicate names and other escapes are
+    unparseable (fail closed). Not-gated setups behave as before: nothing is expanded.
+  - A verb that only names `gh` (`echo gh x`, `pixi add gh x`, `which`, `man`, package
+    managers) is not resolved.
 - **`agent_gate_gated_ref`**: `gh api` / `curl` / `wget` / HTTPie writes (any method but
   GET/HEAD) to `repos/{o}/{r}/git/refs` (create, update or delete any branch or tag, feature
   branches included), to `repos/{o}/{r}/branches/*/protection` and to `rulesets` (repo or org),
@@ -1443,9 +1476,14 @@ the command (`agent_gate_config_error`).
 - Approvals: a `--input`/`-d @file` body overwritten earlier in the same command line is read
   at classify time (same as ref writes).
 - Approvals: library calls (PyGithub, octokit) and scripts are not analysed.
-- Approvals: `gh alias` expansions are not resolved (gh keeps aliases in its own config); only
-  literal `gh pr review --approve` is matched. A body file over 1 MiB counts as unreadable
-  (refused), and a body file replaced between classify and run is not re-checked.
+- Approvals: a body file over 1 MiB counts as unreadable (refused), and a body file replaced
+  between classify and run is not re-checked.
+- gh aliases: only the aliases in the gh config file the gate can find are expanded (see
+  `agent_gate_gh_alias`); an alias defined in a config the gate cannot know (a different
+  `GH_CONFIG_DIR` set outside the command line, e.g. in a wrapper script) is not seen, and
+  `gh <word>` run through a verb the gate does not recognise as a wrapper
+  (`find -exec gh ap {} \;`) is only judged by its text. `pixi add gh x`-style commands
+  (package managers, `echo`, `which`, ...) that merely name `gh` are not resolved.
 - Approvals: GraphQL review mutations cannot resolve the repo, so with any gated repo they are
   denied for every repo when the event is APPROVE or undeterminable, or the text says `approve`.
 - Scripts, `make` or `pixi` tasks that write to protected paths or merge: only the command

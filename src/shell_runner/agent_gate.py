@@ -35,6 +35,16 @@ PR2 adds three more T0 categories:
 * agent_gate_protected_write: a shell write into a mode = "deny" [[protected]] path, or
   into the .git dir, of a deny repo (policy_globs; unknown repos refuse).
 
+PR2 follow-ups add two more T0 categories:
+
+* agent_gate_gated_approve: a PR approval (gh pr review --approve, the REST / GraphQL review
+  routes) when the target repo is gated (same unknown-repo rule as merges);
+* agent_gate_gh_alias: `gh alias set|import|delete` on every repo (an alias can hide a gated
+  merge or approval); in a gated setup also a `gh <word>` that is not a gh command and is a
+  shell alias, an unknown word, or cannot be resolved (config unreadable / unparseable, or
+  GH_CONFIG_DIR / XDG_CONFIG_HOME assigned in the command). A config alias that expands to a
+  merge or approval is refused as agent_gate_gated_merge / agent_gate_gated_approve.
+
 FAIL CLOSED: evaluate() never raises and never passes on an error. Like rules.py this is
 best-effort shell parsing (an accident guardrail, not a sandbox); see README "Agent gate".
 
@@ -52,6 +62,7 @@ import glob
 import itertools
 import os
 import re
+import shlex
 import threading
 import tomllib
 import urllib.parse
@@ -85,6 +96,7 @@ CATEGORY_GATED_MERGE = "agent_gate_gated_merge"
 CATEGORY_GATED_REF = "agent_gate_gated_ref"
 CATEGORY_GATED_APPROVE = "agent_gate_gated_approve"
 CATEGORY_PROTECTED_WRITE = "agent_gate_protected_write"
+CATEGORY_GH_ALIAS = "agent_gate_gh_alias"
 
 PROTECTED_BRANCHES = frozenset({"main", "development"})
 
@@ -399,6 +411,9 @@ class _Ctx:
     deny_prefixes: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
     dir_roots: dict[str, str | None] = field(default_factory=dict)  # dir -> work-tree root
     repos: dict[str, _RepoInfo] = field(default_factory=dict)  # root -> repo info
+    gh_config_set: bool = False  # GH_CONFIG_DIR / XDG_CONFIG_HOME is assigned in the command
+    gh_aliases_read: bool = False  # the gh config was read (once per evaluate)
+    gh_aliases: dict[str, str] | None = None  # None: unreadable or unparseable
 
     @property
     def commit_gated(self) -> bool:
@@ -2446,6 +2461,249 @@ def _hints_approve(text: str, ctx: _Ctx) -> bool:
     return bool(_APPROVE_WORD_RE.search(text) or not _SAFE_EVENT_RE.search(text))
 
 
+# --- gh aliases (#228) ----------------------------------------------------------
+
+_ALIAS_HINT = "; the owner manages gh aliases by hand"
+_ALIAS_HINT_RE = re.compile(r"\bgh\b[^\n]*\balias\b[^\n]*\b(?:set|import|delete)\b")
+_GH_ALIAS_WRITES = frozenset({"set", "import", "delete"})
+_GH_CONFIG_ENV_RE = re.compile(r"(?<!\w)(?:GH_CONFIG_DIR|XDG_CONFIG_HOME)=")
+# the top-level commands of gh (an alias cannot shadow one); anything else is an alias, an
+# installed extension, or a typo: unknown, so refused while the gated set is non-empty
+_GH_BUILTINS = frozenset(
+    {
+        "agent-task", "alias", "api", "attestation", "auth", "browse", "cache", "co",
+        "codespace", "completion", "config", "copilot", "extension", "gist", "gpg-key", "help",
+        "issue", "label", "org", "pr", "preview", "project", "release", "repo", "ruleset",
+        "run", "search", "secret", "ssh-key", "status", "variable", "version", "workflow",
+    }
+)  # fmt: skip
+# leading verbs that only print or install `gh`, never run it (`pixi add gh`, `echo gh x`)
+_GH_NON_RUNNERS = frozenset(
+    {
+        "echo", "printf", "which", "whereis", "type", "man", "apt", "apt-get", "apt-cache",
+        "brew", "pixi", "conda", "mamba", "micromamba", "pip", "pip3", "uv", "npm", "cargo",
+        "dnf", "yum", "apk", "pacman", "snap",
+    }
+)  # fmt: skip
+_ALIASES_KEY_RE = re.compile(r"^aliases:[ \t]*(.*)$")
+_ALIAS_ENTRY_RE = re.compile(r"^( +)([A-Za-z0-9_.-]+):(?:[ \t]+(.*))?$")
+_TRAILING_COMMENT_RE = re.compile(r"\s+#.*$")
+_YAML_INDICATORS = "|>{[&*!%@`,?#"
+
+
+def _hints_alias(text: str) -> bool:
+    """`text` may run `gh alias set|import|delete` (refused in every repo)."""
+    return bool(_ALIAS_HINT_RE.search(text))
+
+
+def _quoted_scalar(text: str, quote: str) -> str | None:
+    """A single- (`''` escape) or double-quoted (`\\"` and `\\\\` escapes) one-line scalar,
+    optionally followed by a comment (None: unterminated, other escapes, trailing text)."""
+    out: list[str] = []
+    i = 1
+    while i < len(text):
+        c = text[i]
+        if c == quote and quote == "'" and text[i + 1 : i + 2] == "'":
+            out.append("'")
+            i += 2
+        elif c == quote:
+            tail = text[i + 1 :]
+            return "".join(out) if not tail.strip() or _TRAILING_COMMENT_RE.match(tail) else None
+        elif c == "\\" and quote == '"':
+            if text[i + 1 : i + 2] not in ('"', "\\"):
+                return None
+            out.append(text[i + 1])
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return None
+
+
+def _yaml_scalar(text: str) -> str | None:
+    """A plain, single- or double-quoted one-line scalar (None: any other YAML shape)."""
+    if not text or text[0] in _YAML_INDICATORS:
+        return None
+    if text[0] in "'\"":
+        return _quoted_scalar(text, text[0])
+    if text == "-" or text.startswith("- "):
+        return None
+    plain = _TRAILING_COMMENT_RE.sub("", text).rstrip()
+    return None if ": " in plain or plain.endswith(":") else plain
+
+
+def _parse_gh_aliases(text: str) -> dict[str, str] | None:
+    """The `aliases:` map of a gh config.yml (None: a shape this parser does not read, so the
+    aliases are unknown). Only `name: scalar` lines at one indent under a top-level
+    `aliases:` are read; block scalars, flow maps / lists, anchors, tags, multi-line and
+    quoted keys, duplicate names and a flow-style document all fail closed."""
+    lines = text.splitlines()
+    first = next((ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")), "")
+    if first.startswith(("{", "[", '"aliases"', "'aliases'")):
+        return None
+    start = next((i for i, ln in enumerate(lines) if _ALIASES_KEY_RE.match(ln)), None)
+    if start is None:
+        return {}
+    key = _ALIASES_KEY_RE.match(lines[start])
+    rest = _TRAILING_COMMENT_RE.sub("", key.group(1) if key else "").strip()
+    if rest.startswith("#"):
+        rest = ""
+    if rest:
+        return {} if rest == "{}" else None
+    out: dict[str, str] = {}
+    indent: int | None = None
+    for line in lines[start + 1 :]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            break
+        entry = _ALIAS_ENTRY_RE.match(line)
+        if entry is None:
+            return None
+        indent = len(entry.group(1)) if indent is None else indent
+        value = _yaml_scalar((entry.group(3) or "").strip())
+        if len(entry.group(1)) != indent or entry.group(2) in out or value is None:
+            return None
+        out[entry.group(2)] = value
+    return out
+
+
+def _load_gh_aliases(path: Path) -> dict[str, str] | None:
+    """The aliases of the gh config at `path`: {} when the file does not exist, None when it
+    cannot be read (oversize, OSError) or parsed."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(_MAX_BODY_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    if len(data) > _MAX_BODY_BYTES:
+        return None
+    return _parse_gh_aliases(data.decode("utf-8", errors="replace"))
+
+
+def _gh_config_file(ctx: _Ctx) -> Path:
+    """$GH_CONFIG_DIR/config.yml, else $XDG_CONFIG_HOME/gh/config.yml, else
+    ~/.config/gh/config.yml (the request env first, then the server's)."""
+
+    def env(name: str) -> str:
+        return ctx.env.get(name) or os.environ.get(name) or ""
+
+    if env("GH_CONFIG_DIR"):
+        path = Path(env("GH_CONFIG_DIR")) / "config.yml"
+    elif env("XDG_CONFIG_HOME"):
+        path = Path(env("XDG_CONFIG_HOME")) / "gh" / "config.yml"
+    else:
+        home = ctx.homes[0] if ctx.homes else os.path.expanduser("~")
+        path = Path(home) / ".config" / "gh" / "config.yml"
+    return Path(ctx.cwd) / path
+
+
+def _gh_aliases(ctx: _Ctx) -> dict[str, str] | None:
+    if not ctx.gh_aliases_read:
+        ctx.gh_aliases_read = True
+        ctx.gh_aliases = _load_gh_aliases(_gh_config_file(ctx))
+    return ctx.gh_aliases
+
+
+def _expand_gh_alias(value: str, args: list[str]) -> list[str] | None:
+    """What `gh <alias> ARGS...` runs, as gh expands it: `$1`.. are replaced by the arguments
+    (and nothing is appended) when the value holds a `$`, else the arguments are appended."""
+    extra: list[str] = []
+    for i, arg in enumerate(args):
+        if "$" in value:
+            value = value.replace(f"${i + 1}", arg)
+        else:
+            extra.append(arg)
+    try:
+        return [*shlex.split(value), *extra]
+    except ValueError:
+        return None
+
+
+def _resolve_gh_alias(
+    word: str, args: list[str], ctx: _Ctx
+) -> tuple[list[str], None] | tuple[None, str]:
+    """(the expanded words, None) of the alias `word`, or (None, why it cannot be resolved)."""
+    if ctx.gh_config_set:
+        return (
+            None,
+            "the gh config location is set in the command, so the gh config cannot be known",
+        )
+    aliases = _gh_aliases(ctx)
+    if aliases is None:
+        return None, "the gh config cannot be read or parsed, so the alias cannot be resolved"
+    if word not in aliases:
+        return None, "it is not a gh command or alias (unknown subcommand or extension)"
+    value = aliases[word]
+    if value.startswith("!"):
+        return None, f"it is a shell alias ({value!r}), which is not analysed"
+    expanded = _expand_gh_alias(value, args)
+    if expanded is None:
+        return None, f"its alias value {value!r} cannot be parsed"
+    return expanded, None
+
+
+def _gh_word_index(args: list[str]) -> int | None:
+    """The index of the first non-option word after `gh` (the -R/--repo/--hostname values are
+    skipped)."""
+    i = 0
+    while i < len(args):
+        if args[i] in _GH_GLOBAL_VALUE_OPTS:
+            i += 2
+        elif args[i].startswith("-"):
+            i += 1
+        else:
+            return i
+    return None
+
+
+def _prints_gh(prefix: list[str]) -> bool:
+    """The words before `gh` start a verb that only names it (`pixi add gh`, `echo gh x`)."""
+    lead = [
+        w
+        for w in prefix
+        if not _ASSIGN_RE.match(w) and not w.startswith("-") and w.rsplit("/", 1)[-1] != "env"
+    ]
+    return bool(lead) and lead[0].rsplit("/", 1)[-1] in _GH_NON_RUNNERS
+
+
+def _check_gh_alias(
+    words: list[str],
+    dirs: list[str] | None,
+    roots: list[str],
+    session: dict[str, str],
+    ctx: _Ctx,
+) -> None:
+    """`gh alias set|import|delete` in any repo; in a gated repo `gh <word>` for a word that is
+    not a gh command is expanded from the gh config and checked like the command it stands for
+    (a shell alias, an unknown word or an unknowable config is refused)."""
+    gi = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), None)
+    if gi is None:
+        return
+    args = words[gi + 1 :]
+    pos = _gh_positionals(args, 2)
+    if len(pos) == 2 and pos[0] == "alias" and pos[1] in _GH_ALIAS_WRITES:
+        ctx.hit(
+            CATEGORY_GH_ALIAS,
+            f"gh alias {pos[1]} refused: an alias can hide a gated merge or approval{_ALIAS_HINT}",
+        )
+        return
+    i = _gh_word_index(args)
+    if not ctx.merge_gated or i is None or args[i] in _GH_BUILTINS or _prints_gh(words[:gi]):
+        return
+    expanded, why = _resolve_gh_alias(args[i], args[i + 1 :], ctx)
+    if expanded is None:
+        ctx.hit(CATEGORY_GH_ALIAS, f"gh {args[i]} refused: {why}{_ALIAS_HINT}")
+        return
+    new = [*words[: gi + 1], *args[:i], *expanded]
+    _check_gh(new, ctx)
+    _check_gh_merge(new, dirs, session, ctx)
+    _check_gh_approve(new, dirs, session, ctx)
+    _check_api(new, roots, ctx)
+
+
 # --- walk -------------------------------------------------------------------
 
 
@@ -2484,6 +2742,8 @@ def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
         ctx.hit(
             CATEGORY_GATED_APPROVE, f"command {why} and may approve a pull request{_APPROVE_HINT}"
         )
+    if _hints_alias(command):
+        ctx.hit(CATEGORY_GH_ALIAS, f"command {why} and may change gh aliases{_ALIAS_HINT}")
 
 
 def _roots(cp: CommandPaths, dirs: list[str] | None, ctx: _Ctx) -> list[str]:
@@ -2537,6 +2797,8 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
             CATEGORY_GATED_APPROVE,
             f"inline {cp.verb} code may approve a pull request (target not known){_APPROVE_HINT}",
         )
+    elif cp.inline_code and any(_hints_alias(c) for c in cp.inline_code):
+        ctx.hit(CATEGORY_GH_ALIAS, f"inline {cp.verb} code may change gh aliases{_ALIAS_HINT}")
     if cp.verb == "eval":
         texts.append(" ".join(cp.words))
     # `git submodule foreach 'cmd'` runs cmd; other git words (commit messages) do not
@@ -2552,6 +2814,7 @@ def _nested_texts(cp: CommandPaths, words: list[str], ctx: _Ctx) -> list[str]:
                 or _hints_protected(w, ctx)
                 or _hints_merge(w, ctx)
                 or _hints_approve(w, ctx)
+                or _hints_alias(w)
             )
         ):
             texts.append(w)
@@ -2653,6 +2916,7 @@ def _scan_command(
         _check_gh(words, ctx)
         _check_gh_merge(words, dirs, session, ctx)
         _check_gh_approve(words, dirs, session, ctx)
+        _check_gh_alias(words, dirs, roots, session, ctx)
         _check_api(words, roots, ctx)
         child_env = {**session, **_prefix_env(raw_words)}
         for text in _nested_texts(cp, raw_words, ctx):
@@ -2694,6 +2958,13 @@ def _hidden_scan(command: str, visible: str, ctx: _Ctx) -> None:
             CATEGORY_GATED_APPROVE,
             f"a review route in a heredoc or other text that is not analysed{_APPROVE_HINT}",
         )
+    if _hints_alias(command) and len(_ALIAS_HINT_RE.findall(command)) > len(
+        _ALIAS_HINT_RE.findall(visible.replace("\n", " "))
+    ):
+        ctx.hit(
+            CATEGORY_GH_ALIAS,
+            f"gh alias set/import/delete in a heredoc or other text that is not analysed{_ALIAS_HINT}",
+        )
 
 
 # a category missing from this tuple is silently dropped; the first one found wins
@@ -2705,6 +2976,7 @@ _VERDICT_ORDER = (
     CATEGORY_GATED_REF,
     CATEGORY_GATED_APPROVE,
     CATEGORY_PROTECTED_WRITE,
+    CATEGORY_GH_ALIAS,
 )
 
 
@@ -2716,6 +2988,7 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None
         ctx.deny_globs = _deny_globs(state.policy)
         ctx.deny_prefixes = _deny_prefixes(state.policy)
     ctx.policy_error = state.policy_error
+    ctx.gh_config_set = bool(_GH_CONFIG_ENV_RE.search(command))
     try:
         ctx.gated = gated_repos()
     except GateStateError as exc:

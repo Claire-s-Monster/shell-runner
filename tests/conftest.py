@@ -86,6 +86,14 @@ def _isolated_agent_gate(tmp_path_factory: pytest.TempPathFactory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_gh_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch):
+    """Point gh at an empty config dir so the agent gate's gh alias resolution (#228) never
+    reads a developer's real ~/.config/gh/config.yml."""
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path_factory.mktemp("gh-config")))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _trusted_spawn_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give every test a PATH of trusted dirs only (the interpreter's env bin + the system
     bin dirs), so approve_script is not refused because of whatever the developer's shell
