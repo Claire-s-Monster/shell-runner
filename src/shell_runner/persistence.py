@@ -3361,7 +3361,7 @@ class Persistence:
                     conn, agent_id=agent_id, agent_id_prefix=agent_id_prefix, limit=limit
                 )
             result["mode"] = mode
-            result["notes"] = notes
+            result["notes"] = [*notes, *result.get("notes", [])]
             return result
         if mode == "routine_candidates":
             for name, supplied in (
@@ -3562,13 +3562,36 @@ class Persistence:
 
         by_kind = {"template": 0, "template_global": 0, "verb": 0}
         found: list[dict[str, Any]] = []
+        inert_count = 0
+        unidentified: list[dict[str, Any]] = []
         for r in [*templates, *verbs]:
             template = r["template"]
+            is_verb = "verb" in r.keys()  # noqa: SIM118  (sqlite3.Row has no __contains__)
+            if is_verb and template is None:
+                n, last_used = hits.get(("verb", r["id"]), (0, None))
+                unidentified.append(
+                    {
+                        "rule_id": r["id"],
+                        "verb": r["verb"],
+                        "cwd_prefix": r["cwd_prefix"],
+                        "agent_id": r["agent_id"],
+                        "approved_at": r["approved_at"],
+                        "hits": n,
+                        "last_used": last_used,
+                    }
+                )
+                continue
             if reuse_block_reason(template) is None:
                 continue
-            is_verb = "verb" in r.keys()  # noqa: SIM118  (sqlite3.Row has no __contains__)
-            kind = "verb" if is_verb else ("template" if r["agent_id"] else "template_global")
-            by_kind[kind] += 1
+            # match_template_approval: only SQL NULL is global; '' is an ordinary agent id.
+            kind = (
+                "verb" if is_verb else ("template_global" if r["agent_id"] is None else "template")
+            )
+            inert = not is_verb and template_has_sentinel(template)  # matcher always rejects
+            if inert:
+                inert_count += 1
+            else:
+                by_kind[kind] += 1
             n, last_used = hits.get((kind, r["id"]), (0, None))
             row: dict[str, Any] = {
                 "kind": kind,
@@ -3580,7 +3603,12 @@ class Persistence:
                 "tokens": [p for p in PATH_PLACEHOLDERS if p in template],
                 "hits": n,
                 "last_used": last_used,
+                "inert": inert,
             }
+            if inert:
+                row["inert_reason"] = (
+                    "template holds a masking sentinel; the matcher never honours it"
+                )
             if is_verb:
                 row["verb"] = r["verb"]
                 row["cwd_prefix"] = r["cwd_prefix"]
@@ -3596,17 +3624,26 @@ class Persistence:
             (r for r in found if _wanted(r)),
             key=lambda r: (-r["hits"], r["approved_at"], r["kind"], r["rule_id"]),
         )
-        return {
+        result: dict[str, Any] = {
             "rows": shown[:limit],
             "count": min(len(shown), limit),
             "truncated": len(shown) > limit,
             "totals": {
                 "by_kind": by_kind,
-                "placeholder_rules": len(found),
+                "placeholder_rules": len(found) - inert_count,
+                "inert_placeholder_rules": inert_count,
+                "unidentifiable_verb_rules": len(unidentified),
                 "active_template_rules": len(templates),
                 "active_verb_rules": len(verbs),
             },
         }
+        if unidentified:
+            result["verb_rules_unidentified"] = unidentified[:limit]
+            result["notes"] = [
+                f"{len(unidentified)} verb rule(s) have no linked or surviving source prompt, "
+                "so they cannot be classified and may still auto-approve."
+            ]
+        return result
 
     @staticmethod
     def _audit_routine_candidates(

@@ -3350,11 +3350,15 @@ async def audit_route(body: AuditRequest) -> AuditResponse:
     mode="revocations" lists the rules removed by deny/re-decision (rule_revocations);
     mode="decisions" lists the prompt_decisions history.
     """
-    try:
-        since = parse_time_bound(body.since) if body.since else None
-        until = parse_time_bound(body.until) if body.until else None
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.mode == "placeholder_rules":
+        # since/until do not apply: pass them through unparsed so the mode notes them as ignored
+        since, until = body.since or None, body.until or None
+    else:
+        try:
+            since = parse_time_bound(body.since) if body.since else None
+            until = parse_time_bound(body.until) if body.until else None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     result = await asyncio.to_thread(
         db.audit_query,
         agent_id=body.agent_id,

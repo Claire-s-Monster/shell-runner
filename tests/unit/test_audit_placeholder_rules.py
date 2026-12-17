@@ -127,6 +127,8 @@ def test_non_placeholder_rule_is_not_listed_but_counted_in_totals(db: Persistenc
         "placeholder_rules": 1,
         "active_template_rules": 2,
         "active_verb_rules": 0,
+        "inert_placeholder_rules": 0,
+        "unidentifiable_verb_rules": 0,
     }
 
 
@@ -216,9 +218,81 @@ def test_verb_rule_is_listed_when_its_prompt_template_has_a_placeholder(db: Pers
     assert out["totals"]["active_verb_rules"] == 3
 
 
-def test_verb_rule_with_purged_prompt_is_not_listed(db: Persistence) -> None:
+def test_verb_rule_with_purged_prompt_is_not_a_placeholder_row(db: Persistence) -> None:
     _verb_rule(db, "rm", "gone-prompt-id")
     assert _audit(db)["rows"] == []
+
+
+def test_unidentifiable_verb_rules_are_counted_listed_and_noted(db: Persistence) -> None:
+    unlinked = _verb_rule(db, "cat", None, agent="a1")
+    purged = _verb_rule(db, "rm", "gone-prompt-id")
+    _verb_rule(db, "ls", _prompt(db, "ls -la"))  # identified, no placeholder
+    _hit(db, "verb", purged)
+
+    out = _audit(db)
+
+    assert out["rows"] == []
+    assert out["totals"]["unidentifiable_verb_rules"] == 2
+    assert any("auto-approve" in n for n in out["notes"])
+    listed = {r["rule_id"]: r for r in out["verb_rules_unidentified"]}
+    assert set(listed) == {unlinked, purged}
+    assert listed[purged]["hits"] == 1
+    assert listed[purged]["last_used"]
+    assert listed[unlinked]["agent_id"] == "a1"
+    assert listed[unlinked]["verb"] == "cat"
+    assert listed[unlinked]["cwd_prefix"] == "/work"
+    assert listed[unlinked]["approved_at"]
+
+
+def test_no_unidentified_note_when_all_verb_rules_identified(db: Persistence) -> None:
+    _verb_rule(db, "rm", _prompt(db, PH_TEMPLATE))
+    out = _audit(db)
+    assert out["totals"]["unidentifiable_verb_rules"] == 0
+    assert not any("auto-approve" in n for n in out["notes"])
+
+
+def test_unidentified_list_is_bounded_by_limit(db: Persistence) -> None:
+    for i in range(3):
+        _verb_rule(db, f"v{i}", None)
+    out = _audit(db, limit=2)
+    assert out["totals"]["unidentifiable_verb_rules"] == 3
+    assert len(out["verb_rules_unidentified"]) == 2
+
+
+def test_sentinel_plus_placeholder_row_is_inert_and_not_active(db: Persistence) -> None:
+    from shell_runner.shellprep import SENTINEL_PREFIX
+
+    live = _template_rule(db, PH_TEMPLATE, "worker")
+    inert = _template_rule(db, "rm <cwd_path> legacy", "worker")
+    with db._write_conn() as conn:  # a legacy row: the insert path now refuses sentinels
+        conn.execute(
+            "UPDATE template_approvals SET template = ? WHERE id = ?",
+            (f"rm <cwd_path> {SENTINEL_PREFIX}1", inert),
+        )
+    assert inert != live
+
+    out = _audit(db)
+
+    rows = {r["rule_id"]: r for r in out["rows"]}
+    assert set(rows) == {live, inert}
+    assert rows[inert]["inert"] is True
+    assert rows[inert]["inert_reason"]
+    assert rows[live]["inert"] is False
+    assert out["totals"]["placeholder_rules"] == 1
+    assert out["totals"]["inert_placeholder_rules"] == 1
+    assert out["totals"]["by_kind"]["template"] == 1
+
+
+def test_empty_agent_id_follows_the_matcher_not_truthiness(db: Persistence) -> None:
+    rid = _template_rule(db, PH_TEMPLATE, "")
+    _hit(db, "template", rid)
+
+    out = _audit(db)
+
+    row = out["rows"][0]
+    assert row["kind"] == "template"
+    assert row["hits"] == 1
+    assert out["totals"]["by_kind"] == {"template": 1, "template_global": 0, "verb": 0}
 
 
 def test_route_exposes_totals(client: TestClient, db: Persistence, tmp_path: Path) -> None:
@@ -230,3 +304,19 @@ def test_route_exposes_totals(client: TestClient, db: Persistence, tmp_path: Pat
     assert body["mode"] == "placeholder_rules"
     assert body["rows"][0]["hits"] == 1
     assert body["totals"]["placeholder_rules"] == 1
+
+
+def test_route_ignores_malformed_since_until(client: TestClient, db: Persistence) -> None:
+    _template_rule(db, PH_TEMPLATE, "worker")
+    resp = client.post(
+        "/audit", json={"mode": "placeholder_rules", "since": "not-a-time", "until": "??"}
+    )
+    assert resp.status_code == 200, resp.text
+    notes = " ".join(resp.json()["notes"])
+    assert "since ignored" in notes
+    assert "until ignored" in notes
+
+
+def test_route_still_rejects_malformed_since_in_other_modes(client: TestClient) -> None:
+    resp = client.post("/audit", json={"mode": "rows", "since": "not-a-time"})
+    assert resp.status_code == 400
