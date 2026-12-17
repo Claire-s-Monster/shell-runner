@@ -474,6 +474,60 @@ _SCRIPT_CHANGED_WHY = (
     "realpath, e.g. another cwd, or a different sha256). Review the script, then "
     "approve_script again"
 )
+_SCRIPT_CHANGED_TAIL = (
+    "; an approve_script rule exists for this command's template, but not for the current "
+    "path(s) and content of the script it runs. Review the script, then approve_script again"
+)
+_WHY_NAMES = 3  # basenames listed in a script-change why before "+K"
+
+
+def _why_names(paths: list[str]) -> str:
+    """Up to _WHY_NAMES sorted basenames, then " +K" for the rest."""
+    names = sorted(p.rstrip("/").rsplit("/", 1)[-1] or p for p in paths)
+    text = ", ".join(names[:_WHY_NAMES])
+    return f"{text} +{len(names) - _WHY_NAMES}" if len(names) > _WHY_NAMES else text
+
+
+def _describe_script_diff(
+    approval_id: int, stored: dict[str, str], pins: dict[str, str]
+) -> str | None:
+    """Why `pins` is not covered by approval `approval_id` (which pinned `stored`), or None
+    when nothing differs. A same-path sha256 difference is "content changed"; otherwise the
+    approval simply covers other script path(s)."""
+    changed, added, removed = _script_diff(pins, stored)
+    if changed:
+        text = f"content changed since approval #{approval_id} ({_why_names(changed)})"
+        return f"{text}, and a new script path ({_why_names(added)})" if added else text
+    if added or removed:
+        return f"different script path (approved #{approval_id} covers {_why_names(list(stored))})"
+    return None
+
+
+def _script_changed_detail(template: str, command: str, cwd: str) -> str | None:
+    """Why the nearest active approve_script rule of `template` does not cover `command`.
+
+    None when that cannot be computed (no rule, no usable pin, no difference, any error): the
+    caller then uses its generic text. Text only, never a decision input. Blocking: run in a
+    thread.
+    """
+    try:
+        rules = db.active_script_approvals(template)
+        pin = script_pin.approval_pin(command, cwd)
+        if not rules or pin is None or not script_pin.approval_pin_usable(pin):
+            return None
+        nearest = _nearest_rule(pin.paths, rules)
+        if nearest is None:
+            return None
+        return _describe_script_diff(int(nearest[0]["id"]), nearest[1], pin.paths)
+    except Exception as exc:
+        logger.warning("script change wording lookup failed: %r", exc)
+        return None
+
+
+def _script_changed_why(template: str, command: str, cwd: str) -> str:
+    """The `why` suffix of a prompt whose template has a script rule that no longer matches."""
+    detail = _script_changed_detail(template, command, cwd)
+    return f"; not approved: {detail}{_SCRIPT_CHANGED_TAIL}" if detail else _SCRIPT_CHANGED_WHY
 
 
 def _approval_pin_sha(command: str, cwd: str, detach: bool) -> str | None:
@@ -1146,8 +1200,31 @@ _UNPINNABLE_ONCE_WHY = (
 )
 
 
+_REPROMPT_TAIL = (
+    "; the earlier approval is consumed and the command was NOT executed. A human must "
+    "review the script and approve again in the desktop banner or web UI"
+)
+
+
+async def _reprompt_changed_why(
+    req: ExecuteRequest, cls: ClassificationResult, prompt: dict | None
+) -> str:
+    """`why` of the replacement prompt: the split-based wording when the consumed approval was
+    an approve_script one and its rule is found, else the generic text. Text only."""
+    detail = None
+    if prompt is not None and prompt.get("approve_decision") == "approve_script":
+        detail = await asyncio.to_thread(_script_changed_detail, cls.template, req.command, req.cwd)
+    if detail is None:
+        detail = (
+            "the script this command runs changed (or is missing/unreadable) since it was approved"
+        )
+    else:
+        detail = f"not approved: {detail}"
+    return f"{detail}{_REPROMPT_TAIL}"
+
+
 async def _reprompt_script_changed(
-    req: ExecuteRequest, cls: ClassificationResult, t0: float
+    req: ExecuteRequest, cls: ClassificationResult, t0: float, prompt: dict | None = None
 ) -> ExecuteResponse:
     """Refuse an approved script run whose script changed since approval (issue #95).
 
@@ -1229,16 +1306,7 @@ async def _reprompt_script_changed(
             template=cls.template,
             category=cls.matched_rule.category if cls.matched_rule else None,
             tier=int(cls.tier),
-            why=(
-                _UNPINNABLE_MESSAGE
-                if refused
-                else (
-                    "the script this command runs changed (or is missing/unreadable) since it "
-                    "was approved; the earlier approval is consumed and the command was NOT "
-                    "executed. A human must review the script and approve again in the "
-                    "desktop banner or web UI"
-                )
-            ),
+            why=(_UNPINNABLE_MESSAGE if refused else await _reprompt_changed_why(req, cls, prompt)),
             next_steps=_prompt_next_steps(
                 prompt_id,
                 " Re-run with detach=true; the token is refused for any other detach value."
@@ -1389,7 +1457,7 @@ async def _execute_approved_command(
             _approved_pin_unchanged, req.command, req.cwd, prompt, consumed_stats, consumed_paths
         )
     ):
-        return await _reprompt_script_changed(req, recheck_cls, t0)
+        return await _reprompt_script_changed(req, recheck_cls, t0, prompt)
 
     return await _dispatch_approved(
         req,
@@ -2588,7 +2656,7 @@ async def _execute_classified(
     if RUNNER_MANIFEST_NOT_APPROVED in cls.decision_path:
         why += _MANIFEST_NOT_APPROVED_WHY
     if SCRIPT_APPROVAL_CHANGED in cls.decision_path:
-        why += _SCRIPT_CHANGED_WHY
+        why += await asyncio.to_thread(_script_changed_why, cls.template, req.command, req.cwd)
     revoked = RULE_REVOKED in cls.decision_path
     if revoked:
         why += _RULE_REVOKED_WHY
@@ -2994,6 +3062,15 @@ def _nearest_rule(pins: dict[str, str], rules: list[dict]) -> tuple[dict, dict[s
     return (best[1], best[2]) if best else None
 
 
+def _script_diff(
+    pins: dict[str, str], stored: dict[str, str]
+) -> tuple[list[str], list[str], list[str]]:
+    """(changed, added, removed) paths of `pins` against a rule's `stored` map, each sorted:
+    changed = same path with another sha256, added = only in `pins`, removed = only stored."""
+    changed = sorted(p for p in pins if p in stored and pins[p] != stored[p])
+    return changed, sorted(set(pins) - set(stored)), sorted(set(stored) - set(pins))
+
+
 def _script_change(
     pins: dict[str, str] | None, rules: list[dict] | None, prompt_created_at: object = None
 ) -> ScriptChange | None:
@@ -3018,9 +3095,7 @@ def _script_change(
         if nearest is None:
             return None
         rule, stored = nearest
-        changed = sorted(p for p in pins if p in stored and pins[p] != stored[p])
-        added = sorted(set(pins) - set(stored))
-        removed = sorted(set(stored) - set(pins))
+        changed, added, removed = _script_diff(pins, stored)
         if not (changed or added or removed):
             return None
         changed, added, removed = (lst[:MAX_PENDING_PINS] for lst in (changed, added, removed))
@@ -3381,15 +3456,19 @@ def _script_approval_info(row: dict) -> ScriptApprovalInfo:
         pinned = json.loads(row["script_paths"])
     except (TypeError, ValueError):
         pinned = {}
+    files = (
+        {p: str(pinned[p]) for p in sorted(pinned) if not p.startswith(script_pin.LINK_PREFIX)}
+        if isinstance(pinned, dict)
+        else {}
+    )
+    shown = dict(list(files.items())[:MAX_PENDING_PINS])
     return ScriptApprovalInfo(
         id=row["id"],
         template=row["template"],
-        paths=(
-            sorted(p for p in pinned if not p.startswith(script_pin.LINK_PREFIX))
-            if isinstance(pinned, dict)
-            else []
-        ),
+        paths=list(files),
         sha256=row["pin_sha256"][:12],
+        pins=shown,
+        pins_omitted=len(files) - len(shown),
         created_at=row["created_at"],
         approved_by=row["approved_by"],
         source_prompt_id=row["source_prompt_id"],

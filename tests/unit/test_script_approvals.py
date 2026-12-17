@@ -205,7 +205,7 @@ def test_changed_script_content_prompts_again_with_a_note(
     script.write_text("echo rewritten\n")
     result = _execute(client, SCRIPT_CMD, tmp_path)
     assert result["decision"] == "prompt_required"
-    assert "script changed since approval" in result["prompt"]["why"]
+    assert "not approved: content changed since approval" in result["prompt"]["why"]
     assert len(calls) == 1
     audit = _last_call(db)
     assert audit["approval_rule_kind"] == "script"
@@ -265,7 +265,9 @@ def test_same_relative_script_in_another_cwd_prompts(
     assert _execute(client, SCRIPT_CMD, repo_a)["decision"] == "executed"  # the rule
     result = _execute(client, SCRIPT_CMD, repo_b)
     assert result["decision"] == "prompt_required"
-    assert "script changed since approval" in result["prompt"]["why"]
+    assert "not approved: different script path (approved #" in result["prompt"]["why"]
+    assert "covers x.sh)" in result["prompt"]["why"]
+    assert "content changed" not in result["prompt"]["why"]
     assert len(calls) == 2
 
 
@@ -446,7 +448,7 @@ def test_a_bare_head_in_a_user_tool_dir_is_pinned_and_auto_executes(
     (tool_dir / "stale-artifacts.sh").write_text("#!/bin/sh\necho changed\n")
     result = _execute(client, "stale-artifacts.sh", tmp_path)
     assert result["decision"] == "prompt_required"
-    assert "script changed since approval" in result["prompt"]["why"]
+    assert "content changed since approval" in result["prompt"]["why"]
 
 
 # --- refusals ---------------------------------------------------------------------------
@@ -526,6 +528,7 @@ def test_a_change_between_lookup_and_dispatch_does_not_run(
     monkeypatch.setattr(script_pin, "approval_pin_matches", lambda *_a: False)
     result = _execute(client, SCRIPT_CMD, tmp_path)
     assert result["decision"] == "prompt_required"
+    # nothing differs in the path/content split here: the generic text
     assert "script changed since approval" in result["prompt"]["why"]
     assert len(calls) == 1
 

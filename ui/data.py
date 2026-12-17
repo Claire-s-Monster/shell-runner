@@ -130,6 +130,38 @@ def script_pinned(prompt: Mapping[str, Any]) -> bool:
     )
 
 
+MAX_PIN_LINES = 10  # per-file pin lines shown before "+K more"
+FOLDER_PIN_NOTE = "any edited, added or removed file in this folder re-prompts"
+
+
+def script_pin_lines(
+    pins: Mapping[str, str] | str | None, omitted: int = 0
+) -> tuple[list[str], list[str]]:
+    """(display lines, hover lines) for a script approval's pinned files.
+
+    `pins` is a {realpath: sha256} map or its JSON text (a pending_prompts.script_paths
+    column). One "<realpath>  sha256 <short12>" line per file, at most MAX_PIN_LINES, then
+    "+K more" (K also counts `omitted`); the hover lines carry the full digests. A script
+    approval is a folder pin, so the combined digest is shown as "folder pin digest".
+    """
+    if isinstance(pins, str):
+        try:
+            pins = json.loads(pins)
+        except ValueError:
+            pins = None
+    if not isinstance(pins, dict):
+        return [], []
+    items = [(str(p), str(s)) for p, s in pins.items()]
+    shown = items[:MAX_PIN_LINES]
+    lines = [f"{path}  sha256 {sha[:12]}" for path, sha in shown]
+    hover = [f"{path}  sha256 {sha}" for path, sha in shown]
+    more = len(items) - len(shown) + max(0, omitted)
+    if more > 0:
+        lines.append(f"+{more} more")
+        hover.append(f"+{more} more")
+    return lines, hover
+
+
 def routine_eligible(
     prompt: Mapping[str, Any], api_url: str = DEFAULT_API_URL, timeout: float = 2.0
 ) -> bool:

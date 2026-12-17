@@ -335,7 +335,10 @@ class ScriptApprovalInfo(BaseModel):
     id: int
     template: str
     paths: list[str]  # realpaths of the pinned files
-    sha256: str  # short (12 hex) pin digest
+    sha256: str  # short (12 hex) FOLDER pin digest: one value over every pinned file below
+    # {realpath: full sha256} of each pinned file (capped; the rest is counted in pins_omitted)
+    pins: dict[str, str] = Field(default_factory=dict)
+    pins_omitted: int = 0
     created_at: str
     approved_by: str | None = None
     source_prompt_id: str | None = None

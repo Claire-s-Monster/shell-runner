@@ -399,21 +399,54 @@ def _short_script_note(approval_id: object, names: list[str], total: int) -> str
     return fallback if len(fallback) <= NOTE_MAX_CHARS else f"script changed ({total} files)"
 
 
+def _name_and_rest(paths: list[str]) -> str:
+    """The first basename, then " +K" for the other K paths."""
+    return f"{_basename(paths[0])} +{len(paths) - 1}" if len(paths) > 1 else _basename(paths[0])
+
+
+def _different_script_note(
+    approval_id: object, added: list[str], removed: list[str], limit: int | None = NOTE_MAX_CHARS
+) -> str:
+    """Note for a prompt whose script PATHS differ from the approval's (no same-path content
+    change): "different script than #N: b.sh (approved: a.sh)". The most detailed form that
+    fits `limit` (None: no limit, the tooltip's form) wins; a name is never cut."""
+    head = f"different script than #{approval_id}"
+    total = len(added) + len(removed)
+    candidates: list[str] = []
+    if added and removed:
+        candidates.append(f"{head}: {_name_and_rest(added)} (approved: {_name_and_rest(removed)})")
+    elif removed:
+        candidates.append(f"{head} (approved: {_name_and_rest(removed)})")
+    if added:
+        candidates.append(f"{head}: {_name_and_rest(added)}")
+    candidates += [f"{head} ({total} files)", f"different script ({total} files)"]
+    return next((c for c in candidates if limit is None or len(c) <= limit), candidates[-1])
+
+
 def describe_script_change(change: Mapping[str, Any]) -> tuple[str, str]:
     """(short note, tooltip) for a row's script change against its nearest approval.
 
-    The short note names the changed/added scripts by basename, e.g. "script changed since
-    #19: run.sh +2", never longer than NOTE_MAX_CHARS and never cutting a name; the
-    tooltip lists full paths.
+    A same-path sha256 difference reads "script changed since #19: run.sh +2" (changed and
+    added scripts by basename); otherwise only other paths are involved and it reads
+    "different script than #19: b.sh" (the tooltip adds the unabridged "... (approved:
+    a.sh)" line). Never longer than NOTE_MAX_CHARS and never cutting a name; the tooltip
+    lists full paths.
     """
     changed, added, removed = (list(change.get(k) or []) for k in ("changed", "added", "removed"))
-    names = [_basename(p) for p in changed + added]
-    short = _short_script_note(change.get("approval_id"), names, len(names) + len(removed))
-    head = f"Script differs from approval #{change.get('approval_id')}"
+    approval_id = change.get("approval_id")
+    extra: list[str] = []
+    if changed:
+        names = [_basename(p) for p in changed + added]
+        short = _short_script_note(approval_id, names, len(names) + len(removed))
+        head = f"Script differs from approval #{approval_id}"
+    else:
+        short = _different_script_note(approval_id, added, removed)
+        head = f"Different script than approval #{approval_id}"
+        extra = [_different_script_note(approval_id, added, removed, None)]
     if change.get("approved_at"):
         head += f" (approved {change['approved_at']})"
     old_sha, new_sha = change.get("old_sha256") or {}, change.get("new_sha256") or {}
-    lines = [head]
+    lines = [head, *extra]
     for title, paths in (("changed", changed), ("added", added), ("removed", removed)):
         if paths:
             lines.append(f"{title}:")
@@ -423,6 +456,29 @@ def describe_script_change(change: Mapping[str, Any]) -> tuple[str, str]:
                 if old or new:
                     lines.append(f"    sha256 {old or '-'} -> {new or '-'}")
     return short, "\n".join(lines)
+
+
+MAX_PIN_LINES = 10  # per-file pin lines shown before "+K more"
+PIN_SHA_CHARS = 12
+FOLDER_PIN_NOTE = "any edited, added or removed file in this folder re-prompts"
+
+
+def script_pin_lines(pins: Mapping[str, str], omitted: int = 0) -> tuple[list[str], list[str]]:
+    """(display lines, hover lines) for a script approval's pinned files.
+
+    One "<realpath>  sha256 <short12>" line per file, at most MAX_PIN_LINES, then "+K more"
+    (K also counts `omitted` pins the server left out). The hover lines carry the full digests.
+    A script approval is a folder pin: the rule covers the script plus its .sh siblings.
+    """
+    items = [(clean(path), clean(sha)) for path, sha in pins.items()]
+    shown = items[:MAX_PIN_LINES]
+    lines = [f"{path}  sha256 {sha[:PIN_SHA_CHARS]}" for path, sha in shown]
+    hover = [f"{path}  sha256 {sha}" for path, sha in shown]
+    more = len(items) - len(shown) + omitted
+    if more > 0:
+        lines.append(f"+{more} more")
+        hover.append(f"+{more} more")
+    return lines, hover
 
 
 VIEWER_MAX_BYTES = 512 * 1024

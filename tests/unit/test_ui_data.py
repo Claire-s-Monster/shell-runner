@@ -286,6 +286,41 @@ def test_list_script_approvals_posts_and_unwraps() -> None:
     assert m.call_args.kwargs["json"] == {"include_revoked": True}
 
 
+def test_script_pin_lines_show_one_short_sha_per_file_with_the_full_one_on_hover() -> None:
+    from ui.data import script_pin_lines
+
+    lines, hover = script_pin_lines({"/w/a.sh": "a" * 64, "/w/b.sh": "b" * 64})
+    assert lines == [f"/w/a.sh  sha256 {'a' * 12}", f"/w/b.sh  sha256 {'b' * 12}"]
+    assert hover == [f"/w/a.sh  sha256 {'a' * 64}", f"/w/b.sh  sha256 {'b' * 64}"]
+
+
+def test_script_pin_lines_accept_the_stored_json_and_survive_garbage() -> None:
+    import json
+
+    from ui.data import script_pin_lines
+
+    assert script_pin_lines(json.dumps({"/w/a.sh": "c" * 64}))[0] == [f"/w/a.sh  sha256 {'c' * 12}"]
+    for bad in (None, "", "not json", "[1]", json.dumps(["/w/a.sh"])):
+        assert script_pin_lines(bad) == ([], [])
+
+
+def test_script_pin_lines_are_capped_and_count_the_rest() -> None:
+    from ui.data import MAX_PIN_LINES, script_pin_lines
+
+    pins = {f"/w/{i:02}.sh": "d" * 64 for i in range(MAX_PIN_LINES + 2)}
+    lines, hover = script_pin_lines(pins, omitted=3)
+    assert len(lines) == len(hover) == MAX_PIN_LINES + 1
+    assert lines[-1] == "+5 more"
+
+
+def test_the_folder_pin_note_matches_the_banner() -> None:
+    from shell_runner import banner
+    from ui.data import FOLDER_PIN_NOTE, MAX_PIN_LINES
+
+    assert FOLDER_PIN_NOTE == banner.FOLDER_PIN_NOTE
+    assert MAX_PIN_LINES == banner.MAX_PIN_LINES
+
+
 @pytest.mark.parametrize(("flag", "expected"), [(False, "false"), (True, "true")])
 def test_list_extra_path_dirs_gets_and_unwraps(flag: bool, expected: str) -> None:
     from ui.data import list_extra_path_dirs

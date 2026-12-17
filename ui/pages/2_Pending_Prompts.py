@@ -7,6 +7,7 @@ from pathlib import Path
 import streamlit as st
 
 from ui.data import (
+    FOLDER_PIN_NOTE,
     approve_prompt,
     decision_error_detail,
     get_pending_prompts,
@@ -14,6 +15,7 @@ from ui.data import (
     parse_decision_path,
     reuse_block_reason,
     routine_eligible_ids,
+    script_pin_lines,
     script_pinned,
 )
 from ui.refinement import (
@@ -175,6 +177,12 @@ for p in prompts:
             if blocked:
                 st.caption(f"Template/global approval unavailable: {blocked}")
             pinned = script_pinned(p)
+            if pinned:
+                pin_lines, pin_hover = script_pin_lines(p.get("script_paths"))
+                for line in pin_lines:
+                    st.caption(line, help="\n".join(pin_hover))
+                if pin_lines:
+                    st.caption(f"Approve script is a folder pin: {FOLDER_PIN_NOTE}")
             b1, b2, b3, b4, b5, b6 = st.columns(6)
             if b1.button("Approve once", key=f"once_{pid}", type="primary"):
                 _act(pid, "approve_once", reason)
@@ -190,7 +198,7 @@ for p in prompts:
             if pinned and b4.button(
                 "Approve script",
                 key=f"script_{pid}",
-                help="Bound to the script's realpath and sha256",
+                help="Folder pin: the script's realpath and sha256 plus every .sh sibling's",
             ):
                 _act(pid, "approve_script", reason)
             if pid in routine_ids and b6.button(

@@ -731,6 +731,14 @@ class _Banner:
             label.set_max_width_chars(90)
             label.set_selectable(True)
             area.pack_start(label, False, False, 6)
+        if decision == banner.APPROVE_SCRIPT and row.script_pins:
+            pin_lines, pin_hover = banner.script_pin_lines(row.script_pins, row.script_pins_omitted)
+            pins = gtk.Label(
+                label="\n".join(["Pinned files:", *pin_lines, banner.FOLDER_PIN_NOTE]), xalign=0.0
+            )
+            pins.set_selectable(True)
+            pins.set_tooltip_text("\n".join(pin_hover))  # the full digests
+            area.pack_start(pins, False, False, 6)
         note = gtk.Label(label="", xalign=0.0)
         note.get_style_context().add_class("banner-error")
         area.pack_start(note, False, False, 6)

@@ -4,6 +4,7 @@
 import streamlit as st
 
 from ui.data import (
+    FOLDER_PIN_NOTE,
     decision_error_detail,
     list_deny_bans,
     list_extra_path_dirs,
@@ -11,6 +12,7 @@ from ui.data import (
     revoke_deny_ban,
     revoke_extra_path_dir,
     revoke_script_approval,
+    script_pin_lines,
 )
 
 hcol1, hcol2 = st.columns([4, 1])
@@ -85,9 +87,16 @@ for appr in approvals or []:
                 st.caption("enforced. Revoking only tidies the stale row.")
             st.caption(
                 f"id {aid} · approved {appr.get('created_at', '?')} · "
-                f"by {appr.get('approved_by') or '?'} · sha256 {appr.get('sha256', '?')} · "
-                f"paths {', '.join(appr.get('paths') or [])}"
+                f"by {appr.get('approved_by') or '?'} · "
+                f"folder pin digest {appr.get('sha256', '?')}"
             )
+            pin_lines, pin_hover = script_pin_lines(
+                appr.get("pins") or dict.fromkeys(appr.get("paths") or [], "?"),
+                appr.get("pins_omitted") or 0,
+            )
+            for line in pin_lines:
+                st.caption(line, help="\n".join(pin_hover))
+            st.caption(FOLDER_PIN_NOTE)
         with right:
             reason = st.text_input("Reason (optional)", key=f"reason_script_{aid}")
             if st.button("Revoke", key=f"revoke_script_{aid}"):

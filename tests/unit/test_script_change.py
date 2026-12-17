@@ -99,6 +99,88 @@ def test_added_and_removed_paths_are_sorted_realpaths(db: Persistence) -> None:
     assert change.removed == [C]
 
 
+def test_a_different_script_under_the_same_template_has_no_changed_path(db: Persistence) -> None:
+    rule_id = _rule(db, {A: "1"})
+    change = srv._prompt_detail(_row({B: "1"})).script_change  # same bytes, other path
+    assert change is not None
+    assert change.approval_id == rule_id
+    assert (change.changed, change.added, change.removed) == ([], [B], [A])
+    assert change.old_sha256 == {}
+
+
+def test_a_mixed_change_reports_changed_added_and_removed(db: Persistence) -> None:
+    _rule(db, {A: "old", C: "3"})
+    change = srv._prompt_detail(_row({A: "new", B: "2"})).script_change
+    assert change is not None
+    assert (change.changed, change.added, change.removed) == ([A], [B], [C])
+
+
+def test_the_why_for_a_different_script_path_names_the_approved_one() -> None:
+    why = srv._describe_script_diff(7, {A: "1"}, {B: "1"})
+    assert why == "different script path (approved #7 covers a.sh)"
+
+
+def test_the_why_for_changed_content_says_so() -> None:
+    assert srv._describe_script_diff(7, {A: "1"}, {A: "2"}) == (
+        "content changed since approval #7 (a.sh)"
+    )
+
+
+def test_the_why_for_a_mixed_change_says_changed_and_names_the_new_path() -> None:
+    assert srv._describe_script_diff(7, {A: "1", C: "3"}, {A: "2", B: "2"}) == (
+        "content changed since approval #7 (a.sh), and a new script path (b.sh)"
+    )
+
+
+def test_the_why_lists_a_bounded_number_of_names() -> None:
+    stored = {f"/w/{i}.sh": "1" for i in range(6)}
+    why = srv._describe_script_diff(7, stored, {B: "1"})
+    assert why == "different script path (approved #7 covers 0.sh, 1.sh, 2.sh +3)"
+
+
+def test_the_why_is_none_when_nothing_differs() -> None:
+    assert srv._describe_script_diff(7, {A: "1"}, {A: "1"}) is None
+
+
+def test_the_execute_why_falls_back_to_generic_text(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = tmp_path / "x.sh"
+    script.write_text("echo hi\n")
+    command, cwd = "bash ./x.sh", str(tmp_path)
+    # no rule: generic
+    assert srv._script_changed_why(TEMPLATE, command, cwd) == srv._SCRIPT_CHANGED_WHY
+    # a rule for another path: specific
+    _rule(db, {A: "1"})
+    why = srv._script_changed_why(TEMPLATE, command, cwd)
+    assert "not approved: different script path (approved #" in why
+    assert "covers a.sh)" in why
+
+    def boom(_template: str) -> list[dict]:
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr(db, "active_script_approvals", boom)
+    assert srv._script_changed_why(TEMPLATE, command, cwd) == srv._SCRIPT_CHANGED_WHY
+
+
+def test_the_rules_listing_carries_each_pinned_file_and_its_digest() -> None:
+    row = {
+        "id": 3,
+        "template": TEMPLATE,
+        "pin_sha256": "f" * 64,
+        "script_paths": json.dumps({B: "b" * 64, A: "a" * 64}),
+        "created_at": "2026-01-02T03:04:05",
+        "approved_by": None,
+        "source_prompt_id": None,
+        "revoked_at": None,
+    }
+    info = srv._script_approval_info(row)
+    assert info.sha256 == "f" * 12  # the combined folder pin digest
+    assert info.paths == [A, B]
+    assert info.pins == {A: "a" * 64, B: "b" * 64}
+    assert info.pins_omitted == 0
+
+
 def test_the_rule_with_the_largest_overlap_wins(db: Persistence) -> None:
     _rule(db, {A: "1"})
     wide = _rule(db, {A: "1", B: "old", C: "3"})
