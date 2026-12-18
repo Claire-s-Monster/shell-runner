@@ -1108,7 +1108,7 @@ the tool after the server is updated.
 | `decision` | exact match, e.g. `executed`, `denied`, `prompt_required`; ignored with a note in `revocations` mode |
 | `flagged_only` | only flagged calls; needs a `flagged` column, otherwise ignored with a note in `notes`; ignored with a note in `revocations` mode |
 | `approval_rule_kind` / `approval_rule_outcome` | exact match on the rule columns below (`template`, `template_global`, `verb`, `script`; `honoured`, `manifest_not_approved`, `script_changed`); `rows` and `summary` modes |
-| `mode` | `rows` (default), `summary`, `revocations` or `decisions` |
+| `mode` | `rows` (default), `summary`, `revocations`, `decisions`, `routine_candidates` or `placeholder_rules` |
 | `prompt_id` | `revocations` and `decisions` modes; ignored with a note in other modes |
 | `rule_kind` / `cause` | `revocations` mode only; `rule_kind` is `template`, `template_global`, `verb` or `script`; `cause` is `deny`, `approve_once`, `approve_template`, `approve_template_global`, `approve_verb`, `approve_script`, `replaced` or `revoked` (rows migrated from a pre-release table without a cause column carry `unknown`); ignored with a note in other modes |
 | `approver_agent_id` / `effective_decision` | `decisions` mode only (exact match); `effective_decision` is one of the six decisions (`deny`, `approve_once`, `approve_template`, `approve_template_global`, `approve_verb`, `approve_script`); ignored with a note in other modes |
@@ -1137,6 +1137,16 @@ history, newest first (`decided_at` desc, then `id` desc): `id`, `prompt_id`,
 every other filter is ignored with a note. A deny on a closed prompt shows up here
 even though the prompt row is untouched. Re-decisions refused with HTTP 409 are
 not recorded.
+
+**Placeholder-rule audit.** `mode=placeholder_rules` (issue #221, read-only) lists the
+active template and verb rules that still contain a path placeholder, so they match any
+path in that category; rules stored before #220 still auto-approve. Rows (most hits first):
+`kind`, `rule_id`, `template`, `agent_id`, `approved_at`, `approved_by`, `tokens`, `hits`
+(`honoured` calls only), `last_used`, plus `verb` / `cwd_prefix` for verb rules, which are
+judged by the template of the prompt they were approved from (an unlinked or purged prompt
+is not identifiable). `totals` gives rows per kind and the placeholder count against all
+active rules. Only `agent_id`, `agent_id_prefix` and `limit` apply.
+`mode=routine_candidates` (issue #219) aggregates the "Should be routine" decisions per template.
 
 **Revocation audit.** When a deny (or any later re-decision) removes the
 template/verb rules a prompt created, one `rule_revocations` row is written per
