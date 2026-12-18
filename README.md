@@ -909,12 +909,15 @@ its key match:
 - **Key:** the prompt's normalized template plus the content pin of the script file(s)
   the command runs: the `{realpath: sha256}` map, which must equal the stored
   `script_paths` **exactly** (the combined `pin_sha256`, the "folder pin digest", is kept
-  for indexing and display). The rule is a **folder pin**, not "any `bash <path>`": the
-  script plus all its `.sh` siblings are pinned, and any edited, added or removed file in
-  that folder prompts again. Every surface that shows a script approval (banner confirm
+  for indexing and display). The rule is not "any `bash <path>`": the script, its
+  same-type siblings in the folder (the suffixes depend on the interpreter) and the files it
+  loads are pinned, and an edited, added or removed pinned file prompts again. Other files
+  in the folder are not pinned. Every surface that shows a script approval (banner confirm
   dialog, UI pending and revoke pages, `shell_list_script_approvals`) lists one
-  `<realpath>  sha256 <short12>` line per pinned file (full digest on hover; at most 10
-  lines, then "+K more") next to the folder pin digest.
+  `<realpath>  sha256 <short12>` line per pinned file (full digest on hover; "pinned absent"
+  for a path pinned as absent; at most 10 lines, then "+K more") next to the folder pin
+  digest, and pinned symlinks separately as `link <path> -> <target>`. The pending page
+  shows the pin snapshot taken with the prompt, which is exactly what Approve script binds.
   The same content at another path, or the same `./x.sh` run from another cwd (another
   realpath), never matches. Different arguments or flags give a different template and
   prompt again; changed script content or another script path prompts again

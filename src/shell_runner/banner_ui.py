@@ -732,11 +732,21 @@ class _Banner:
             label.set_selectable(True)
             area.pack_start(label, False, False, 6)
         if decision == banner.APPROVE_SCRIPT and row.script_pins:
-            pin_lines, pin_hover = banner.script_pin_lines(row.script_pins, row.script_pins_omitted)
+            pin_lines, pin_hover = banner.script_pin_lines(
+                row.script_pins, row.script_pins_omitted, row.script_links
+            )
+            digest = (
+                [f"Folder pin digest: {row.script_pin_sha256[: banner.PIN_SHA_CHARS]}"]
+                if row.script_pin_sha256
+                else []
+            )
             pins = gtk.Label(
-                label="\n".join(["Pinned files:", *pin_lines, banner.FOLDER_PIN_NOTE]), xalign=0.0
+                label="\n".join(["Pinned files:", *pin_lines, *digest, banner.FOLDER_PIN_NOTE]),
+                xalign=0.0,
             )
             pins.set_selectable(True)
+            if row.script_pin_sha256:
+                pin_hover = [*pin_hover, f"Folder pin digest: {row.script_pin_sha256}"]
             pins.set_tooltip_text("\n".join(pin_hover))  # the full digests
             area.pack_start(pins, False, False, 6)
         note = gtk.Label(label="", xalign=0.0)

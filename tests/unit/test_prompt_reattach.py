@@ -244,6 +244,7 @@ _DEFAULTED_COLUMNS = (
     "untrusted_path_dirs",
     "wait_secret_sha",
     "routine_suggestion",
+    "script_approval_paths",
 )
 
 

@@ -159,8 +159,42 @@ def test_script_pin_lines_are_capped_and_count_the_rest() -> None:
     assert lines[-1] == "+7 more"  # 3 beyond the cap + 4 the server left out
 
 
-def test_the_folder_pin_note_says_any_change_re_prompts() -> None:
-    assert banner.FOLDER_PIN_NOTE == "any edited, added or removed file in this folder re-prompts"
+def test_the_folder_pin_note_names_only_what_is_pinned() -> None:
+    note = banner.FOLDER_PIN_NOTE
+    assert "same-type sibling files" in note and "files it loads" in note
+    assert "other files in the folder are not pinned" in note
+    assert "any edited" not in note
+
+
+def test_script_pin_lines_label_an_absent_pin_and_never_call_it_a_digest() -> None:
+    lines, hover = banner.script_pin_lines({"/w/gone.sh": "missing", "/w/a.sh": "a" * 64})
+    assert lines[0] == "/w/gone.sh  pinned absent" and hover[0] == "/w/gone.sh  pinned absent"
+    assert lines[1] == f"/w/a.sh  sha256 {'a' * 12}"
+
+
+def test_script_pin_lines_keep_symlink_targets_out_of_the_digests_and_the_cap() -> None:
+    pins = {f"/w/{i:02}.sh": "c" * 64 for i in range(banner.MAX_PIN_LINES)}
+    pins["symlink:/w/link.sh"] = "/w/real.sh"
+    lines, _ = banner.script_pin_lines(pins, links={"/w/other": "/w/t.sh"})
+    assert not any("symlink:" in line or "real.sh" in line for line in lines)  # not a digest
+    assert lines[-1] == "link /w/other -> /w/t.sh"
+    assert sum(line.startswith("/w/") for line in lines) == banner.MAX_PIN_LINES  # none hidden
+
+
+def test_a_row_carries_links_and_the_folder_digest_and_drops_garbage() -> None:
+    raw = _raw(script_links={"/w/l": "/w/a.sh", "rel": 3}, script_pin_sha256="d" * 64)
+    row = banner._row(raw, resolve=False)
+    assert row.script_links == {"/w/l": "/w/a.sh"}
+    assert row.script_pin_sha256 == "d" * 64
+    bare = banner._row(_raw(script_links="x", script_pin_sha256=5), resolve=False)
+    assert bare.script_links == {} and bare.script_pin_sha256 == ""
+
+
+def test_describe_script_change_counts_and_marks_server_truncated_paths() -> None:
+    change = _change(changed=[], added=["/w/b.sh"], removed=["/w/a.sh"], omitted=40)
+    short, tip = banner.describe_script_change(change)
+    assert "(42 files)" in short
+    assert "+40 more" in tip and "not listed" in tip
 
 
 def test_describe_script_change_when_no_name_fits_it_counts_files() -> None:

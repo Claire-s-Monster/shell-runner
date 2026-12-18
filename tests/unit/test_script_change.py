@@ -142,17 +142,18 @@ def test_the_why_is_none_when_nothing_differs() -> None:
     assert srv._describe_script_diff(7, {A: "1"}, {A: "1"}) is None
 
 
-def test_the_execute_why_falls_back_to_generic_text(
-    db: Persistence, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+async def test_the_execute_why_falls_back_to_generic_text(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    script = tmp_path / "x.sh"
-    script.write_text("echo hi\n")
-    command, cwd = "bash ./x.sh", str(tmp_path)
+    pins = {B: "1"}
+    pins_json = json.dumps(pins)
     # no rule: generic
-    assert srv._script_changed_why(TEMPLATE, command, cwd) == srv._SCRIPT_CHANGED_WHY
+    snap = await srv._script_why_snapshot(TEMPLATE, pins_json)
+    assert srv._script_changed_why(snap, pins) == srv._SCRIPT_CHANGED_WHY
     # a rule for another path: specific
     _rule(db, {A: "1"})
-    why = srv._script_changed_why(TEMPLATE, command, cwd)
+    snap = await srv._script_why_snapshot(TEMPLATE, pins_json)
+    why = srv._script_changed_why(snap, pins)
     assert "not approved: different script path (approved #" in why
     assert "covers a.sh)" in why
 
@@ -160,7 +161,118 @@ def test_the_execute_why_falls_back_to_generic_text(
         raise sqlite3.OperationalError("locked")
 
     monkeypatch.setattr(db, "active_script_approvals", boom)
-    assert srv._script_changed_why(TEMPLATE, command, cwd) == srv._SCRIPT_CHANGED_WHY
+    snap = await srv._script_why_snapshot(TEMPLATE, pins_json)
+    assert srv._script_changed_why(snap, pins) == srv._SCRIPT_CHANGED_WHY
+
+
+async def test_a_stalled_wording_lookup_is_bounded_and_falls_back(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    _rule(db, {A: "1"})
+    real = db.active_script_approvals
+
+    def slow(template: str) -> list[dict]:
+        time.sleep(0.5)
+        return real(template)
+
+    monkeypatch.setattr(db, "active_script_approvals", slow)
+    monkeypatch.setattr(srv, "_WHY_LOOKUP_TIMEOUT_S", 0.05)
+    started = time.monotonic()
+    assert await srv._script_why_snapshot(TEMPLATE, json.dumps({B: "1"})) is None
+    assert time.monotonic() - started < 0.4  # did not wait for the stalled lookup
+    assert srv._script_changed_why(None, {B: "1"}) == srv._SCRIPT_CHANGED_WHY
+
+
+def test_the_why_never_reads_the_database_or_filesystem(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = srv._RuleSnapshot(7, {A: "1"})
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("wording must be built from the snapshot")
+
+    monkeypatch.setattr(db, "active_script_approvals", boom)
+    monkeypatch.setattr(srv.script_pin, "approval_pin", boom)
+    assert "approved #7 covers a.sh" in srv._script_changed_why(snap, {B: "1"})
+    assert "approved #7 covers a.sh" in srv._reprompt_changed_why(snap, {B: "1"})
+    assert "changed (or is missing" in srv._reprompt_changed_why(None, {B: "1"})
+
+
+def test_a_reprompt_names_the_consumed_approvals_rule_not_a_newer_one(db: Persistence) -> None:
+    older = _rule(db, {A: "1"})
+    _rule(db, {B: "1"})  # a newer rule of the same template
+    source = next(r["source_prompt_id"] for r in db.list_script_approvals() if r["id"] == older)
+    snap = srv._snapshot_rule(TEMPLATE, {C: "1"}, source)
+    assert snap is not None and snap.approval_id == older
+    assert srv._snapshot_rule(TEMPLATE, {C: "1"}, "no-such-prompt") is None  # generic text
+
+
+def test_a_filename_with_non_utf8_bytes_or_control_characters_still_serializes() -> None:
+    odd = "/w/\udcff\x1b[31m\n.sh"  # os.fsdecode of undecodable bytes + escape + newline
+    why = srv._describe_script_diff(7, {odd: "1"}, {A: "1"})  # the approved file is the odd one
+    assert why is not None
+    why.encode("utf-8")  # a lone surrogate would raise here
+    assert "\x1b" not in why and "\n" not in why
+    assert "\\udcff" in why and "\\x1b" in why
+    full = srv._script_changed_why(srv._RuleSnapshot(7, {odd: "1"}), {A: "1"})
+    full.encode("utf-8")
+
+
+def test_a_retargeted_symlink_is_not_a_content_change() -> None:
+    old = {A: "1", "symlink:/w/l": "/w/t1.sh"}
+    new = {A: "1", "symlink:/w/l": "/w/t2.sh"}
+    assert srv._script_diff(new, old) == ([], [], [])
+    retarget = srv._script_diff({"/w/t2.sh": "1"}, {"/w/t1.sh": "1"})
+    assert retarget == ([], ["/w/t2.sh"], ["/w/t1.sh"])
+    stored = {"/w/t1.sh": "1", "symlink:/w/l": "/w/t1.sh"}
+    why = srv._describe_script_diff(7, stored, {"/w/t2.sh": "1"})
+    assert why is not None and why.startswith("different script path")
+    assert "symlink" not in why
+
+
+def test_the_approval_listing_reports_link_targets_separately() -> None:
+    row = {
+        "id": 3,
+        "template": TEMPLATE,
+        "pin_sha256": "f" * 64,
+        "script_paths": json.dumps({A: "a" * 64, "symlink:/w/l": "/w/a.sh"}),
+        "created_at": "2026-01-02T03:04:05",
+        "approved_by": None,
+        "source_prompt_id": None,
+        "revoked_at": None,
+    }
+    info = srv._script_approval_info(row)
+    assert info.pins == {A: "a" * 64}
+    assert info.links == {"/w/l": "/w/a.sh"}
+
+
+def test_truncated_change_lists_carry_the_pre_cap_count() -> None:
+    added = {f"/w/{i:03}.sh": "1" for i in range(srv.MAX_PENDING_PINS + 8)}
+    change = srv._script_change(added, [{"id": 1, "script_paths": json.dumps({A: "1"})}])
+    assert change is not None
+    assert len(change.added) == srv.MAX_PENDING_PINS
+    assert change.omitted == 8  # added beyond the cap; the one removed path is under it
+
+
+def test_a_prompt_shows_the_approval_pin_snapshot_not_the_one_shot_pin(db: Persistence) -> None:
+    _rule(db, {A: "1", B: "2"})
+    row = {**_row({A: "1"}), "script_approval_paths": json.dumps({A: "1", B: "2"})}
+    detail = srv._prompt_detail(row)
+    assert detail.script_pins == {A: "1", B: "2"}
+    assert detail.script_change is None  # B is not falsely listed as removed
+    legacy = srv._prompt_detail(_row({A: "1"}))  # no snapshot column value: the #95 pin
+    assert legacy.script_pins == {A: "1"}
+    assert legacy.script_change is not None and legacy.script_change.removed == [B]
+
+
+def test_prompt_detail_splits_links_from_digests() -> None:
+    row = {**_row({A: "1", "symlink:/w/l": "/w/a.sh"}), "script_approval_sha256": "d" * 64}
+    detail = srv._prompt_detail(row)
+    assert detail.script_pins == {A: "1"}
+    assert detail.script_links == {"/w/l": "/w/a.sh"}
+    assert detail.script_pin_sha256 == "d" * 64
 
 
 def test_the_rules_listing_carries_each_pinned_file_and_its_digest() -> None:
@@ -278,3 +390,8 @@ def test_pending_response_includes_script_pins(tmp_path: Path) -> None:
     [prompt] = resp.json()["prompts"]
     assert list(prompt["script_pins"]) == [str(script.resolve())]
     assert prompt["script_change"] is None
+    stored = srv.db.get_pending_prompt(prompt["id"])
+    assert stored is not None
+    # the approve_script pin snapshot is persisted with the prompt and is what is displayed
+    assert json.loads(stored["script_approval_paths"]) == prompt["script_pins"]
+    assert prompt["script_pin_sha256"] == stored["script_approval_sha256"]
