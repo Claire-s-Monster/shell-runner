@@ -415,8 +415,13 @@ class _Ctx:
     gh_named: bool = False  # the command line has a `gh` word (dynamic dispatch may run gh)
     gh_guessing: int = 0  # > 0: scanning text only guessed to be code (a hint word)
     gh_config_dirs: frozenset[str] = frozenset()  # GH_CONFIG_DIR values (env, command text)
-    gh_parsed: set[tuple[str, ...]] = field(default_factory=set)  # gh calls parsed + judged
-    gh_recovered: dict[tuple[str, ...], list[str]] = field(default_factory=dict)  # from text
+    # gh calls parsed + judged, per (argv, target) key: occurrence counts (round 4, H7)
+    gh_parsed: Counter[tuple[Any, ...]] = field(default_factory=Counter)
+    # gh calls recovered from text, per (argv, target) key: [argv, dirs, occurrences]
+    gh_recovered: dict[tuple[Any, ...], list[Any]] = field(default_factory=dict)
+    gh_walk_total: int = 0  # recovered occurrences seen, repeats included
+    gh_walk_overflow: bool = False  # more distinct recovered calls than are remembered
+    cwd_stable: bool = True  # the request never changes directory (_CWD_CHANGE_RE)
 
     @property
     def commit_gated(self) -> bool:
@@ -2467,12 +2472,13 @@ def _hints_approve(text: str, ctx: _Ctx) -> bool:
 
 # --- gh aliases and extensions (#228) ---------------------------------------------
 #
-# FAIL CLOSED. The gate never reads the gh config and never expands an alias. While the
-# gated set is non-empty (or untrusted), a gh call whose command word is not a gh root
-# command (an alias, an installed extension, a typo) is refused as a gated operation, and
-# so is dynamic dispatch that may run gh (a command name taken from a variable or a
-# substitution, `eval` / `sh -c` with text that is not literal) when the command line
-# names gh. `gh alias set|import|delete` and writes to a gh config.yml are refused in every
+# FAIL CLOSED. The gate never reads the gh config and never expands an alias. When a gh
+# call's target (-R / PR URL / GH_REPO / the directory's repo, pooled; _gh_target) is gated,
+# or UNKNOWN while the gated set is non-empty, or the state is untrusted, a gh call whose
+# command word is not a gh root command (an alias, an installed extension, a typo) is
+# refused as a gated operation, and so are dynamic dispatch (a command name taken from a
+# variable or a substitution, `eval` / `sh -c` with text that is not literal) and feeders
+# whose command is not statically resolvable. A plain target is unaffected (round 4, R1). `gh alias set|import|delete` and writes to a gh config.yml are refused in every
 # repo. Text is read by one linear walk (_gh_spans, no regex rescans) and every span is
 # judged on its own (no aggregate match counts).
 # Known residual: a gh binary under another name (a renamed copy, a symlink, a wrapper
@@ -2518,7 +2524,6 @@ _GH_WORD_BREAKS = frozenset(" \t\r")  # `<` / `>` start a redirection (_gh_spans
 _GH_CODE_CHARS = frozenset(" \t\n;&|()`")  # a word holding one of these may be code
 _GH_MAX_DEPTH = 3  # quoted code inside quoted code ...
 _GH_MAX_CALLS = 16  # gh words judged per simple command (bounds the work); more fail closed
-_GH_CONFIG_SUFFIX = "gh/config.yml"
 _GH_SUBST = "$(…)"  # stands for a `$(..)` / backtick substitution in a walked word
 _GH_ROOT_FLAGS = frozenset({"-h", "--help", "--version"})  # take no value
 _GH_ATTACHED_VALUE_OPTS = ("-R", "--repo=", "--hostname=")  # `-Ro/r`, `-R=o/r`, `--repo=o/r`
@@ -2530,12 +2535,67 @@ _GH_ARG_FEEDERS = frozenset({"xargs", "parallel", "rush"})
 _GH_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"})
 # env options that take the next word as their value (`env -u NAME`, `env -C DIR`)
 _GH_ENV_VALUE_OPTS = frozenset({"-u", "--unset", "-C", "--chdir"})
-_GH_SPLIT_UNSAFE = frozenset("\\$'\"`#")  # env -S text holding one of these is not static
-# a script read from stdin / another fd (`sh /dev/stdin`, `bash /dev/fd/0`, `bash -`)
-_STDIN_SCRIPTS = ("/dev/stdin", "/dev/fd/", "/proc/self/fd/")
+# split work allowed per character of the words (nested `-S-S-S...` rescans a suffix at
+# each level: past the budget the text counts as not static; round 4, R5)
+_GH_SPLIT_BUDGET = 16
+# GNU env -S escapes (outside single quotes); `\_` is a separator (a space in "..."), `\c`
+# ends the text; any other escape is an env error and counts as not static (round 4, H2)
+_GNU_SPLIT_ESCAPES = {
+    "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"', "#": "#", "$": "$",
+}  # fmt: skip
 _GH_CONFIG_FILES = frozenset({"config.yml", "hosts.yml"})
-_GH_CONFIG_DIR_RE = re.compile(r"\bGH_CONFIG_DIR=([\"']?)([^\s;&|()<>\"']+)")
 _GH_MAX_RECOVERED = 64  # recovered gh calls judged with the full policy; more fail closed
+_GH_MAX_WALKED = 4096  # distinct recovered calls remembered; more fail closed while gated
+# a directory change anywhere in the request (cd, pushd, chdir, cwd=, -C, GIT_DIR): text
+# recovered from heredocs / stdin / inline code then runs in an UNKNOWN directory (R1)
+_CWD_CHANGE_RE = re.compile(
+    r"\b(?:cd|pushd|popd|chdir|fchdir|cwd|GIT_DIR|GIT_WORK_TREE)\b|--chdir|(?<![\w-])-C"
+)
+# verbs whose quoted arguments run somewhere else (another host, a container)
+_GH_REMOTE_VERBS = frozenset(
+    {"ssh", "mosh", "docker", "podman", "kubectl", "lxc", "incus", "nsenter", "chroot"}
+)
+# non-shell interpreters: a string literal printed by them is data, not code (round 4, R4)
+_GH_INTERPRETER_RE = re.compile(
+    r"^(?:python[\d.]*|pypy[\d.]*|perl|ruby|node|nodejs|deno|bun|php|lua|luajit|Rscript|julia)$"
+)
+_GH_PRINT_CALL_RE = re.compile(
+    r"\b(?:print|printf|println|puts|say|echo|warn|console\.(?:log|error|warn|info)"
+    r"|std(?:out|err)\.write)\s*(?:\(\s*)?[rRbBfFuU]{0,2}(['\"])"
+)
+# feeder options that take the next word as their value (xargs; parallel / rush)
+_XARGS_VALUE_OPTS = frozenset(
+    {
+        "-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof",
+        "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars",
+        "--process-slot-var",
+    }
+)  # fmt: skip
+_PARALLEL_VALUE_OPTS = frozenset(
+    {
+        "-a", "-j", "-S", "-P", "-I", "-C", "-d", "-E", "-n", "-N", "-L", "--jobs",
+        "--arg-file", "--sshlogin", "--sshloginfile", "--slf", "--colsep", "--delimiter",
+        "--tmpdir", "--results", "--joblog", "--max-args", "--max-lines", "--timeout",
+        "--retries", "--env", "--workdir", "--wd", "--basefile", "--bf", "--return",
+        "--transfer-file", "--tf", "--memfree", "--load", "--delay", "--tagstring", "--header",
+        "--rpl",
+    }
+)  # fmt: skip
+# feeder options that take no value
+_FEEDER_FLAGS = frozenset(
+    {
+        "-0", "-r", "-t", "-p", "-x", "-X", "-i", "-l", "-e", "-o", "-k", "-q", "-u", "-v",
+        "-g", "-m", "--null", "--no-run-if-empty", "--verbose", "--interactive", "--exit",
+        "--open-tty", "--show-limits", "--keep-order", "--tag", "--bar", "--eta", "--progress",
+        "--dry-run", "--quote", "--ungroup", "--line-buffer", "--group", "--pipe", "--xargs",
+    }
+)  # fmt: skip
+_ANSI_C_SIMPLE = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}  # fmt: skip
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 @dataclass
@@ -2549,15 +2609,116 @@ def _gh_base(word: str) -> str:
     return word.rsplit("/", 1)[-1]
 
 
+def _ansi_c(text: str, i: int) -> tuple[int, str]:
+    """(index of the closing quote, or -1; the decoded text) for the bash ANSI-C quote body
+    `$'...'` starting at text[i]: \\xHH, \\NNN, \\uHHHH, \\UHHHHHHHH, \\cX and the standard
+    escapes (round 4, H4). One pass: linear."""
+    out: list[str] = []
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "'":
+            return i, "".join(out)
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        e = text[i + 1]
+        if e in _ANSI_C_SIMPLE:
+            out.append(_ANSI_C_SIMPLE[e])
+            i += 2
+        elif e in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and text[j] in "01234567":
+                j += 1
+            out.append(chr(int(text[i + 1 : j], 8) & 0xFF))
+            i = j
+        elif e in "xuU":
+            limit = {"x": 2, "u": 4, "U": 8}[e]
+            j = i + 2
+            while j < n and j < i + 2 + limit and text[j] in _HEX_DIGITS:
+                j += 1
+            if j == i + 2:
+                out.append("\\" + e)
+            else:
+                value = int(text[i + 2 : j], 16)
+                out.append(chr(value) if value <= 0x10FFFF else "�")
+            i = max(j, i + 2)
+        elif e == "c" and i + 2 < n:
+            out.append(chr(ord(text[i + 2]) & 0x1F))
+            i += 3
+        else:
+            out.append("\\" + e)
+            i += 2
+    return -1, "".join(out)
+
+
+def _ansi_c_decoded(text: str) -> str:
+    """`text` with every `$'...'` replaced by its decoded body (linear)."""
+    out: list[str] = []
+    i = 0
+    while True:
+        j = text.find("$'", i)
+        if j < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:j])
+        end, body = _ansi_c(text, j + 2)
+        out.append(body)
+        if end < 0:
+            break
+        i = end + 1
+    return "".join(out)
+
+
+def _gh_flat(text: str) -> str:
+    return text.replace("\\\n", "").replace("'", "").replace('"', "").replace("\\", "")
+
+
 def _gh_named_in(text: str) -> bool:
     """`text` may name gh once the shell removes quotes, backslashes and line continuations
-    (`g''h`, `"g"h`, `g\\h`, `g\\<newline>h`): a linear, shell-aware prefilter."""
+    (`g''h`, `"g"h`, `g\\h`, `g\\<newline>h`) and decodes ANSI-C quotes (`$'\\x67h'`): a
+    linear, shell-aware prefilter."""
     if _GH_TOKEN_RE.search(text):
         return True
     if not any(c in text for c in "'\"\\"):
         return False
-    flat = text.replace("\\\n", "").replace("'", "").replace('"', "").replace("\\", "")
-    return bool(_GH_TOKEN_RE.search(flat))
+    if _GH_TOKEN_RE.search(_gh_flat(text)):
+        return True
+    return "$'" in text and bool(_GH_TOKEN_RE.search(_gh_flat(_ansi_c_decoded(text))))
+
+
+def _stdin_operand(word: str) -> bool:
+    """`word` names stdin or another fd once normalised (`/dev/stdin`, `/dev//stdin`,
+    `/dev/./stdin`, `/dev/fd/0`, `/proc/self/fd/0`, `/proc/1/fd/0`; round 4, H6)."""
+    if not word.startswith("/"):
+        return False
+    path = "/" + os.path.normpath(word).lstrip("/")
+    return (
+        path == "/dev/stdin"
+        or path.startswith("/dev/fd/")
+        or (path.startswith("/proc/") and "/fd/" in path)
+    )
+
+
+def _gh_config_dir_values(text: str, depth: int = 0) -> list[str]:
+    """GH_CONFIG_DIR values assigned in `text`, read from shell words (quoted values with
+    spaces stay whole; round 4, M1), quoted code included."""
+    out: list[str] = []
+    if "GH_CONFIG_DIR" not in text:
+        return out
+    for span in _gh_spans(text):
+        for w in [*span.words, *span.redirects]:
+            if w.startswith("GH_CONFIG_DIR="):
+                out.append(w.split("=", 1)[1])
+            if (
+                depth < _GH_MAX_DEPTH
+                and "GH_CONFIG_DIR" in w
+                and w != text
+                and any(c in _GH_CODE_CHARS for c in w)
+            ):
+                out += _gh_config_dir_values(w, depth + 1)  # quoted code
+    return out
 
 
 def _gh_quoted(text: str, i: int) -> tuple[int, str]:
@@ -2596,16 +2757,18 @@ def _gh_spans(text: str) -> list[_GhSpan]:
     redirects: list[str] = []
     word: list[str] = []
     started = False
+    quoted = False  # the word holds a quote or an escape: never an fd number (`\2>f`)
     in_tick = False
     redir = False  # the next word is a redirection operand
 
     def end_word() -> None:
-        nonlocal started, redir
+        nonlocal started, redir, quoted
         if started:
             (redirects if redir else words).append("".join(word))
             redir = False
         word.clear()
         started = False
+        quoted = False
 
     def end_span(complete: bool = True) -> None:
         nonlocal redir
@@ -2620,7 +2783,7 @@ def _gh_spans(text: str) -> list[_GhSpan]:
     while i < n:
         c = text[i]
         if c in "<>":
-            if started and not redir and "".join(word).isdigit():  # `2>`: an fd number
+            if started and not redir and not quoted and "".join(word).isdigit():  # `2>`: fd
                 word.clear()
                 started = False
             else:
@@ -2632,12 +2795,22 @@ def _gh_spans(text: str) -> list[_GhSpan]:
         elif c == "\\":
             if i + 1 < n and text[i + 1] != "\n":
                 word.append(text[i + 1])
-                started = True
+                started = quoted = True
             i += 2
+        elif c == "$" and text.startswith("'", i + 1):  # ANSI-C quote: decoded (round 4, H4)
+            j, body = _ansi_c(text, i + 2)
+            word.append(body)
+            started = quoted = True
+            if j < 0:
+                end_span(complete=False)
+                return spans
+            i = j + 1
+        elif c == "$" and text.startswith('"', i + 1):  # `$"..."`: a locale quote
+            i += 1
         elif c in "'\"":
             j, body = _gh_quoted(text, i)
             word.append(body)
-            started = True
+            started = quoted = True
             if j < 0:
                 end_span(complete=False)
                 return spans
@@ -2687,14 +2860,91 @@ def _gh_lead(words: list[str]) -> int | None:
     return None
 
 
+def _gnu_split(text: str) -> list[str] | None:
+    """`text` split as GNU `env -S` splits it (whitespace and `\\_` separate, '...' and "..."
+    quote, `\\c` ends the text, `#` at a word start comments out the rest, \\f \\n \\r \\t \\v
+    \\\\ \\' \\" \\# \\$ escapes); None when env would expand a variable (`$`), the text has an
+    escape env does not accept or an unterminated quote: not statically known (round 4, H2).
+    One pass: linear."""
+    if "$" in text:
+        return None
+    out: list[str] = []
+    cur: list[str] = []
+    started = False
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            elif c == "\\" and i + 1 < n and text[i + 1] in "\\'":
+                cur.append(text[i + 1])
+                i += 1
+            else:
+                cur.append(c)
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 >= n:
+                return None
+            e = text[i + 1]
+            i += 2
+            if e == "_":
+                if quote:
+                    cur.append(" ")
+                elif started:
+                    out.append("".join(cur))
+                    cur.clear()
+                    started = False
+                continue
+            if e == "c":
+                if quote:
+                    return None
+                break
+            if e not in _GNU_SPLIT_ESCAPES:
+                return None
+            cur.append(_GNU_SPLIT_ESCAPES[e])
+            started = True
+            continue
+        if quote == '"':
+            if c == '"':
+                quote = ""
+            else:
+                cur.append(c)
+            i += 1
+            continue
+        if c in " \t\n\r\v\f":
+            if started:
+                out.append("".join(cur))
+                cur.clear()
+                started = False
+        elif c == "#" and not started:
+            break
+        elif c in "'\"":
+            quote = c
+            started = True
+        else:
+            cur.append(c)
+            started = True
+        i += 1
+    if quote:
+        return None
+    if started:
+        out.append("".join(cur))
+    return out
+
+
 def _gh_env_split(words: list[str]) -> tuple[list[str], str | None]:
-    """`words` with each `env -S TEXT` (`--split-string[=]TEXT`, `-iSTEXT`) split at
-    whitespace, as env does; (words unchanged, TEXT) when TEXT holds quotes, escapes,
-    comments or expansions that env itself would resolve (not statically known)."""
+    """`words` with each `env -S TEXT` (`--split-string[=]TEXT`, `-iSTEXT`) split as GNU env
+    splits it, for an `env` in command position only (`printf x env -S ..` prints; round 4,
+    R2); (words unchanged, TEXT) when TEXT is not statically known (_gnu_split) or the split
+    work exceeds a linear budget (nested `-S-S-S...`; round 4, R5)."""
     if not any(_gh_base(w) == "env" for w in words):
         return words, None
+    budget = _GH_SPLIT_BUDGET * (len(words) + sum(len(w) for w in words))
     out: list[str] = []
-    todo = deque(words)  # split text goes back on the front: linear overall
+    todo = deque(words)  # split text goes back on the front
 
     def take() -> str:
         return todo.popleft() if todo else ""
@@ -2702,32 +2952,50 @@ def _gh_env_split(words: list[str]) -> tuple[list[str], str | None]:
     in_env = False
     while todo:
         w = todo.popleft()
-        if not in_env or not w.startswith("-") or w in ("-", "--"):
-            out.append(w)
-            if not _ASSIGN_RE.match(w) and not (in_env and w.startswith("-")):
-                in_env = _gh_base(w) == "env"
-            continue
-        if w in ("-S", "--split-string"):
-            value = take()
-        elif w.startswith("--split-string="):
-            value = w.split("=", 1)[1]
-        elif w in _GH_ENV_VALUE_OPTS:
-            out += [w, take()]
-            continue
-        elif not w.startswith("--") and "S" in w:
-            k = next(k for k, c in enumerate(w) if c in "SuC" and k > 0)
-            if w[k] != "S":  # `-uNAME`, `-CDIR`: a value, not a split string
+        if in_env and w.startswith("-") and w not in ("-", "--"):
+            if w in ("-S", "--split-string"):
+                value = take()
+            elif w.startswith("--split-string="):
+                value = w[len("--split-string=") :]
+            elif w in _GH_ENV_VALUE_OPTS:
+                out += [w, take()]
+                continue
+            elif not w.startswith("--"):
+                k = 1
+                while k < len(w) and w[k] not in "SuC":
+                    k += 1
+                budget -= k
+                if k == len(w) or w[k] != "S":  # `-i`, `-uNAME`, `-CDIR`: no split string
+                    out.append(w)
+                    continue
+                if k > 1:
+                    out.append(w[:k])
+                value = w[k + 1 :] or take()
+            else:
                 out.append(w)
                 continue
-            if k > 1:
-                out.append(w[:k])
-            value = w[k + 1 :] or take()
-        else:
-            out.append(w)
+            budget -= len(value) + 1
+            parts = _gnu_split(value) if budget >= 0 else None
+            if parts is None:
+                return words, value
+            todo.extendleft(reversed(parts))
             continue
-        if any(c in _GH_SPLIT_UNSAFE for c in value):
-            return words, value
-        todo.extendleft(reversed(value.split()))
+        out.append(w)
+        if in_env and w in ("-", "--"):
+            continue
+        if _ASSIGN_RE.match(w):
+            continue  # an assignment keeps the command position
+        base = _gh_base(w)
+        if base == "env":
+            in_env = True
+            continue
+        in_env = False
+        if base in _GH_LAUNCHERS:  # `sudo env -S ..`: skip the launcher's options
+            while todo and (todo[0].startswith("-") or todo[0][:1].isdigit()):
+                out.append(todo.popleft())
+            continue
+        out.extend(todo)  # a command that is not env: its words are arguments
+        break
     return out, None
 
 
@@ -2800,10 +3068,49 @@ def _hit_alias_write(verb: str, where: str, ctx: _Ctx) -> None:
     )
 
 
-def _judge_gh_args(args: list[str], ctx: _Ctx, where: str) -> None:
-    """The gh call with arguments `args`: an alias write is refused in every repo; while
-    gated, a command word that is not a gh root command (or an ambiguous / incomplete
-    command line) is refused as a gated operation."""
+def _gh_target(
+    args: list[str],
+    prefix: dict[str, str],
+    dirs: list[str] | None,
+    session: dict[str, str],
+    ctx: _Ctx,
+) -> frozenset[str] | None:
+    """The repos a gh call may act on: every -R/--repo value and PR URL in `args`, GH_REPO
+    (prefix, session, request env) and the repo of the working directories, pooled (an alias
+    body may still use the directory's repo). None (UNKNOWN) when any of them is not known:
+    a dynamic value, no directory, a directory outside a repo (round 4, R1)."""
+    if not ctx.merge_gated:
+        return frozenset()
+    values: list[frozenset[str] | None] = []
+    for i, arg in enumerate(args):
+        flag = _opt_value(args, i, "-R", "--repo")
+        url = _PR_URL_RE.match(arg)
+        if flag is not None:
+            values.append(_repo_value_slugs(flag))
+        elif url:
+            values.append(_owner_repo_slugs(url.group(1), url.group(2)))
+    gh_repo = _GitEnv(prefix, session, ctx.env).get("GH_REPO")
+    if gh_repo:
+        values.append(_repo_value_slugs(gh_repo))
+    values.append(_cwd_slugs(dirs, ctx))
+    if any(v is None for v in values):
+        return None
+    return frozenset().union(*(v for v in values if v is not None))
+
+
+def _gh_gated(ctx: _Ctx, target: frozenset[str] | None) -> bool:
+    """The gh call's target is gated, UNKNOWN while gated repos exist, or the gate state is
+    invalid: only then are aliases, extensions, feeders and dispatch refused (round 4, R1)."""
+    return _gated_why(ctx, target) is not None
+
+
+def _judge_gh_args(
+    args: list[str], ctx: _Ctx, where: str, target: frozenset[str] | None = None
+) -> None:
+    """The gh call with arguments `args`: an alias write is refused in every repo; in a
+    gated target (or an UNKNOWN one while gated repos exist), a command word that is not a
+    gh root command (or an ambiguous / incomplete command line) is refused as a gated
+    operation."""
     ci, problem = _gh_command_word(args)
     sub = args[ci] if ci is not None else None
     if ci is not None and sub is not None and (sub == "alias" or _SHELL_DYN_RE.search(sub)):
@@ -2816,7 +3123,7 @@ def _judge_gh_args(args: list[str], ctx: _Ctx, where: str) -> None:
     elif problem and "alias" in args:
         _hit_alias_write("(after an ambiguous argument)", where, ctx)
         return
-    if not ctx.merge_gated:
+    if not _gh_gated(ctx, target):
         return
     if problem:
         ctx.hit(CATEGORY_GH_ALIAS, f"gh refused{where}: {problem}, {_GH_GATED}{_ALIAS_HINT}")
@@ -2862,18 +3169,119 @@ def _gh_key(argv: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _note_gh_calls(words: list[str], lead: int, gis: list[int], ctx: _Ctx, recovered: bool) -> None:
-    """Remember each gh call (prefix assignments + the argv from gh on): a parsed one was
-    judged by the full policy with its real directory; a recovered one (heredoc, stdin,
-    quoted code) is judged by it at the end (_judge_recovered) unless it was parsed too."""
+def _gh_feeder_index(words: list[str]) -> int | None:
+    """The index of a feeder in command position (after assignments and launchers): `xargs`,
+    `parallel`, `rush`, or the -exec / -x flag of `find` / `fd`; None when there is none."""
+    i, n = 0, len(words)
+    while i < n:
+        w = words[i]
+        base = _gh_base(w)
+        if _ASSIGN_RE.match(w):
+            i += 1
+        elif base in _GH_ARG_FEEDERS:
+            return i
+        elif base in _GH_LAUNCHERS:
+            i += 1
+            while i < n and (words[i].startswith("-") or words[i][:1].isdigit()):
+                i += 2 if base == "env" and words[i] in _GH_ENV_VALUE_OPTS else 1
+        else:
+            break
+    if i < n and _gh_base(words[i]) in ("find", "fd", "fdfind"):
+        fd = _gh_base(words[i]) != "find"
+        for k in range(i + 1, n):
+            if words[k] in _GH_EXEC_FLAGS or (fd and words[k] in ("-x", "-X")):
+                return k
+    return None
+
+
+def _gh_feeder_problem(words: list[str], k: int, ctx: _Ctx) -> str | None:
+    """Why the command the feeder at `k` runs is not statically resolvable (round 4, H3):
+    `parallel` / `rush` with no command (they run their input as commands), a command name
+    with `{}` or an expansion, a shell / eval / launcher that runs input as code (`{}` in
+    its words) or may run gh (the line names gh), or an unknown option that may hide the
+    command while the line names gh. None: a static command (or plain `xargs`: echo)."""
+    feeder = words[k]
+    base = _gh_base(feeder)
+    unknown_opt = False
+    ci: int | None = None
+    if base in _GH_ARG_FEEDERS:
+        opts = _XARGS_VALUE_OPTS if base == "xargs" else _PARALLEL_VALUE_OPTS
+        i = k + 1
+        while i < len(words):
+            w = words[i]
+            if w.startswith(":::"):
+                break
+            if w == "--":
+                ci = i + 1 if i + 1 < len(words) else None
+                break
+            if w.startswith("-") and w != "-":
+                if w in opts:
+                    i += 2
+                    continue
+                known = (
+                    w in _FEEDER_FLAGS
+                    or (w.startswith("--") and "=" in w)
+                    or (not w.startswith("--") and w[:2] in opts)  # `-n1`, `-I{}`
+                )
+                unknown_opt = unknown_opt or not known
+                i += 1
+                continue
+            ci = i
+            break
+        if ci is None and base == "xargs":
+            return None  # xargs with no command runs echo
+    elif k + 1 < len(words):
+        ci = k + 1
+    if ci is None or ci >= len(words):
+        return f"{base} takes its commands from input"
+    cmd = words[ci]
+    if "{" in cmd or _SHELL_DYN_RE.search(cmd) or _GH_SUBST in cmd:
+        return f"the command {base} runs ({cmd!r}) is not statically known"
+    cbase = _gh_base(cmd)
+    if cbase in _SHELLS or cbase in ("eval", "env") or cbase in _GH_LAUNCHERS:
+        if any("{" in w for w in words[ci + 1 :]):
+            return f"{base} runs its input as {cbase} code"
+        if ctx.gh_named:
+            return f"{base} runs {cbase}, which may run gh"
+    if cbase in _GH_ARG_FEEDERS and ctx.gh_named:
+        return f"{base} runs {cbase}, which may run gh"
+    if unknown_opt and ctx.gh_named:
+        return f"an unknown {base} option may hide the command it runs"
+    return None
+
+
+def _note_gh_calls(
+    words: list[str],
+    lead: int,
+    gis: list[int],
+    ctx: _Ctx,
+    recovered: bool,
+    targets: list[frozenset[str] | None],
+    dirs: list[str] | None,
+) -> None:
+    """Remember each gh call (prefix assignments + the argv from gh on) keyed on (argv,
+    target): a parsed one was judged by the full policy with its real directory; each
+    recovered occurrence (heredoc, stdin, quoted code, the text walk) beyond the parsed ones
+    with the same key is judged by it at the end (_judge_recovered) in its own context, so a
+    parsed call cannot vouch for a recovered one aimed elsewhere (round 4, H7)."""
     prefix = [w for w in words[:lead] if _ASSIGN_RE.match(w)]
-    for gi in gis:
+    for gi, target in zip(gis, targets, strict=True):
         argv = [*prefix, *words[gi:]]
-        key = _gh_key(argv)
+        key = (_gh_key(argv), target)
         if not recovered:
-            ctx.gh_parsed.add(key)
-        elif key not in ctx.gh_recovered:
-            ctx.gh_recovered[key] = argv
+            ctx.gh_parsed[key] += 1
+            continue
+        ctx.gh_walk_total += 1
+        entry = ctx.gh_recovered.get(key)
+        if entry is not None:
+            entry[2] += 1
+        elif len(ctx.gh_recovered) < _GH_MAX_WALKED:
+            ctx.gh_recovered[key] = [argv, dirs, 1]
+        else:
+            ctx.gh_walk_overflow = True
+
+
+_GH_ALIAS_WRITE_TEXT_RE = re.compile(r"\b(?:set|import|delete)\b|\$")
 
 
 def _judge_gh_span(
@@ -2882,17 +3290,34 @@ def _judge_gh_span(
     where: str,
     raw: list[str] | None = None,
     recovered: bool = True,
+    dirs: list[str] | None = None,
+    session: dict[str, str] | None = None,
+    code: bool = False,
 ) -> None:
     """One simple command (`raw`: its words before `$(`/backtick debris was cleaned): decide
     which word runs, then judge the gh it may run. A verb that does not execute its arguments
-    (`echo gh alias set`) runs no gh; an unknown verb or launcher may run any gh word."""
+    (`echo gh alias set`) runs no gh; an unknown verb or launcher may run any gh word.
+    `dirs` / `session`: where it runs and the variables known there (dirs None: UNKNOWN);
+    `code`: the text is known to be shell code (parsed, or a script a shell reads), so
+    dynamic dispatch is judged even when the line does not name gh (round 4, H5)."""
+    session = session or {}
     same = raw is None or raw is words
     raw = words if raw is None else raw
     split, unsplit = _gh_env_split(raw)
+    lead = _gh_lead(raw if unsplit is not None else split)
+    prefix = {
+        m.group(1): m.group(2)
+        for w in (raw if unsplit is not None else split)[: lead or 0]
+        if (m := _ASSIGN_RE.match(w))
+    }
+    rest = (raw if unsplit is not None else split)[(lead or 0) + 1 :]
+    span_target = _gh_target(rest, prefix, dirs, session, ctx)
+    gated = _gh_gated(ctx, span_target)
     if unsplit is not None and _gh_named_in(unsplit):
-        if "alias" in unsplit:
+        # an alias READ (`gh alias list`) is never an alias write (round 4, R2)
+        if "alias" in unsplit and _GH_ALIAS_WRITE_TEXT_RE.search(unsplit):
             _hit_alias_write("(in env -S text that is not static)", where, ctx)
-        if ctx.merge_gated:
+        if gated:
             ctx.hit(
                 CATEGORY_GH_ALIAS,
                 f"env -S text {unsplit!r}{where} is not statically known and names gh, "
@@ -2901,16 +3326,13 @@ def _judge_gh_span(
     elif split is not raw:
         raw = split
         words = raw if same else [_clean(w) for w in raw]
-    lead = _gh_lead(raw)
     if lead is None:
         return
-    if ctx.merge_gated and ctx.gh_named and not ctx.gh_guessing:
+    if gated and not ctx.gh_guessing and (code or ctx.gh_named):
         why = _gh_dispatch(raw, lead)
         if why:
-            ctx.hit(
-                CATEGORY_GH_ALIAS,
-                f"{why}{where} and the command line names gh, {_GH_GATED}{_ALIAS_HINT}",
-            )
+            named = " and the command line names gh" if ctx.gh_named else ""
+            ctx.hit(CATEGORY_GH_ALIAS, f"{why}{where}{named}, {_GH_GATED}{_ALIAS_HINT}")
     if _gh_never_runs(words, lead):
         return
     if _gh_base(words[lead]) == "gh":
@@ -2920,36 +3342,54 @@ def _judge_gh_span(
     if len(calls) > _GH_MAX_CALLS:
         if "alias" in words:
             _hit_alias_write("(among too many gh words to judge)", where, ctx)
-        if ctx.merge_gated:
+        if gated:
             ctx.hit(CATEGORY_GH_ALIAS, f"too many gh words to judge{where}, {_GH_GATED}")
         calls = calls[:_GH_MAX_CALLS]
     fed, feeder = _gh_feeder(words) if calls else (len(words), "")
+    targets: list[frozenset[str] | None] = []
     for gi in calls:
+        target = _gh_target(words[gi + 1 :], prefix, dirs, session, ctx)
+        targets.append(target)
         if fed < gi:  # `xargs gh pr`, `find -exec gh`: the argv comes from input (H3)
             if "alias" in words[gi + 1 :]:
                 _hit_alias_write(f"(after {feeder}: its arguments come from input)", where, ctx)
-            if ctx.merge_gated:
+            if _gh_gated(ctx, target):
                 ctx.hit(
                     CATEGORY_GH_ALIAS,
                     f"gh after {feeder} refused{where}: its arguments come from input, "
                     f"{_GH_GATED}{_ALIAS_HINT}",
                 )
-        _judge_gh_args(words[gi + 1 :], ctx, where)
+        _judge_gh_args(words[gi + 1 :], ctx, where, target)
+    if gated:
+        k = _gh_feeder_index(words)
+        problem = _gh_feeder_problem(words, k, ctx) if k is not None else None
+        if problem:
+            ctx.hit(CATEGORY_GH_ALIAS, f"{problem}{where}, {_GH_GATED}{_ALIAS_HINT}")
     if calls:
-        _note_gh_calls(words, lead, calls, ctx, recovered)
+        _note_gh_calls(words, lead, calls, ctx, recovered, targets, dirs)
 
 
-_FD_REDIRECT_RE = re.compile(r"(?<![\w$-])(\d+)[<>]")  # starts only at a digit run: linear
+# a digit run right before `<` / `>`, not after a word character, `$`, `-`, a backslash or a
+# quote (`x2>`, `$2>`, `\2>`, `'2'>` are not fd numbers); starts only at a digit run: linear
+_FD_REDIRECT_RE = re.compile(r"(?<![\w$\\'\"-])(\d+)(?=[<>])")
+_FD_MARK = "\x01"
 
 
 def _fd_words(tokens: list[str], command: str) -> list[set[int]]:
     """Per simple command, cut exactly as write_targets._split cuts them, the indices of
-    words that are the fd number of a redirection (`2` of `2>/dev/null`): shlex keeps them
-    as words. A digit word counts only when a redirect token follows it and the text holds
-    as many `N>` / `N<` as there are such words (`echo 2 >f` keeps its `2` otherwise)."""
+    words that belong to a redirection, not to argv: the fd number of a redirection (`2` of
+    `2>/dev/null`) and the operand of an input redirection (`f` of `< f`); _split keeps
+    both as words. Each digit word is decided by its own source offset (round 4, M3): the
+    text is tokenized again with a marker after every digit run that touches a `<` / `>`, and
+    a digit word counts only when its own token carries the marker (`echo 2 >f` keeps its
+    `2`). When the marked text tokenizes differently, no fd number is stripped (fail closed:
+    an fd number left as an argument is judged as one)."""
     out: list[set[int]] = []
-    found: list[tuple[int, int, str]] = []  # (command, word index, digits)
+    marked_text = _FD_REDIRECT_RE.sub(lambda m: m.group(1) + _FD_MARK, command)
+    marked = _tokenize(marked_text) if marked_text != command else tokens
+    aligned = marked is not None and len(marked) == len(tokens)
     n_words, has_redirect = 0, False
+    current: set[int] = set()
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -2962,57 +3402,89 @@ def _fd_words(tokens: list[str], command: str) -> list[set[int]]:
         if _is_punct(tok):
             if any(c in tok for c in "|;&()"):
                 if n_words or has_redirect:
-                    out.append(set())
+                    out.append(current)
+                current = set()
                 n_words, has_redirect = 0, False
+            elif "<" in tok and i + 1 < len(tokens) and not _is_punct(tokens[i + 1]):
+                current.add(n_words)  # `< f`: f is an input, not an argument (H3, round 4)
+                n_words += 1
+                i += 2
+                continue
             i += 1
             continue
         nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
-        if tok.isdigit() and _is_punct(nxt) and ("<" in nxt or ">" in nxt):
-            found.append((len(out), n_words, tok))
+        if (
+            aligned
+            and marked is not None
+            and tok.isdigit()
+            and _is_punct(nxt)
+            and ("<" in nxt or ">" in nxt)
+            and marked[i] == tok + _FD_MARK
+        ):
+            current.add(n_words)
         n_words += 1
         i += 1
     if n_words or has_redirect:
-        out.append(set())
-    in_text = Counter(m.group(1) for m in _FD_REDIRECT_RE.finditer(command))
-    wanted = Counter(digits for _, _, digits in found)
-    for cmd, index, digits in found:
-        if cmd < len(out) and wanted[digits] <= in_text[digits]:
-            out[cmd].add(index)
+        out.append(current)
     return out
 
 
 def _judge_recovered(ctx: _Ctx) -> None:
     """The full policy (repo sync, merge, approve, API routes; GH_REPO from the prefix) on gh
-    calls recovered from text (heredocs, stdin scripts, eval / sh -c / quoted code) that no
-    parsed command covered. Their directory is not known: a target taken from it is UNKNOWN,
-    so refused while the gated set is non-empty (H7, round 3)."""
-    pending = [argv for key, argv in ctx.gh_recovered.items() if key not in ctx.gh_parsed]
-    if len(pending) > _GH_MAX_RECOVERED and ctx.merge_gated:
+    calls recovered from text (heredocs, stdin scripts, eval / sh -c / quoted code): every
+    occurrence beyond the parsed calls with the same (argv, target) key, in its own context
+    (its directory is UNKNOWN unless the request never changes directory; round 4, H7).
+    Every such occurrence counts toward the cap, repeats included."""
+    pending: list[tuple[list[str], list[str] | None]] = []
+    total = 0
+    for key, (argv, dirs, count) in ctx.gh_recovered.items():
+        extra = count - ctx.gh_parsed.get(key, 0)
+        if extra > 0:
+            total += extra
+            pending.append((argv, dirs))
+    if (total > _GH_MAX_RECOVERED or ctx.gh_walk_overflow) and ctx.merge_gated:
         ctx.hit(CATEGORY_GH_ALIAS, f"too many gh calls in text to judge, {_GH_GATED}")
     roots = [ctx.cwd]
-    for argv in pending[:_GH_MAX_RECOVERED]:
+    for argv, dirs in pending[:_GH_MAX_RECOVERED]:
         _check_gh(argv, ctx)
-        _check_gh_merge(argv, None, {}, ctx)
-        _check_gh_approve(argv, None, {}, ctx)
+        _check_gh_merge(argv, dirs, {}, ctx)
+        _check_gh_approve(argv, dirs, {}, ctx)
         _check_api(argv, roots, ctx)
 
 
-def _judge_gh_text(text: str, ctx: _Ctx, where: str, deep: bool, depth: int = 0) -> None:
+def _walk_dirs(ctx: _Ctx) -> list[str] | None:
+    """Where recovered text runs: the request cwd when the request never changes directory,
+    else UNKNOWN (round 4, R1)."""
+    return [ctx.cwd] if ctx.cwd_stable else None
+
+
+def _judge_gh_text(
+    text: str,
+    ctx: _Ctx,
+    where: str,
+    deep: bool,
+    depth: int = 0,
+    dirs: list[str] | None = None,
+    session: dict[str, str] | None = None,
+    code: bool = False,
+) -> None:
     """Every simple command of `text` is judged on its own; `deep`: the quoted code in its
     words and redirections too (heredocs, here-strings and printed text a shell reads,
-    inline code)."""
-    if not (ctx.merge_gated and ctx.gh_named) and not _gh_named_in(text):
+    inline code). `dirs`: where the text runs (None: UNKNOWN); `code`: the text is a script
+    a shell runs (dynamic dispatch is judged without a gh marker, H5)."""
+    if not _gh_named_in(text) and not (ctx.merge_gated and (ctx.gh_named or code)):
         return
+    gated = _gh_gated(ctx, _gh_target([], {}, dirs, session or {}, ctx))
     if depth > _GH_MAX_DEPTH:
         if "alias" in text:
             _hit_alias_write("(in text nested too deeply to judge)", where, ctx)
-        if ctx.merge_gated:
+        if gated:
             ctx.hit(CATEGORY_GH_ALIAS, f"gh text nested too deeply to judge{where}, {_GH_GATED}")
         return
     for span in _gh_spans(text):
         if (
             not span.complete
-            and ctx.merge_gated
+            and gated
             and any(_gh_named_in(w) for w in [*span.words, *span.redirects])
         ):
             ctx.hit(
@@ -3020,11 +3492,11 @@ def _judge_gh_text(text: str, ctx: _Ctx, where: str, deep: bool, depth: int = 0)
                 f"gh text with an unterminated quote{where} cannot be judged, {_GH_GATED}"
                 f"{_ALIAS_HINT}",
             )
-        _judge_gh_span(span.words, ctx, where)
+        _judge_gh_span(span.words, ctx, where, dirs=dirs, session=session, code=code)
         if deep:
             for w in [*span.words, *span.redirects]:
                 if not w.endswith(_GH_SUBST) and any(c in _GH_CODE_CHARS for c in w):
-                    _judge_gh_text(w, ctx, where, deep, depth + 1)
+                    _judge_gh_text(w, ctx, where, deep, depth + 1, dirs, session, code)
 
 
 def _gh_dir_path(path: str, ctx: _Ctx) -> str:
@@ -3042,17 +3514,20 @@ def _gh_dir_path(path: str, ctx: _Ctx) -> str:
 def _check_gh_config_write(cp: CommandPaths, ctx: _Ctx) -> None:
     """A write to a gh config.yml (`>> ~/.config/gh/config.yml`, `tee`, `cp`, `sed -i`), or to
     config.yml / hosts.yml in a GH_CONFIG_DIR the request env or the command names, can
-    define aliases: refused in every repo, like `gh alias set`."""
+    define aliases: refused in every repo, like `gh alias set`. The directory is matched as
+    a whole normalised path component (`.../gh/config.yml`, `$GH_CONFIG_DIR/config.yml`), the
+    file name exactly: `scratchgh/config.yml` is not a gh config (round 4, R3)."""
     for path in [*cp.writes, *cp.redirects]:
         p = path.rstrip("/")
-        custom = (
-            os.path.basename(p) in _GH_CONFIG_FILES
-            and os.path.dirname(_gh_dir_path(p, ctx)) in ctx.gh_config_dirs
-        )
+        name = os.path.basename(p)
+        if name not in _GH_CONFIG_FILES:
+            continue
+        full = _gh_dir_path(p, ctx)
+        raw_dir = os.path.dirname(os.path.normpath(p))
         if (
-            custom
-            or p.endswith(_GH_CONFIG_SUFFIX)
-            or (p.endswith("config.yml") and "GH_CONFIG_DIR" in p)
+            os.path.dirname(full) in ctx.gh_config_dirs
+            or raw_dir in ("$GH_CONFIG_DIR", "${GH_CONFIG_DIR}")
+            or (name == "config.yml" and os.path.basename(os.path.dirname(full)) == "gh")
         ):
             ctx.hit(
                 CATEGORY_GH_ALIAS,
@@ -3061,12 +3536,46 @@ def _check_gh_config_write(cp: CommandPaths, ctx: _Ctx) -> None:
             return
 
 
-def _check_gh_calls(cp: CommandPaths, raw_words: list[str], words: list[str], ctx: _Ctx) -> None:
+def _gh_strip_printed(text: str) -> str:
+    """`text` (code of a non-shell interpreter) without the string literals it only prints
+    (`print("gh alias set")`, `puts 'gh ap'`, `console.log("...")`): data, not code (round
+    4, R4). Any other literal (`os.system('gh ...')`, a variable later run) stays. Linear:
+    each literal is scanned once."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = _GH_PRINT_CALL_RE.search(text, pos)
+        if m is None:
+            break
+        quote = m.group(1)
+        j = m.end()
+        while j < len(text) and text[j] != quote:
+            j += 2 if text[j] == "\\" else 1
+        if j >= len(text):
+            break  # unterminated: keep the rest as it is
+        out.append(text[pos : m.start(1)])
+        out.append(quote * 2)
+        pos = j + 1
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _check_gh_calls(
+    cp: CommandPaths,
+    raw_words: list[str],
+    words: list[str],
+    ctx: _Ctx,
+    dirs: list[str] | None = None,
+    session: dict[str, str] | None = None,
+) -> None:
     """A parsed simple command: its gh call, a write to a gh config, and the quoted code in
     the words of a command that may run them (`ssh h 'gh x'`, `python -c '...gh x...'`,
     `find -exec sh -c 'gh x' \\;`). gh's own arguments, git's (but `submodule foreach`) and
-    those of verbs that do not execute their arguments are not code."""
-    _judge_gh_span(words, ctx, "", raw=raw_words, recovered=False)
+    those of verbs that do not execute their arguments are not code; nor are the literals a
+    non-shell interpreter only prints (R4)."""
+    _judge_gh_span(
+        words, ctx, "", raw=raw_words, recovered=False, dirs=dirs, session=session, code=True
+    )
     _check_gh_config_write(cp, ctx)
     lead = _gh_lead(raw_words)
     if lead is None or _gh_never_runs(words, lead):
@@ -3074,9 +3583,12 @@ def _check_gh_calls(cp: CommandPaths, raw_words: list[str], words: list[str], ct
     verb = _gh_base(words[lead])
     if verb == "gh" or (verb == "git" and "foreach" not in words):
         return
+    interpreter = bool(_GH_INTERPRETER_RE.match(verb))
+    where_dirs = None if verb in _GH_REMOTE_VERBS else _walk_dirs(ctx)
     for w in raw_words[lead + 1 :]:
         if any(c in _GH_CODE_CHARS for c in w):
-            _judge_gh_text(w, ctx, f" (in an argument of {verb})", deep=True)
+            text = _gh_strip_printed(w) if interpreter else w
+            _judge_gh_text(text, ctx, f" (in an argument of {verb})", deep=True, dirs=where_dirs)
 
 
 # --- walk -------------------------------------------------------------------
@@ -3117,7 +3629,7 @@ def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
         ctx.hit(
             CATEGORY_GATED_APPROVE, f"command {why} and may approve a pull request{_APPROVE_HINT}"
         )
-    _judge_gh_text(command, ctx, f" (the command {why})", deep=True)
+    _judge_gh_text(command, ctx, f" (the command {why})", deep=True, code=True)
 
 
 def _reads_stdin_script(cp: CommandPaths) -> bool:
@@ -3138,8 +3650,8 @@ def _reads_stdin_script(cp: CommandPaths) -> bool:
                 break
             elif w[:1] == "-" and w[1:2] != "-" and "s" in w[1:]:  # -s, -es, -xs
                 return True
-        return operand is None or operand == "-" or operand.startswith(_STDIN_SCRIPTS)
-    return cp.verb in (".", "source") and any(w.startswith(_STDIN_SCRIPTS) for w in cp.words)
+        return operand is None or operand == "-" or _stdin_operand(operand)
+    return cp.verb in (".", "source") and any(_stdin_operand(w) for w in cp.words)
 
 
 def _roots(cp: CommandPaths, dirs: list[str] | None, ctx: _Ctx) -> list[str]:
@@ -3303,7 +3815,12 @@ def _scan_command(
         fd_sets = [set() for _ in simple]
     for (shell_words, redirects), cp0, fds in zip(simple, cps, fd_sets, strict=True):
         visible += shell_words + redirects
-        stdin_shell = stdin_shell or _reads_stdin_script(cp0)
+        stdin_shell = (
+            stdin_shell
+            or _reads_stdin_script(cp0)
+            # `sh <<EOF`: the heredoc delimiter may stand as the operand (H5, round 4)
+            or (cp0.verb in _SHELLS and not cp0.inline_code and "<<" in command)
+        )
         substituted = [_subst(w, session) for w in shell_words]
         # `env -S 'gh pr merge 5'`: every check sees the command env runs (H2, round 3)
         raw_words = _gh_env_split(substituted)[0]
@@ -3322,7 +3839,7 @@ def _scan_command(
         _check_gh(words, ctx)
         _check_gh_merge(words, dirs, session, ctx)
         _check_gh_approve(words, dirs, session, ctx)
-        _check_gh_calls(cp, gh_raw, [_clean(w) for w in gh_raw], ctx)
+        _check_gh_calls(cp, gh_raw, [_clean(w) for w in gh_raw], ctx, dirs, session)
         _check_api(words, roots, ctx)
         child_env = {**session, **_prefix_env(raw_words)}
         code, guessed = _nested_texts(cp, raw_words, ctx)
@@ -3338,7 +3855,15 @@ def _scan_command(
         dirs = _next_dirs(cp, dirs, ctx)
     # the whole text, heredoc bodies included, span by span (the parsed words above are
     # judged again: same verdicts); text a shell reads from stdin and heredocs are code
-    _judge_gh_text(_subst(command, session), ctx, "", deep=stdin_shell or "<<" in command)
+    _judge_gh_text(
+        _subst(command, session),
+        ctx,
+        "",
+        deep=stdin_shell or "<<" in command,
+        dirs=_walk_dirs(ctx),
+        session=session,
+        code=stdin_shell,
+    )
     _hidden_scan(command, "\n".join(visible), ctx)
 
 
@@ -3398,7 +3923,10 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None
         ctx.deny_prefixes = _deny_prefixes(state.policy)
     ctx.policy_error = state.policy_error
     ctx.gh_named = _gh_named_in(command)
-    config_dirs = [m.group(2) for m in _GH_CONFIG_DIR_RE.finditer(command)]
+    ctx.cwd_stable = not (
+        _CWD_CHANGE_RE.search(command) or env.get("GIT_DIR") or env.get("GIT_WORK_TREE")
+    )
+    config_dirs = _gh_config_dir_values(command)
     if env.get("GH_CONFIG_DIR"):
         config_dirs.append(env["GH_CONFIG_DIR"])
     ctx.gh_config_dirs = frozenset(_gh_dir_path(d.rstrip("/") or "/", ctx) for d in config_dirs)

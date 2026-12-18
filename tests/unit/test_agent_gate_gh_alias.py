@@ -145,11 +145,35 @@ def test_printed_alias_write_fed_to_a_shell_is_t0(plain: Path, command: str) -> 
     _hit(command, plain, CATEGORY_GH_ALIAS)
 
 
-def test_printed_alias_write_in_inline_code_is_a_known_fail_closed_false_positive(
-    gated: Path, plain: Path
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -c 'print(\"gh alias set\")'",
+        "python3 -c \"print('gh alias set x y')\"",
+        "ruby -e 'puts \"gh alias delete x\"'",
+        "node -e 'console.log(\"gh alias set x y\")'",
+    ],
+)
+def test_printed_alias_write_in_inline_code_is_data(
+    gate: Path, nowhere: Path, plain: Path, command: str
 ) -> None:
-    command = "python -c 'print(\"gh alias set\")'"
-    _hit(command, gated, CATEGORY_GH_ALIAS)
+    """Round 4, R4 (was a known fail-closed false positive): a literal a non-shell
+    interpreter only prints is data, not shell text."""
+    _not(command, plain)
+    _write(gate / "policy.toml", EMPTY_POLICY)
+    _not(command, nowhere)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c \"import os; os.system('gh alias set x y')\"",
+        "python3 -c \"print('x'); import os; os.system('gh alias set x y')\"",
+        "python3 -c \"import subprocess; subprocess.run('gh alias set x y', shell=True)\"",
+        "perl -e 'system(\"gh alias set x y\")'",
+    ],
+)
+def test_executed_alias_write_in_inline_code_is_t0(plain: Path, command: str) -> None:
     _hit(command, plain, CATEGORY_GH_ALIAS)
 
 
@@ -197,12 +221,70 @@ def test_reading_the_gh_config_is_allowed(gated: Path) -> None:
         "sh -c 'gh ap 5'",
     ],
 )
-def test_unknown_command_word_is_gated(
-    gated: Path, plain: Path, nowhere: Path, command: str
-) -> None:
-    for cwd in (gated, plain, nowhere):
+def test_unknown_command_word_is_gated(gated: Path, nowhere: Path, command: str) -> None:
+    """In a gated repo, and where the target is UNKNOWN (no repo) while gated repos exist.
+    (Round 4, R1: the plain-repo case moved to the tests below.)"""
+    for cwd in (gated, nowhere):
         reason = _hit(command, cwd, CATEGORY_GH_ALIAS)
         assert "treated as a gated operation" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh ap 5",
+        "gh co 5",
+        "gh frobnicate",
+        "gh dash",
+        "gh --hostname github.com ap 5",
+        "gh -R x/y ap 5",
+        "GH_PAGER=cat gh ap 5",
+        "echo hi && gh ap 5",
+        "sh -c 'gh ap 5'",
+        "gh extension exec dash",
+        "echo 5 | xargs gh pr view",
+        "find . -exec gh pr view {} \\;",
+        "sh <<EOF\ngh ap 5\nEOF",
+        "echo 'gh ap 5' | sh",
+        "$EDITOR notes.md",
+        'eval "$CMD"',
+    ],
+)
+def test_plain_repo_target_is_not_gated(plain: Path, command: str) -> None:
+    """Round 4, R1: aliases, extensions, feeders and dispatch are refused only when the
+    call's target is gated (or UNKNOWN); a plain repo cwd with no -R / GH_REPO passes even
+    though another repo is gated."""
+    _not(command, plain)
+
+
+@pytest.mark.parametrize(
+    ("command", "env"),
+    [
+        ("gh -R o/r ap 5", None),
+        ("gh --repo=o/r ap 5", None),
+        ("gh -Ro/r ap 5", None),
+        ("gh ap https://github.com/o/r/pull/5", None),
+        ("GH_REPO=o/r gh ap 5", None),
+        ("export GH_REPO=o/r; gh ap 5", None),
+        ("gh ap 5", {"GH_REPO": "o/r"}),
+        ("gh -R $R ap 5", None),  # a dynamic target is UNKNOWN
+        ("gh -R o/r extension exec dash", None),
+        ("GH_REPO=o/r xargs gh pr view", None),
+        ("cd /tmp && gh ap 5", None),  # another directory: UNKNOWN
+        ("cd /tmp; sh <<EOF\ngh ap 5\nEOF", None),
+        ("ssh host 'gh ap 5'", None),  # runs elsewhere: UNKNOWN
+    ],
+)
+def test_plain_repo_cwd_with_gated_or_unknown_target_is_gated(
+    plain: Path, command: str, env: dict[str, str] | None
+) -> None:
+    _hit(command, plain, CATEGORY_GH_ALIAS, env)
+
+
+def test_gated_target_from_a_subdirectory(gated: Path) -> None:
+    (gated / "sub").mkdir()
+    _hit("gh ap 5", gated / "sub", CATEGORY_GH_ALIAS)
+    _hit("cd sub && gh ap 5", gated, CATEGORY_GH_ALIAS)
 
 
 def test_unknown_word_reason_names_the_word(gated: Path) -> None:
@@ -391,11 +473,24 @@ def test_dynamic_dispatch_is_gated_when_gh_is_named(gated: Path, command: str) -
         '"$PY" -m pytest',
         'eval "$(ssh-agent -s)"',
         'sh -c "$CMD"',
-        "G=gh; $G pr view 5",  # a known value is substituted
+        "$(printf '\\x67h') ap 5",  # H5 (round 4): no literal gh marker needed
+        'eval "$C"',
+        "sh <<EOF\n$G ap 5\nEOF",
+        "echo '$G ap 5' | sh",
     ],
 )
-def test_dynamic_dispatch_without_gh_is_unchanged(gated: Path, command: str) -> None:
-    _not(command, gated)
+def test_dynamic_dispatch_without_gh_is_gated_in_a_gated_target(
+    gated: Path, plain: Path, command: str
+) -> None:
+    """Round 4, H5 (was: allowed without a gh marker): in a gated target any dynamic
+    command name or eval / sh -c with expansions fails closed; a plain target is unaffected
+    (R1)."""
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+    _not(command, plain)
+
+
+def test_known_value_is_substituted(gated: Path) -> None:
+    _not("G=gh; $G pr view 5", gated)
 
 
 def test_known_variable_naming_an_alias_is_gated(gated: Path) -> None:
@@ -649,14 +744,271 @@ def test_redirection_operand_cannot_mask_the_command_word(gated: Path) -> None:
     [
         ("gh --version 2>/dev/null; echo hi >f", [{2}, set()]),
         ("echo 2 >f", [set()]),  # `2` is an argument
-        # one `2>` in the text for two candidates: which is the fd is unknown, keep both
-        ("gh --version 2>/dev/null; echo 2 >f", [set(), set()]),
+        # round 4, M3 (was [set(), set()]): each digit word is decided by its own offset
+        ("gh --version 2>/dev/null; echo 2 >f", [{2}, set()]),
+        ("echo 2 >f; gh --version 2>/dev/null", [set(), {2}]),
+        ("echo '2'>f; echo \\2>f", [set(), set()]),  # quoted / escaped: arguments
+        ("cmd 3<in 4>out", [{1, 2, 3}]),  # `in`: an input redirection operand
+        ("rush < cmds.txt", [{1}]),
     ],
 )
 def test_fd_words(command: str, expected: list[set[int]]) -> None:
     tokens = agent_gate._tokenize(command)
     assert tokens is not None
     assert agent_gate._fd_words(tokens, command) == expected
+
+
+def test_fd_number_in_one_command_does_not_leak_into_another(gated: Path) -> None:
+    _not("gh --version 2>/dev/null; echo 2 >f", gated)  # M3, round 4
+    _hit("gh 2 >f; echo x 2>/dev/null", gated, CATEGORY_GH_ALIAS)
+
+
+# --- round 4 (codex): regressions and bypasses ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "printf '%s\\n' env -S 'gh alias list # notes'",  # R2: env is printf's argument
+        "echo env -S 'gh alias set x y'",
+        "env -S 'gh alias list # notes'",  # R2: an alias read in split text
+        "env -S 'gh alias list'",
+    ],
+)
+def test_env_split_only_in_command_position_and_reads_pass(
+    gate: Path, nowhere: Path, plain: Path, command: str
+) -> None:
+    _not(command, plain)
+    _write(gate / "policy.toml", EMPTY_POLICY)
+    _not(command, nowhere)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -S 'gh\\_alias\\_set\\_x\\_y'",  # H2: GNU `\_` separates
+        "env -S 'gh  alias\\_set x y'",
+        "env -S '\"gh\" alias set x y'",
+        "sudo env -S 'gh alias set x y'",
+        "env -S 'gh alias set x y # c'",
+    ],
+)
+def test_env_split_gnu_escapes_alias_write_is_t0(plain: Path, command: str) -> None:
+    _hit(command, plain, CATEGORY_GH_ALIAS)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -S 'gh\\_ap\\_5'",  # H2
+        "env -S 'gh\\_pr\\_view\\c; gh ap 5'",  # `\c` ends the text: gh pr view ...
+        "env -S 'gh \\q ap 5'",  # an escape env does not accept: not static, names gh
+        "env -S 'gh \\x61p 5'",
+    ],
+)
+def test_env_split_gnu_escapes_are_judged(gated: Path, command: str) -> None:
+    if "\\c" in command:
+        _not(command, gated)  # env stops at \c: `gh pr view` only
+        return
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+def test_gnu_split_helper() -> None:
+    split = agent_gate._gnu_split
+    assert split("gh\\_pr\\_view") == ["gh", "pr", "view"]
+    assert split("'a b' \"c\\_d\" e#f #g h") == ["a b", "c d", "e#f"]
+    assert split("a\\cb c") == ["a"]
+    assert split("a\\qb") is None
+    assert split("a ${X}") is None
+    assert split("'a") is None
+
+
+def test_env_split_nested_attached_s_is_linear(gated: Path) -> None:
+    """R5: nested attached -S prefixes are bounded by a linear split budget."""
+    for command in (
+        "env -S" + "-S" * 5000 + "gh\\_pr\\_view",
+        "env " + "-S" * 5000 + " gh pr view",
+        "env -S '" + "-S " * 5000 + "gh pr view'",
+    ):
+        start = time.perf_counter()
+        agent_gate.evaluate(command, str(gated))
+        assert time.perf_counter() - start < 1.0, command[:40]
+    start = time.perf_counter()
+    agent_gate._gh_env_split(["env", "-S" * 5000 + "gh"])
+    assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "printf x > scratchgh/config.yml",  # R3: `gh` is not a whole path component
+        "echo x >> /tmp/mygh/config.yml",
+        "echo x > ~/.config/gh/config.yml.bak",
+        "echo x > ~/.config/gh/notconfig.yml",
+    ],
+)
+def test_lookalike_config_paths_are_not_gh_config(plain: Path, command: str) -> None:
+    _not(command, plain)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x > ~/.config/gh/./config.yml",
+        "echo x > ~/.config/x/../gh/config.yml",
+        "echo x > ${GH_CONFIG_DIR}/hosts.yml",
+        'export GH_CONFIG_DIR="/tmp/my cfg"; echo x > "/tmp/my cfg/config.yml"',  # M1
+        "GH_CONFIG_DIR='/tmp/a b' gh pr view 5; cp x '/tmp/a b/hosts.yml'",
+    ],
+)
+def test_normalised_gh_config_paths_are_t0(plain: Path, command: str) -> None:
+    _hit(command, plain, CATEGORY_GH_ALIAS)
+
+
+def test_gh_config_dir_values_keep_quoted_spaces() -> None:
+    values = agent_gate._gh_config_dir_values(
+        "export GH_CONFIG_DIR='/tmp/a b'; sh -c 'GH_CONFIG_DIR=\"/x y\" gh'"
+    )
+    assert "/tmp/a b" in values
+    assert "/x y" in values
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "parallel ::: 'gh ap 5'",  # H3: parallel runs its input as commands
+        "echo 'gh ap 5' | parallel",
+        "parallel -a cmds.txt",
+        "rush < cmds.txt",
+        "xargs -I{} sh -c '{}' < cmds.txt",
+        "find . -exec sh -c '{}' \\;",
+        "xargs -I{} {} < cmds.txt",
+        "echo gh; xargs sh -c 'x' < f",  # the line names gh: a shell run by a feeder
+        "echo gh; parallel --frob x y",  # an unknown option may hide the command
+        "fd x -x $CMD",
+    ],
+)
+def test_unresolved_feeders_fail_closed_in_a_gated_target(
+    gated: Path, plain: Path, command: str
+) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+    _not(command, plain)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["find . -name '*.py' | xargs wc -l", "echo a | xargs", "parallel gzip ::: a b", "fd x -x rm"],
+)
+def test_static_feeders_pass_in_a_gated_target(gated: Path, command: str) -> None:
+    _not(command, gated)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$'\\x67h' ap 5",  # H4: ANSI-C quotes
+        "$'\\147h' ap 5",
+        "$'\\u0067h' ap 5",
+        "$'g\\x68' ap 5",
+        '$"gh" ap 5',
+        "sh <<EOF\n$'\\x67h' ap 5\nEOF",
+        "echo \"\\$'\\\\x67h' ap 5\" | sh",
+    ],
+)
+def test_ansi_c_quoted_gh_is_seen(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+@pytest.mark.parametrize(
+    "command", ["$'\\x67h' alias set x y", "sh <<EOF\n$'\\x67\\x68' alias set x y\nEOF"]
+)
+def test_ansi_c_quoted_alias_write_is_t0_everywhere(plain: Path, command: str) -> None:
+    _hit(command, plain, CATEGORY_GH_ALIAS)
+
+
+def test_ansi_c_decoder() -> None:
+    assert agent_gate._ansi_c_decoded("$'\\x67h' x") == "gh x"
+    assert agent_gate._ansi_c_decoded("$'\\147\\u0068'") == "gh"
+    assert agent_gate._ansi_c_decoded("$'\\cA'") == "\x01"
+    assert agent_gate._gh_named_in("$'\\x67h' ap")
+    assert [s.words for s in agent_gate._gh_spans("$'\\x67h' ap $\"x\"")] == [["gh", "ap", "x"]]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'gh ap 5' | sh /dev//stdin",  # H6
+        "echo 'gh ap 5' | sh /dev/./stdin",
+        "echo 'gh ap 5' | bash /dev/fd/../stdin",
+        "echo 'gh ap 5' | bash //dev/stdin",
+        "echo 'gh ap 5' | bash /proc/self/fd//0",
+        "echo 'gh ap 5' | bash /proc/thread-self/fd/0",
+        "echo 'gh ap 5' | . /dev//stdin",
+    ],
+)
+def test_normalised_stdin_operands_are_read(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+def test_stdin_operand_helper() -> None:
+    op = agent_gate._stdin_operand
+    assert all(op(w) for w in ("/dev//stdin", "/dev/./stdin", "/proc/1/fd/0"))
+    assert not any(op(w) for w in ("/dev/stdout.sh", "script.sh", "/tmp/stdin"))
+
+
+def _recovered_ctx(cwd: Path) -> agent_gate._Ctx:
+    ctx = agent_gate._make_ctx(str(cwd), {}, Path("/nonexistent-gate"))
+    ctx.gated = frozenset({"o/r"})
+    return ctx
+
+
+def test_parsed_plain_call_does_not_vouch_for_a_recovered_gated_one(
+    gated: Path, plain: Path
+) -> None:
+    """H7: the same argv parsed in a plain repo and recovered from text that runs in the
+    gated repo: keyed on (argv, target), the recovered one is judged on its own."""
+    words = ["gh", "pr", "merge", "5"]
+    ctx = _recovered_ctx(plain)
+    agent_gate._judge_gh_span(list(words), ctx, "", recovered=False, dirs=[str(plain)])
+    agent_gate._judge_gh_span(list(words), ctx, "", recovered=True, dirs=[str(gated)])
+    agent_gate._judge_recovered(ctx)
+    assert CATEGORY_GATED_MERGE in ctx.findings
+    # the same call recovered in the same directory: covered by the parsed one
+    ctx = _recovered_ctx(plain)
+    agent_gate._judge_gh_span(list(words), ctx, "", recovered=False, dirs=[str(plain)])
+    agent_gate._judge_gh_span(list(words), ctx, "", recovered=True, dirs=[str(plain)])
+    agent_gate._judge_recovered(ctx)
+    assert not ctx.findings
+    # ... but a second occurrence there is judged too (occurrences, not distinct keys)
+    ctx = _recovered_ctx(plain)
+    agent_gate._judge_gh_span(list(words), ctx, "", recovered=False, dirs=[str(plain)])
+    for _ in range(2):
+        agent_gate._judge_gh_span(list(words), ctx, "", recovered=True, dirs=[str(plain)])
+    assert ctx.gh_walk_total == 2
+    agent_gate._judge_recovered(ctx)
+    assert not ctx.findings  # plain: allowed, but judged (no vouching by key alone)
+
+
+def test_cd_between_parsed_and_recovered_call_is_unknown(gated: Path, plain: Path) -> None:
+    command = f"gh pr merge 5; cd {gated} && sh <<EOF\ngh pr merge 5\nEOF"
+    _hit(command, plain, CATEGORY_GATED_MERGE)
+
+
+def test_recovered_repeats_count_toward_the_cap(plain: Path) -> None:
+    """H7: every recovered occurrence counts toward the cap, repeats included."""
+    command = "sh <<EOF\n" + "gh pr view 5\n" * 65 + "EOF"
+    reason = _hit(command, plain, CATEGORY_GH_ALIAS)
+    assert "too many gh calls" in reason, reason
+    _not("sh <<EOF\n" + "gh pr view 5\n" * 64 + "EOF", plain)
+
+
+def test_recovered_call_in_an_unchanged_cwd_uses_it(plain: Path) -> None:
+    """R1: text recovered from a heredoc runs in the request cwd when nothing changes it."""
+    _not("sh <<EOF\ngh ap 5\nEOF", plain)
+    _not("python3 -c \"import os; os.system('gh ap 5')\"", plain)
+    _hit("cd /tmp; sh <<EOF\ngh ap 5\nEOF", plain, CATEGORY_GH_ALIAS)
+    command = "python3 -c \"import os; os.chdir('/tmp'); os.system('gh ap 5')\""
+    _hit(command, plain, CATEGORY_GH_ALIAS)
 
 
 # --- not gated: today's behaviour --------------------------------------------------------
