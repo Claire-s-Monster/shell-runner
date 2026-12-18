@@ -20,7 +20,9 @@ from shell_runner import agent_gate
 from shell_runner.agent_gate import (
     CATEGORY_GATED_APPROVE,
     CATEGORY_GATED_MERGE,
+    CATEGORY_GATED_REF,
     CATEGORY_GH_ALIAS,
+    CATEGORY_PUSH,
 )
 
 from .test_agent_gate import _write, gate  # noqa: F401  (fixture)
@@ -439,6 +441,224 @@ def test_substitutions_in_walked_text_are_not_dispatch(gated: Path, command: str
     _not(command, gated)
 
 
+# --- round 3 (codex): each bypass fails closed ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh extension exec dash",  # H1: runs an installed extension
+        "gh extension exec $X 5",
+        "gh -R o/r extension exec dash",
+        "gh ext exec dash",  # `ext` is not a root command word
+        "sh <<EOF\ngh extension exec dash\nEOF",
+    ],
+)
+def test_extension_exec_is_gated(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+@pytest.mark.parametrize("command", ["gh extension list", "gh extension --help"])
+def test_extension_listing_is_allowed(gated: Path, command: str) -> None:
+    _not(command, gated)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -S 'gh ap 5'",  # H2: env -S splits its text into the command
+        "env -S'gh ap 5'",
+        "env --split-string='gh ap 5'",
+        "env --split-string 'gh ap 5'",
+        "env -iS 'gh ap 5'",
+        "env -i -S 'GH_PAGER=cat gh ap 5'",
+        "env -S 'gh $SUB 5'",  # not static: env expands ${..} itself
+        "env -S 'g\\h ap 5'",
+        "sh <<EOF\nenv -S 'gh ap 5'\nEOF",
+    ],
+)
+def test_env_split_string_is_judged(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+def test_env_split_string_runs_the_full_policy(gated: Path, plain: Path) -> None:
+    _hit("env -S 'gh pr merge 5'", gated, CATEGORY_GATED_MERGE)
+    _hit("env -S 'gh alias set x y'", plain, CATEGORY_GH_ALIAS)
+    _not("env -S 'gh pr view 5'", gated)
+
+
+def test_env_split_helper() -> None:
+    split = agent_gate._gh_env_split
+    assert split(["env", "-S", "gh pr view"]) == (["env", "gh", "pr", "view"], None)
+    assert split(["env", "-iSgh pr"]) == (["env", "-i", "gh", "pr"], None)
+    assert split(["env", "-u", "X", "gh"]) == (["env", "-u", "X", "gh"], None)
+    assert split(["env", "-S", "gh '$x'"])[1] == "gh '$x'"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "xargs gh pr view",  # H3: the argv comes from input
+        "echo 5 | xargs gh pr view",
+        "echo 5 | xargs -n1 gh pr",
+        "parallel gh pr view ::: 1 2",
+        "find . -name x -exec gh pr view {} \\;",
+        "find . -execdir gh pr view {} +",
+        "fd x -x gh pr view",
+        "sh <<EOF\nxargs gh pr view\nEOF",
+    ],
+)
+def test_arguments_from_input_are_gated(gated: Path, command: str) -> None:
+    reason = _hit(command, gated, CATEGORY_GH_ALIAS)
+    assert "arguments come from input" in reason, reason
+
+
+def test_alias_from_input_is_t0_everywhere(plain: Path) -> None:
+    _hit("echo set x y | xargs gh alias", plain, CATEGORY_GH_ALIAS)
+
+
+def test_arguments_from_input_without_a_gated_repo(gate: Path, nowhere: Path) -> None:
+    _not("echo 5 | xargs gh pr view", nowhere)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # H4: quotes, backslashes and line continuations reveal the name to the shell
+        "sh <<EOF\ng''h ap 5\nEOF",
+        'sh <<EOF\n"g"h ap 5\nEOF',
+        "sh <<EOF\ng\\h ap 5\nEOF",
+        "sh <<EOF\ng\\\nh ap 5\nEOF",
+        "echo 'g\"\"h ap 5' | sh",
+        "g''h ap 5",
+        '"g"h ap 5',
+        "g\\h ap 5",
+        "$G ap 5; echo g''h",  # the obfuscated name still counts as naming gh
+    ],
+)
+def test_obfuscated_gh_name_is_seen(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+def test_gh_named_in_is_shell_aware() -> None:
+    named = agent_gate._gh_named_in
+    assert named("g''h x") and named('"g"h x') and named("g\\h x") and named("g\\\nh x")
+    assert not named("echo high") and not named("a.gh x")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # H5: an expansion anywhere in eval / sh -c text or the command name
+        'eval "g$X ap 5"; echo gh',
+        'eval "gh pr $SUB 5"',
+        'sh -c "gh pr $SUB 5"',
+        'bash -c "x; $(echo gh) ap 5"',
+        '"g${X}" ap 5; echo gh',
+        'sh <<EOF\neval "gh \\$SUB 5"\nEOF',
+    ],
+)
+def test_expansion_anywhere_in_dispatch_is_gated(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'gh ap 5' | sh /dev/stdin",  # H6: stdin-backed script operands
+        "echo 'gh ap 5' | bash /dev/fd/0",
+        "echo 'gh ap 5' | bash /proc/self/fd/0",
+        "echo 'gh ap 5' | bash -",
+        "echo 'gh ap 5' | bash -es",
+        "echo 'gh ap 5' | bash -o pipefail",
+        "echo 'gh ap 5' | bash -- /dev/stdin",
+    ],
+)
+def test_stdin_script_operands_are_read(gated: Path, command: str) -> None:
+    _hit(command, gated, CATEGORY_GH_ALIAS)
+
+
+def test_a_script_file_operand_is_not_stdin(gated: Path) -> None:
+    _not("echo 'gh ap 5' > notes.txt; bash script.sh", gated)
+
+
+def test_recovered_commands_get_the_full_policy(gated: Path, plain: Path) -> None:
+    """H7: a gh call recovered from text is judged like a parsed one (its directory is not
+    known, so a cwd-derived target is UNKNOWN)."""
+    _hit("sh <<EOF\ngh repo sync\nEOF", plain, CATEGORY_PUSH)
+    _hit("echo 'gh api -X PATCH repos/o/r/git/refs/heads/x' | sh", plain, CATEGORY_GATED_REF)
+    _hit("echo 'GH_REPO=o/r gh pr merge 5' | sh", plain, CATEGORY_GATED_MERGE)
+    _hit("python3 -c \"import os; os.system('gh repo sync')\"", plain, CATEGORY_PUSH)
+
+
+def test_parsed_commands_are_not_judged_twice(gated: Path, plain: Path) -> None:
+    """A parsed call keeps the verdict of its real directory (no UNKNOWN re-judging)."""
+    _not("gh pr merge 5", plain)
+    _not("gh pr merge 5 2>/dev/null", plain)
+    _not("sh -c 'gh pr merge 5 -R x/y'", gated)
+    _not("sh <<EOF\ngh pr view 5\nEOF", gated)
+
+
+@pytest.mark.parametrize(
+    ("command", "env"),
+    [
+        # M1: GH_CONFIG_DIR set in the command or the request env
+        ("export GH_CONFIG_DIR=/tmp/c; echo 'aliases:' >> /tmp/c/config.yml", None),
+        ("GH_CONFIG_DIR=/tmp/c gh pr view 5; cp x /tmp/c/hosts.yml", None),
+        ("echo 'aliases:' >> /tmp/c/config.yml; export GH_CONFIG_DIR=/tmp/c/", None),
+        ("tee /tmp/c/config.yml < evil.yml", {"GH_CONFIG_DIR": "/tmp/c"}),
+        ("export GH_CONFIG_DIR=~/cfg; cp x ~/cfg/config.yml", None),
+    ],
+)
+def test_custom_gh_config_dir_writes_are_t0_everywhere(
+    plain: Path, command: str, env: dict[str, str] | None
+) -> None:
+    _hit(command, plain, CATEGORY_GH_ALIAS, env)
+
+
+def test_config_yml_elsewhere_is_not_a_gh_config(plain: Path) -> None:
+    _not("echo x >> /tmp/c/config.yml", plain)
+    v = _verdict("echo x >> /tmp/other/config.yml", plain, {"GH_CONFIG_DIR": "/tmp/c"})
+    assert v is None, v
+
+
+def test_nested_texts_dedup_against_code() -> None:
+    """M2: a guessed text already scanned as code is not scanned again (set membership)."""
+    ctx = agent_gate._make_ctx("/", {}, Path("/nonexistent-gate"))
+    cp = agent_gate.analyze("foo", cwd="/")[0]
+    words = ["foo", "$(git push y)", "git push y", "git push z", "git push z"]
+    code, guessed = agent_gate._nested_texts(cp, words, ctx)
+    assert code == ["git push y"]
+    assert guessed == ["git push z"]
+
+
+@pytest.mark.parametrize(
+    "command", ["gh --version >f", "gh --version 2>/dev/null", "gh pr view 5 >out 2>&1"]
+)
+def test_redirections_are_not_arguments(gated: Path, command: str) -> None:
+    _not(command, gated)  # M3: a redirection operand is not the command word
+
+
+def test_redirection_operand_cannot_mask_the_command_word(gated: Path) -> None:
+    _hit("sh <<EOF\ngh >pr ap 5\nEOF", gated, CATEGORY_GH_ALIAS)
+    _hit("gh 2 >f", gated, CATEGORY_GH_ALIAS)  # `2` is an argument here, not an fd
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("gh --version 2>/dev/null; echo hi >f", [{2}, set()]),
+        ("echo 2 >f", [set()]),  # `2` is an argument
+        # one `2>` in the text for two candidates: which is the fd is unknown, keep both
+        ("gh --version 2>/dev/null; echo 2 >f", [set(), set()]),
+    ],
+)
+def test_fd_words(command: str, expected: list[set[int]]) -> None:
+    tokens = agent_gate._tokenize(command)
+    assert tokens is not None
+    assert agent_gate._fd_words(tokens, command) == expected
+
+
 # --- not gated: today's behaviour --------------------------------------------------------
 
 
@@ -496,11 +716,20 @@ def test_opt_value_strips_the_equals_of_a_short_option() -> None:
         ("$(which gh) ap", [["$(…)"], ["which", "gh"], ["ap"]]),
         ("X=$(gh pr view)", [["X=$(…)"], ["gh", "pr", "view"]]),
         ("`which gh` ap", [["$(…)"], ["which", "gh"], ["ap"]]),
-        ("gh pr view 5 2>/dev/null", [["gh", "pr", "view", "5", "2", "/dev/null"]]),
+        # redirections stay out of the words (round 3, M3)
+        ("gh pr view 5 2>/dev/null", [["gh", "pr", "view", "5"]]),
+        ("gh >pr ap 5", [["gh", "ap", "5"]]),
+        ("gh --version 2>&1 >f", [["gh", "--version"]]),
     ],
 )
 def test_gh_spans(text: str, expected: list[list[str]]) -> None:
     assert [s.words for s in agent_gate._gh_spans(text)] == expected
+
+
+def test_gh_spans_keep_redirection_operands_apart() -> None:
+    spans = agent_gate._gh_spans("bash <<< 'gh ap 5' 2>err")
+    assert spans[0].words == ["bash"]
+    assert spans[0].redirects == ["gh ap 5", "err"]
 
 
 def test_gh_spans_unterminated_quote_is_incomplete() -> None:
@@ -559,6 +788,10 @@ def test_builtin_list_is_complete() -> None:
         "gh " + "-x " * 5000,
         "gh " + "alias " * 5000,
         "sh <<EOF\ngh " + "-R " * 5000 + "\nEOF",
+        # round 3: env -S splitting, fd-number stripping, recovered calls
+        "env " + "-S a " * 5000 + "gh pr view 5",
+        "gh pr view " + "2>f " * 5000,
+        "sh <<EOF\n" + "gh pr merge 5\n" * 2000 + "EOF",
     ],
 )
 def test_long_gh_option_runs_classify_in_linear_time(gated: Path, command: str) -> None:
