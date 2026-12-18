@@ -2012,6 +2012,22 @@ def test_confirming_the_script_dialog_sends_approve_script(
     assert [(c[1], c[2]) for c in calls] == [("p1", banner.APPROVE_SCRIPT)]
 
 
+def test_the_script_dialog_lists_each_pinned_file_with_its_own_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pins = {"/w/a.sh": "a" * 64, "/w/b.sh": "b" * 64}
+    ban, dialogs = _live(monkeypatch, {**_pinned("p1"), "script_pins": pins})
+    _click(ban, 0, banner.APPROVE_SCRIPT)
+    [pin_label] = [c for c in dialogs[0].area.packed if "Pinned files:" in c.label]
+    assert pin_label.label.splitlines() == [
+        "Pinned files:",
+        f"/w/a.sh  sha256 {'a' * 12}",
+        f"/w/b.sh  sha256 {'b' * 12}",
+        banner.FOLDER_PIN_NOTE,
+    ]
+    assert f"sha256 {'a' * 64}" in pin_label.tooltip  # the full digest is on hover
+
+
 def test_a_click_on_the_script_action_of_an_unpinned_row_sends_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

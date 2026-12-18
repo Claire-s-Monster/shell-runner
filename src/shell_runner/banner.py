@@ -100,6 +100,9 @@ class BannerRow:
     script_pins: dict[str, str] = field(default_factory=dict, compare=False)
     script_change: dict[str, Any] | None = field(default=None, compare=False)
     script_pins_omitted: int = field(default=0, compare=False)  # pins the server left out
+    # #231: {link path: target} symlink constraints of the pin, and its combined folder digest
+    script_links: dict[str, str] = field(default_factory=dict, compare=False)
+    script_pin_sha256: str = field(default="", compare=False)
     display_command: str = ""
     # issue #219 phase 2: the server says "Routine" may be offered for this prompt
     routine_eligible: bool = False
@@ -345,6 +348,18 @@ def _script_pins(raw: object) -> dict[str, str]:
     return dict(list(pins.items())[:MAX_PINS])
 
 
+def _script_links(raw: object) -> dict[str, str]:
+    """The row's {link path: target} map, capped; malformed entries are dropped."""
+    if not isinstance(raw, dict):
+        return {}
+    links = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+    return dict(list(links.items())[:MAX_PINS])
+
+
+def _pin_digest(raw: object) -> str:
+    return clean(raw) if isinstance(raw, str) else ""
+
+
 def _omitted_count(raw: object) -> int:
     return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
 
@@ -376,6 +391,8 @@ def _script_change(raw: object) -> dict[str, Any] | None:
             if isinstance(shas, dict)
             else {}
         )
+    if (omitted := _omitted_count(raw.get("omitted"))) > 0:
+        change["omitted"] = omitted  # paths the server cut from the lists above
     return change if any(change[k] for k in ("changed", "added", "removed")) else None
 
 
@@ -399,21 +416,63 @@ def _short_script_note(approval_id: object, names: list[str], total: int) -> str
     return fallback if len(fallback) <= NOTE_MAX_CHARS else f"script changed ({total} files)"
 
 
+def _name_and_rest(paths: list[str]) -> str:
+    """The first basename, then " +K" for the other K paths."""
+    return f"{_basename(paths[0])} +{len(paths) - 1}" if len(paths) > 1 else _basename(paths[0])
+
+
+def _different_script_note(
+    approval_id: object,
+    added: list[str],
+    removed: list[str],
+    limit: int | None = NOTE_MAX_CHARS,
+    omitted: int = 0,
+) -> str:
+    """Note for a prompt whose script PATHS differ from the approval's (no same-path content
+    change): "different script than #N: b.sh (approved: a.sh)". The most detailed form that
+    fits `limit` (None: no limit, the tooltip's form) wins; a name is never cut. `omitted`
+    paths the server cut from the lists still count in the "(N files)" forms."""
+    head = f"different script than #{approval_id}"
+    total = len(added) + len(removed) + omitted
+    candidates: list[str] = []
+    if not omitted:  # the name forms would understate a truncated list
+        if added and removed:
+            candidates.append(
+                f"{head}: {_name_and_rest(added)} (approved: {_name_and_rest(removed)})"
+            )
+        elif removed:
+            candidates.append(f"{head} (approved: {_name_and_rest(removed)})")
+        if added:
+            candidates.append(f"{head}: {_name_and_rest(added)}")
+    candidates += [f"{head} ({total} files)", f"different script ({total} files)"]
+    return next((c for c in candidates if limit is None or len(c) <= limit), candidates[-1])
+
+
 def describe_script_change(change: Mapping[str, Any]) -> tuple[str, str]:
     """(short note, tooltip) for a row's script change against its nearest approval.
 
-    The short note names the changed/added scripts by basename, e.g. "script changed since
-    #19: run.sh +2", never longer than NOTE_MAX_CHARS and never cutting a name; the
-    tooltip lists full paths.
+    A same-path sha256 difference reads "script changed since #19: run.sh +2" (changed and
+    added scripts by basename); otherwise only other paths are involved and it reads
+    "different script than #19: b.sh" (the tooltip adds the unabridged "... (approved:
+    a.sh)" line). Never longer than NOTE_MAX_CHARS and never cutting a name; the tooltip
+    lists full paths.
     """
     changed, added, removed = (list(change.get(k) or []) for k in ("changed", "added", "removed"))
-    names = [_basename(p) for p in changed + added]
-    short = _short_script_note(change.get("approval_id"), names, len(names) + len(removed))
-    head = f"Script differs from approval #{change.get('approval_id')}"
+    approval_id = change.get("approval_id")
+    omitted = _omitted_count(change.get("omitted"))
+    extra: list[str] = []
+    if changed:
+        names = [_basename(p) for p in changed + added]
+        short = _short_script_note(approval_id, names, len(names) + len(removed) + omitted)
+        head = f"Script differs from approval #{approval_id}"
+    else:
+        short = _different_script_note(approval_id, added, removed, omitted=omitted)
+        head = f"Different script than approval #{approval_id}"
+        extra = [_different_script_note(approval_id, added, removed, None, omitted)]
     if change.get("approved_at"):
         head += f" (approved {change['approved_at']})"
     old_sha, new_sha = change.get("old_sha256") or {}, change.get("new_sha256") or {}
-    lines = [head]
+    lines = [head, *extra]
     for title, paths in (("changed", changed), ("added", added), ("removed", removed)):
         if paths:
             lines.append(f"{title}:")
@@ -422,7 +481,56 @@ def describe_script_change(change: Mapping[str, Any]) -> tuple[str, str]:
                 old, new = old_sha.get(p), new_sha.get(p)
                 if old or new:
                     lines.append(f"    sha256 {old or '-'} -> {new or '-'}")
+    if omitted:  # the listing above is truncated: say so
+        lines.append(f"+{omitted} more changed/added/removed path(s) not listed")
     return short, "\n".join(lines)
+
+
+MAX_PIN_LINES = 10  # per-file pin lines shown before "+K more"
+PIN_SHA_CHARS = 12
+FOLDER_PIN_NOTE = (
+    "re-prompts when the script, its same-type sibling files or the files it loads are "
+    "edited, added or removed (other files in the folder are not pinned)"
+)
+ABSENT_PIN = "missing"  # script_pin.MISSING: the pinned path must stay absent
+
+
+def pin_digest_text(sha: str, chars: int | None = None) -> str:
+    """ "sha256 <digest>" for a real digest, "pinned absent" for a path pinned as absent."""
+    return (
+        "pinned absent" if sha == ABSENT_PIN else f"sha256 {sha if chars is None else sha[:chars]}"
+    )
+
+
+def script_pin_lines(
+    pins: Mapping[str, str], omitted: int = 0, links: Mapping[str, str] | None = None
+) -> tuple[list[str], list[str]]:
+    """(display lines, hover lines) for a script approval's pinned files.
+
+    One "<realpath>  sha256 <short12>" line per file (a path pinned as absent reads "pinned
+    absent"), at most MAX_PIN_LINES, then "+K more" (K also counts `omitted` pins the server
+    left out). Pinned symlinks are never digests: they follow as "<link> -> <target>" lines
+    (capped likewise) and do not count toward the file cap. The hover lines carry the full
+    digests. A script approval pins the script, its same-type siblings and the files it loads.
+    """
+    items = [
+        (clean(path), clean(sha)) for path, sha in pins.items() if not path.startswith("symlink:")
+    ]
+    shown = items[:MAX_PIN_LINES]
+    lines = [f"{path}  {pin_digest_text(sha, PIN_SHA_CHARS)}" for path, sha in shown]
+    hover = [f"{path}  {pin_digest_text(sha)}" for path, sha in shown]
+    more = len(items) - len(shown) + omitted
+    if more > 0:
+        lines.append(f"+{more} more")
+        hover.append(f"+{more} more")
+    link_items = [(clean(p), clean(t)) for p, t in (links or {}).items()]
+    for path, target in link_items[:MAX_PIN_LINES]:
+        lines.append(f"link {path} -> {target}")
+        hover.append(f"link {path} -> {target}")
+    if len(link_items) > MAX_PIN_LINES:
+        lines.append(f"+{len(link_items) - MAX_PIN_LINES} more links")
+        hover.append(f"+{len(link_items) - MAX_PIN_LINES} more links")
+    return lines, hover
 
 
 VIEWER_MAX_BYTES = 512 * 1024
@@ -546,6 +654,8 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
         script_pins=_script_pins(raw.get("script_pins")),
         script_change=_script_change(raw.get("script_change")),
         script_pins_omitted=_omitted_count(raw.get("script_pins_omitted")),
+        script_links=_script_links(raw.get("script_links")),
+        script_pin_sha256=_pin_digest(raw.get("script_pin_sha256")),
         display_command=shorten_tmp_paths(command_text),
         routine_eligible=raw.get("routine_eligible") is True and raw.get("detach") is not True,
     )

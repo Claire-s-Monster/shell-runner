@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
@@ -128,6 +129,77 @@ def script_pinned(prompt: Mapping[str, Any]) -> bool:
         None,
         _UNPINNABLE,
     )
+
+
+MAX_PIN_LINES = 10  # per-file pin lines shown before "+K more"
+FOLDER_PIN_NOTE = (
+    "re-prompts when the script, its same-type sibling files or the files it loads are "
+    "edited, added or removed (other files in the folder are not pinned)"
+)
+_LINK_PREFIX = "symlink:"  # shell_runner.script_pin.LINK_PREFIX
+_ABSENT = "missing"  # shell_runner.script_pin.MISSING: the path is pinned as absent
+_MD_PUNCT = re.compile(r"([!-+:-@\[-`{-~])")  # ASCII punctuation but , - . /
+
+
+def literal(text: object) -> str:
+    """`text` as inert Markdown for st.caption / help=: control characters and lone surrogates
+    become visible escapes and every Markdown-significant character is backslash-escaped, so a
+    filename cannot render an image, link or emphasis in the approver's page (#231)."""
+    plain = str(text).encode("utf-8", "backslashreplace").decode("utf-8")
+    plain = "".join(
+        c if c.isprintable() else (f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}")
+        for c in plain
+    )
+    return _MD_PUNCT.sub(r"\\\1", plain)
+
+
+def _digest_text(sha: str, chars: int | None = None) -> str:
+    return "pinned absent" if sha == _ABSENT else f"sha256 {sha if chars is None else sha[:chars]}"
+
+
+def script_pin_lines(
+    pins: Mapping[str, str] | str | None,
+    omitted: int = 0,
+    links: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """(display lines, hover lines) for a script approval's pinned files.
+
+    `pins` is a {realpath: sha256} map or its JSON text (a pending_prompts script_approval_paths
+    or script_paths column). One "<realpath>  sha256 <short12>" line per file ("pinned absent"
+    for a path pinned as absent), at most MAX_PIN_LINES, then "+K more" (K also counts
+    `omitted`); the hover lines carry the full digests. `symlink:` entries (a link's target, not
+    a digest) are shown as "link <path> -> <target>" lines, from `links` and from `pins`, and
+    never count toward the file cap. Every line is Markdown-escaped (see literal).
+    """
+    if isinstance(pins, str):
+        try:
+            pins = json.loads(pins)
+        except ValueError:
+            pins = None
+    if not isinstance(pins, dict):
+        return [], []
+    items = [(str(p), str(s)) for p, s in pins.items() if not str(p).startswith(_LINK_PREFIX)]
+    link_items = [(str(p), str(t)) for p, t in (links or {}).items()]
+    link_items += [
+        (str(p).removeprefix(_LINK_PREFIX), str(t))
+        for p, t in pins.items()
+        if str(p).startswith(_LINK_PREFIX)
+    ]
+    shown = items[:MAX_PIN_LINES]
+    lines = [f"{literal(path)}  {literal(_digest_text(sha, 12))}" for path, sha in shown]
+    hover = [f"{literal(path)}  {literal(_digest_text(sha))}" for path, sha in shown]
+    more = len(items) - len(shown) + max(0, omitted)
+    if more > 0:
+        lines.append(f"+{more} more")
+        hover.append(f"+{more} more")
+    for path, target in link_items[:MAX_PIN_LINES]:
+        text = f"link {literal(path)} -\\> {literal(target)}"
+        lines.append(text)
+        hover.append(text)
+    if len(link_items) > MAX_PIN_LINES:
+        lines.append(f"+{len(link_items) - MAX_PIN_LINES} more links")
+        hover.append(f"+{len(link_items) - MAX_PIN_LINES} more links")
+    return lines, hover
 
 
 def routine_eligible(

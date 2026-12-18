@@ -553,6 +553,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("shell_calls", "approval_rule_outcome", "TEXT"),
     # issue #153: the approve_script pin (script_pin.approval_pin; NULL = nothing to pin)
     ("pending_prompts", "script_approval_sha256", "TEXT"),
+    # #231: the {realpath: sha256} map that pin covers (display only; never a decision input)
+    ("pending_prompts", "script_approval_paths", "TEXT"),
     # issue #157: JSON list of the spawn PATH dirs that made approve_script unavailable
     ("pending_prompts", "untrusted_path_dirs", "TEXT"),
     # #183: sha256 of the per-prompt capability only the creating shell_execute call receives
@@ -1287,9 +1289,11 @@ class Persistence:
         script_approval_sha256: str | None = None,
         untrusted_path_dirs: list[str] | None = None,
         wait_secret_sha: str | None = None,
+        script_approval_paths: str | None = None,
     ) -> str:
         """Insert a pending prompt; script_sha256/script_paths hold the #95 content pin,
-        script_approval_sha256 the pin an approve_script would bind (#153),
+        script_approval_sha256 the pin an approve_script would bind (#153) and
+        script_approval_paths its {realpath: sha256} JSON (display only),
         untrusted_path_dirs the spawn PATH dirs that blocked that pin (#157)."""
         prompt_id = str(uuid.uuid4())
         now = datetime.now(UTC)
@@ -1301,8 +1305,9 @@ class Persistence:
                     id, created_at, expires_at, agent_id, cwd, raw_cmd,
                     normalized_template, command_tier, matched_rule_category,
                     decision_path_json, detach, script_sha256, script_paths,
-                    script_approval_sha256, untrusted_path_dirs, wait_secret_sha
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    script_approval_sha256, untrusted_path_dirs, wait_secret_sha,
+                    script_approval_paths
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
@@ -1321,6 +1326,7 @@ class Persistence:
                     script_approval_sha256,
                     json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None,
                     wait_secret_sha,
+                    script_approval_paths,
                 ),
             )
         return prompt_id
@@ -1356,6 +1362,7 @@ class Persistence:
         script_approval_sha256: str | None = None,
         untrusted_path_dirs: list[str] | None = None,
         wait_secret_sha: str | None = None,
+        script_approval_paths: str | None = None,
     ) -> tuple[dict, bool]:
         """Reuse an identical open prompt, else insert one (issue #119).
 
@@ -1404,6 +1411,7 @@ class Persistence:
                     script_approval_sha256=script_approval_sha256,
                     untrusted_path_dirs=untrusted_path_dirs,
                     wait_secret_sha=wait_secret_sha,
+                    script_approval_paths=script_approval_paths,
                 )
             )
             row = conn.execute(
@@ -2012,6 +2020,17 @@ class Persistence:
             ).fetchone()
         return int(row["id"]) if row is not None else None
 
+    def script_approval_of_prompt(self, prompt_id: str) -> dict | None:
+        """The newest script approval (id, script_paths) that prompt `prompt_id` created, active
+        or not, else None. Wording only: names the rule a consumed approve_script grant came from."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, script_paths FROM script_approvals WHERE source_prompt_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (prompt_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def revoke_script_approval(
         self, approval_id: int, *, approver_agent_id: str | None, reason: str | None = None
     ) -> dict | None:
@@ -2130,6 +2149,7 @@ class Persistence:
         untrusted_path_dirs: list[str] | None,
         script_approval_sha256: str | None,
         expected: tuple[str | None, str | None] | None = None,
+        script_approval_paths: str | None = None,
     ) -> bool:
         """Record the untrusted spawn PATH dirs of a prompt (None/[] clears them) and its
         approve_script pin. Only an undecided, unconsumed prompt is touched. Returns
@@ -2140,10 +2160,16 @@ class Persistence:
         wrote first leaves it unmatched, so an older computation cannot overwrite it."""
         dirs_json = json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None
         sql = (
-            "UPDATE pending_prompts SET untrusted_path_dirs = ?, script_approval_sha256 = ? "
+            "UPDATE pending_prompts SET untrusted_path_dirs = ?, script_approval_sha256 = ?, "
+            "script_approval_paths = ? "
             "WHERE id = ? AND approve_decision IS NULL AND consumed_at IS NULL"
         )
-        params: list[str | None] = [dirs_json, script_approval_sha256, prompt_id]
+        params: list[str | None] = [
+            dirs_json,
+            script_approval_sha256,
+            script_approval_paths,
+            prompt_id,
+        ]
         if expected is not None:
             sql += " AND untrusted_path_dirs IS ? AND script_approval_sha256 IS ?"
             params.extend(expected)
@@ -2369,7 +2395,8 @@ class Persistence:
                        command_tier, matched_rule_category, expires_at,
                        approve_token, approve_decision, approved_at, consumed_at,
                        created_at, detach, script_sha256, script_approval_sha256,
-                       untrusted_path_dirs, script_paths, routine_suggestion
+                       untrusted_path_dirs, script_paths, routine_suggestion,
+                       script_approval_paths
                 FROM pending_prompts WHERE id = ?
                 """,
                 (prompt_id,),
@@ -2399,7 +2426,7 @@ class Persistence:
                    command_tier, matched_rule_category, expires_at,
                    approve_token, approve_decision, approved_at, consumed_at,
                    created_at, detach, script_approval_sha256, untrusted_path_dirs,
-                   script_paths
+                   script_paths, script_approval_paths
             FROM pending_prompts
             {where}
             ORDER BY created_at DESC, id
@@ -3342,6 +3369,27 @@ class Persistence:
             result["mode"] = mode
             result["notes"] = notes
             return result
+        if mode == "placeholder_rules":
+            for name, supplied in (
+                ("since", since is not None),
+                ("until", until is not None),
+                ("prompt_id", prompt_id is not None),
+                ("decision", decision is not None),
+                ("flagged_only", flagged_only),
+                ("approval_rule_kind", approval_rule_kind is not None),
+                ("approval_rule_outcome", approval_rule_outcome is not None),
+                ("rule_kind", rule_kind is not None),
+                ("cause", cause is not None),
+            ):
+                if supplied:
+                    notes.append(f"{name} ignored: it does not apply to mode='placeholder_rules'.")
+            with self._conn() as conn:
+                result = self._audit_placeholder_rules(
+                    conn, agent_id=agent_id, agent_id_prefix=agent_id_prefix, limit=limit
+                )
+            result["mode"] = mode
+            result["notes"] = [*notes, *result.get("notes", [])]
+            return result
         if mode == "routine_candidates":
             for name, supplied in (
                 ("prompt_id", prompt_id is not None),
@@ -3502,6 +3550,166 @@ class Persistence:
         ).fetchall()
         rows = [dict(r) for r in fetched[:limit]]
         return {"rows": rows, "count": len(rows), "truncated": len(fetched) > limit}
+
+    @staticmethod
+    def _audit_placeholder_rules(
+        conn: sqlite3.Connection,
+        *,
+        agent_id: str | None,
+        agent_id_prefix: str | None,
+        limit: int,
+    ) -> dict[str, Any]:
+        """Active template/verb rules that still contain a path placeholder (issue #221).
+
+        Read-only. A template rule is listed when its template has a placeholder. A verb
+        rule stores no template, so it is judged by the normalized_template of the prompt
+        it was approved from (approved_via_prompt_id); a rule whose prompt is gone or was
+        never linked cannot be identified and is listed under verb_rules_unidentified.
+        Hits count only approval_rule_outcome='honoured' calls and are aggregated only for
+        the rules that pass the agent filters. `totals` ignore limit and agent filters;
+        active_* counts exclude inert rules (sentinel-bearing templates the matchers
+        always reject). All reads share one SQLite snapshot (read transaction, no writes).
+        """
+        from .normalizer import PATH_PLACEHOLDERS, reuse_block_reason  # circular at import time
+
+        def _wanted(owner: str | None) -> bool:
+            if agent_id is not None and owner != agent_id:
+                return False
+            return not agent_id_prefix or (owner is not None and owner.startswith(agent_id_prefix))
+
+        conn.execute("BEGIN")  # deferred read transaction: one consistent snapshot
+        try:
+            templates = conn.execute(
+                "SELECT id, template, agent_id, approved_at, approved_by FROM template_approvals"
+            ).fetchall()
+            verbs = conn.execute(
+                "SELECT v.id, v.verb, v.cwd_prefix, v.agent_id, v.approved_at, v.approved_by, "
+                "p.normalized_template AS template "
+                "FROM verb_approvals v "
+                "LEFT JOIN pending_prompts p ON p.id = v.approved_via_prompt_id"
+            ).fetchall()
+
+            by_kind = {"template": 0, "template_global": 0, "verb": 0}
+            found: list[dict[str, Any]] = []
+            inert_count = 0
+            active_templates = 0
+            active_verbs = 0
+            unidentified: list[dict[str, Any]] = []
+            for r in [*templates, *verbs]:
+                template = r["template"]
+                is_verb = "verb" in r.keys()  # noqa: SIM118  (sqlite3.Row has no __contains__)
+                # match_template_approval / match_verb_approval ignore any rule whose
+                # (source) template holds a raw masking sentinel.
+                inert = template is not None and template_has_sentinel(template)
+                if not inert:
+                    if is_verb:
+                        active_verbs += 1
+                    else:
+                        active_templates += 1
+                if is_verb and template is None:
+                    unidentified.append(
+                        {
+                            "rule_id": r["id"],
+                            "verb": r["verb"],
+                            "cwd_prefix": r["cwd_prefix"],
+                            "agent_id": r["agent_id"],
+                            "approved_at": r["approved_at"],
+                            "hits": 0,
+                            "last_used": None,
+                        }
+                    )
+                    continue
+                if reuse_block_reason(template) is None:
+                    continue
+                # match_template_approval: only SQL NULL is global; '' is an ordinary agent id.
+                kind = (
+                    "verb"
+                    if is_verb
+                    else ("template_global" if r["agent_id"] is None else "template")
+                )
+                if inert:
+                    inert_count += 1
+                else:
+                    by_kind[kind] += 1
+                row: dict[str, Any] = {
+                    "kind": kind,
+                    "rule_id": r["id"],
+                    "template": template,
+                    "agent_id": r["agent_id"],
+                    "approved_at": r["approved_at"],
+                    "approved_by": r["approved_by"],
+                    "tokens": [p for p in PATH_PLACEHOLDERS if p in template],
+                    "hits": 0,
+                    "last_used": None,
+                    "inert": inert,
+                }
+                if inert:
+                    row["inert_reason"] = (
+                        "template holds a masking sentinel; the matcher never honours it"
+                    )
+                if is_verb:
+                    row["verb"] = r["verb"]
+                    row["cwd_prefix"] = r["cwd_prefix"]
+                found.append(row)
+
+            wanted_rows = [r for r in found if _wanted(r["agent_id"])]
+            wanted_unid = [r for r in unidentified if _wanted(r["agent_id"])]
+
+            # Hits only for the rules in scope (not the whole shell_calls history).
+            ids_by_kind: dict[str, list[int]] = {"template": [], "template_global": [], "verb": []}
+            for r in wanted_rows:
+                ids_by_kind[r["kind"]].append(r["rule_id"])
+            ids_by_kind["verb"].extend(r["rule_id"] for r in wanted_unid)
+            hits: dict[tuple[str, int], tuple[int, str | None]] = {}
+            for hit_kind, ids in ids_by_kind.items():
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for h in conn.execute(
+                        "SELECT approval_rule_id, COUNT(*) AS n, MAX(ts) AS last_used "  # noqa: S608
+                        "FROM shell_calls WHERE approval_rule_outcome = 'honoured' "
+                        f"AND approval_rule_kind = ? AND approval_rule_id IN ({marks}) "
+                        "GROUP BY approval_rule_id",
+                        (hit_kind, *chunk),
+                    ):
+                        hits[(hit_kind, h["approval_rule_id"])] = (h["n"], h["last_used"])
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+
+        for r in [*wanted_rows, *wanted_unid]:
+            n, last_used = hits.get((r.get("kind", "verb"), r["rule_id"]), (0, None))
+            r["hits"], r["last_used"] = n, last_used
+
+        shown = sorted(
+            wanted_rows,
+            key=lambda r: (-r["hits"], r["approved_at"], r["kind"], r["rule_id"]),
+        )
+        unid_shown = sorted(
+            wanted_unid, key=lambda r: (-r["hits"], r["approved_at"], r["verb"], r["rule_id"])
+        )
+        unid_truncated = len(unid_shown) > limit
+        result: dict[str, Any] = {
+            "rows": shown[:limit],
+            "count": min(len(shown), limit),
+            "truncated": len(shown) > limit or unid_truncated,
+            "totals": {
+                "by_kind": by_kind,
+                "placeholder_rules": len(found) - inert_count,
+                "inert_placeholder_rules": inert_count,
+                "unidentifiable_verb_rules": len(unidentified),
+                "active_template_rules": active_templates,
+                "active_verb_rules": active_verbs,
+            },
+        }
+        if unidentified:
+            result["verb_rules_unidentified"] = unid_shown[:limit]
+            result["verb_rules_unidentified_truncated"] = unid_truncated
+            result["notes"] = [
+                f"{len(unidentified)} verb rule(s) have no linked or surviving source prompt, "
+                "so they cannot be classified and may still auto-approve."
+            ]
+        return result
 
     @staticmethod
     def _audit_routine_candidates(

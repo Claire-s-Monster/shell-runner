@@ -474,21 +474,132 @@ _SCRIPT_CHANGED_WHY = (
     "realpath, e.g. another cwd, or a different sha256). Review the script, then "
     "approve_script again"
 )
+_SCRIPT_CHANGED_TAIL = (
+    "; an approve_script rule exists for this command's template, but not for the current "
+    "path(s) and content of the script it runs. Review the script, then approve_script again"
+)
+_WHY_NAMES = 3  # basenames listed in a script-change why before "+K"
+
+
+def _plain(text: str) -> str:
+    """`text` with lone surrogates (non-UTF-8 filename bytes) and control/unprintable characters
+    written as backslash escapes, so a `why` built from a filename always serializes (#231)."""
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return "".join(
+        c if c.isprintable() else (f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}")
+        for c in text
+    )
+
+
+def _why_names(paths: list[str]) -> str:
+    """Up to _WHY_NAMES sorted basenames, then " +K" for the rest."""
+    names = sorted(_plain(p.rstrip("/").rsplit("/", 1)[-1] or p) for p in paths)
+    text = ", ".join(names[:_WHY_NAMES])
+    return f"{text} +{len(names) - _WHY_NAMES}" if len(names) > _WHY_NAMES else text
+
+
+def _describe_script_diff(
+    approval_id: int, stored: dict[str, str], pins: dict[str, str]
+) -> str | None:
+    """Why `pins` is not covered by approval `approval_id` (which pinned `stored`), or None
+    when nothing differs. A same-path sha256 difference is "content changed"; otherwise the
+    approval simply covers other script path(s)."""
+    changed, added, removed = _script_diff(pins, stored)
+    if changed:
+        text = f"content changed since approval #{approval_id} ({_why_names(changed)})"
+        return f"{text}, and a new script path ({_why_names(added)})" if added else text
+    if added or removed:
+        covered = list(_split_pins(stored)[0])
+        return f"different script path (approved #{approval_id} covers {_why_names(covered)})"
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _RuleSnapshot:
+    """The approve_script rule a prompt's wording is built from, read BEFORE the prompt is
+    committed so the text never waits on the database or filesystem afterwards (#231)."""
+
+    approval_id: int
+    stored: dict[str, str]
+
+
+_WHY_LOOKUP_TIMEOUT_S = 2.0  # bound on the pre-commit wording lookup; slower: generic text
+
+
+def _snapshot_rule(
+    template: str, pins: dict[str, str], source_prompt_id: str | None = None
+) -> _RuleSnapshot | None:
+    """The rule to describe: the one created by `source_prompt_id` when given (the consumed
+    approval of a re-prompt), else the nearest active rule of `template`. None when there is
+    none or any error. Text only, never a decision input. Blocking: run in a thread."""
+    try:
+        if source_prompt_id is not None:
+            row = db.script_approval_of_prompt(source_prompt_id)
+            stored = _stored_paths(row["script_paths"]) if row else None
+            return _RuleSnapshot(int(row["id"]), stored) if row and stored else None
+        rules = db.active_script_approvals(template)
+        nearest = _nearest_rule(pins, rules) if rules else None
+        return _RuleSnapshot(int(nearest[0]["id"]), nearest[1]) if nearest else None
+    except Exception as exc:
+        logger.warning("script change wording lookup failed: %r", exc)
+        return None
+
+
+async def _script_why_snapshot(
+    template: str, approval_paths: str | None, source_prompt_id: str | None = None
+) -> _RuleSnapshot | None:
+    """_snapshot_rule off the event loop and bounded by _WHY_LOOKUP_TIMEOUT_S (None on timeout)."""
+    pins = _stored_paths(approval_paths)
+    if not pins:
+        return None
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_snapshot_rule, template, pins, source_prompt_id),
+            _WHY_LOOKUP_TIMEOUT_S,
+        )
+    except Exception as exc:
+        logger.warning("script change wording lookup skipped: %r", exc)
+        return None
+
+
+def _script_changed_detail(snap: _RuleSnapshot | None, pins: dict[str, str] | None) -> str | None:
+    """Why the snapshotted rule does not cover `pins` (None: cannot tell). No I/O."""
+    if snap is None or not pins:
+        return None
+    try:
+        return _describe_script_diff(snap.approval_id, snap.stored, pins)
+    except Exception as exc:
+        logger.warning("script change wording failed: %r", exc)
+        return None
+
+
+def _script_changed_why(snap: _RuleSnapshot | None, pins: dict[str, str] | None) -> str:
+    """The `why` suffix of a prompt whose template has a script rule that no longer matches."""
+    detail = _script_changed_detail(snap, pins)
+    return f"; not approved: {detail}{_SCRIPT_CHANGED_TAIL}" if detail else _SCRIPT_CHANGED_WHY
+
+
+def _approval_pin_state(command: str, cwd: str, detach: bool) -> tuple[str | None, str | None]:
+    """(approve_script pin, its {realpath: sha256} JSON) recorded on a new prompt. Blocking:
+    run in a thread.
+
+    The pin is None: nothing to pin, a detached run, or an env-altering command (never
+    script-approvable). UNPINNABLE: the command runs a script whose content cannot be bound.
+    The JSON map is set only for a usable pin; it is what the approver is shown.
+    """
+    if detach or script_pin.env_altering_reason(command) is not None:
+        return None, None
+    pin = script_pin.approval_pin(command, cwd)
+    if pin is None:
+        return None, None
+    if not script_pin.approval_pin_usable(pin):
+        return script_pin.UNPINNABLE, None
+    return pin.sha256, pin.paths_json
 
 
 def _approval_pin_sha(command: str, cwd: str, detach: bool) -> str | None:
-    """The approve_script pin recorded on a new prompt. Blocking: run in a thread.
-
-    None: nothing to pin, a detached run, or an env-altering command (never
-    script-approvable). UNPINNABLE: the
-    command runs a script whose content cannot be bound.
-    """
-    if detach or script_pin.env_altering_reason(command) is not None:
-        return None
-    pin = script_pin.approval_pin(command, cwd)
-    if pin is None:
-        return None
-    return pin.sha256 if script_pin.approval_pin_usable(pin) else script_pin.UNPINNABLE
+    """The approve_script pin recorded on a new prompt (see _approval_pin_state)."""
+    return _approval_pin_state(command, cwd, detach)[0]
 
 
 def _untrusted_dirs_for(command: str, cwd: str, no_pin: bool) -> list[str] | None:
@@ -1146,8 +1257,27 @@ _UNPINNABLE_ONCE_WHY = (
 )
 
 
+_REPROMPT_TAIL = (
+    "; the earlier approval is consumed and the command was NOT executed. A human must "
+    "review the script and approve again in the desktop banner or web UI"
+)
+
+
+def _reprompt_changed_why(snap: _RuleSnapshot | None, pins: dict[str, str] | None) -> str:
+    """`why` of the replacement prompt: the split-based wording when the consumed approval's
+    own rule was snapshotted, else the generic text. Text only, no I/O."""
+    detail = _script_changed_detail(snap, pins)
+    if detail is None:
+        detail = (
+            "the script this command runs changed (or is missing/unreadable) since it was approved"
+        )
+    else:
+        detail = f"not approved: {detail}"
+    return f"{detail}{_REPROMPT_TAIL}"
+
+
 async def _reprompt_script_changed(
-    req: ExecuteRequest, cls: ClassificationResult, t0: float
+    req: ExecuteRequest, cls: ClassificationResult, t0: float, prompt: dict | None = None
 ) -> ExecuteResponse:
     """Refuse an approved script run whose script changed since approval (issue #95).
 
@@ -1156,12 +1286,16 @@ async def _reprompt_script_changed(
     is created so the approver can review the new content.
     """
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
-    approval_sha = await asyncio.to_thread(
-        _approval_pin_sha, req.command, req.cwd, _no_script_pin(req, cls)
+    approval_sha, approval_paths = await asyncio.to_thread(
+        _approval_pin_state, req.command, req.cwd, _no_script_pin(req, cls)
     )
     untrusted_dirs = await asyncio.to_thread(
         _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
     )
+    # the wording is built from state read here, before the prompt is committed (#231)
+    why_snap = None
+    if prompt is not None and prompt.get("approve_decision") == "approve_script":
+        why_snap = await _script_why_snapshot(cls.template, approval_paths, prompt.get("id"))
     # the ban check is the last thing before the prompt is created: nothing awaits in between
     if (late := await _banned_response(req, cls, None, t0)) is not None:
         return late  # a ban committed during preparation: no replacement prompt
@@ -1183,6 +1317,7 @@ async def _reprompt_script_changed(
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
+        script_approval_paths=approval_paths,
         untrusted_path_dirs=untrusted_dirs,
     )
     refused = cls.script_unpinnable or (
@@ -1232,12 +1367,7 @@ async def _reprompt_script_changed(
             why=(
                 _UNPINNABLE_MESSAGE
                 if refused
-                else (
-                    "the script this command runs changed (or is missing/unreadable) since it "
-                    "was approved; the earlier approval is consumed and the command was NOT "
-                    "executed. A human must review the script and approve again in the "
-                    "desktop banner or web UI"
-                )
+                else _reprompt_changed_why(why_snap, _stored_paths(approval_paths))
             ),
             next_steps=_prompt_next_steps(
                 prompt_id,
@@ -1389,7 +1519,7 @@ async def _execute_approved_command(
             _approved_pin_unchanged, req.command, req.cwd, prompt, consumed_stats, consumed_paths
         )
     ):
-        return await _reprompt_script_changed(req, recheck_cls, t0)
+        return await _reprompt_script_changed(req, recheck_cls, t0, prompt)
 
     return await _dispatch_approved(
         req,
@@ -2501,12 +2631,16 @@ async def _execute_classified(
     # T3/T4 — re-attach to an identical open prompt or create one (issue #119); the pin
     # is computed before the transaction, compared inside it.
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
-    approval_sha = await asyncio.to_thread(
-        _approval_pin_sha, req.command, req.cwd, _no_script_pin(req, cls)
+    approval_sha, approval_paths = await asyncio.to_thread(
+        _approval_pin_state, req.command, req.cwd, _no_script_pin(req, cls)
     )
     untrusted_dirs = await asyncio.to_thread(
         _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
     )
+    # the wording is built from state read here, before the prompt is committed (#231)
+    why_snap = None
+    if SCRIPT_APPROVAL_CHANGED in cls.decision_path:
+        why_snap = await _script_why_snapshot(cls.template, approval_paths)
     # the ban check is the last thing before the prompt is created: nothing awaits in between
     if (late := await _banned_response(req, cls, telemetry_writer, t0)) is not None:
         return late  # a ban committed during the preparation above: no fresh prompt
@@ -2524,6 +2658,7 @@ async def _execute_classified(
         script_sha256=pin.storage_sha if pin else None,
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
+        script_approval_paths=approval_paths,
         untrusted_path_dirs=untrusted_dirs,
         wait_secret_sha=_secret_sha(wait_secret),
     )
@@ -2588,7 +2723,7 @@ async def _execute_classified(
     if RUNNER_MANIFEST_NOT_APPROVED in cls.decision_path:
         why += _MANIFEST_NOT_APPROVED_WHY
     if SCRIPT_APPROVAL_CHANGED in cls.decision_path:
-        why += _SCRIPT_CHANGED_WHY
+        why += _script_changed_why(why_snap, _stored_paths(approval_paths))
     revoked = RULE_REVOKED in cls.decision_path
     if revoked:
         why += _RULE_REVOKED_WHY
@@ -2916,10 +3051,13 @@ def _prompt_detail(
     approve_script rules loaded once for a whole /pending response (None = look them up here;
     a template mapped to None = its lookup failed).
     """
-    pins = _stored_paths(row.get("script_paths")) if row.get("script_paths") else None
-    pins = {str(k): str(v) for k, v in pins.items()} if pins else None
-    all_pins = pins
-    total_pins = len(pins) if pins else 0
+    # the approve_script pin snapshot taken with the prompt (what Approve script binds); older
+    # rows without it fall back to the #95 content pin
+    raw_pins = row.get("script_approval_paths") or row.get("script_paths")
+    stored_pins = _stored_paths(raw_pins) if raw_pins else None
+    all_pins, links = _split_pins(stored_pins or {})
+    pins = all_pins or None
+    total_pins = len(all_pins)
     if pins and total_pins > MAX_PENDING_PINS:
         pins = dict(list(pins.items())[:MAX_PENDING_PINS])
     template = row["normalized_template"]
@@ -2950,6 +3088,12 @@ def _prompt_detail(
         untrusted_path_dirs=_stored_dirs(row.get("untrusted_path_dirs")),
         script_pins=pins,
         script_pins_omitted=max(0, total_pins - MAX_PENDING_PINS),
+        script_links=dict(list(links.items())[:MAX_PENDING_PINS]) or None,
+        script_pin_sha256=(
+            row.get("script_approval_sha256")
+            if row.get("script_approval_sha256") not in (None, script_pin.UNPINNABLE)
+            else None
+        ),
         script_change=_script_change(all_pins, script_rules.get(template), row.get("created_at")),
         routine_eligible=routine_eligible,
     )
@@ -2984,14 +3128,39 @@ def _parse_ts(raw: object) -> datetime | None:
 def _nearest_rule(pins: dict[str, str], rules: list[dict]) -> tuple[dict, dict[str, str]] | None:
     """The rule whose path set overlaps `pins` most (identical set first, newest id last)."""
     best: tuple[tuple[bool, int, int], dict, dict[str, str]] | None = None
+    mine = set(_split_pins(pins)[0])  # symlink entries are not files: they never decide overlap
     for rule in rules:
         stored = _stored_paths(rule.get("script_paths"))
         if not stored:
             continue
-        key = (set(stored) == set(pins), len(set(stored) & set(pins)), int(rule["id"]))
+        theirs = set(_split_pins(stored)[0])
+        key = (theirs == mine, len(theirs & mine), int(rule["id"]))
         if best is None or key > best[0]:
             best = (key, rule, stored)
     return (best[1], best[2]) if best else None
+
+
+def _split_pins(pins: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    """(files, links) of a pin map: {realpath: sha256} entries sorted by path, and the
+    LINK_PREFIX entries ({link path: realpath it must resolve to}, which are not digests)."""
+    prefix = script_pin.LINK_PREFIX
+    files = {str(p): str(pins[p]) for p in sorted(pins) if not str(p).startswith(prefix)}
+    links = {
+        str(p).removeprefix(prefix): str(pins[p]) for p in sorted(pins) if str(p).startswith(prefix)
+    }
+    return files, links
+
+
+def _script_diff(
+    pins: dict[str, str], stored: dict[str, str]
+) -> tuple[list[str], list[str], list[str]]:
+    """(changed, added, removed) paths of `pins` against a rule's `stored` map, each sorted:
+    changed = same path with another sha256, added = only in `pins`, removed = only stored.
+    Symlink entries (a link's target, not a digest) are not content: a retargeted link shows
+    as its target file being added/removed, never as a content change."""
+    pins, stored = _split_pins(pins)[0], _split_pins(stored)[0]
+    changed = sorted(p for p in pins if p in stored and pins[p] != stored[p])
+    return changed, sorted(set(pins) - set(stored)), sorted(set(stored) - set(pins))
 
 
 def _script_change(
@@ -3018,13 +3187,13 @@ def _script_change(
         if nearest is None:
             return None
         rule, stored = nearest
-        changed = sorted(p for p in pins if p in stored and pins[p] != stored[p])
-        added = sorted(set(pins) - set(stored))
-        removed = sorted(set(stored) - set(pins))
+        changed, added, removed = _script_diff(pins, stored)
         if not (changed or added or removed):
             return None
+        omitted = sum(max(0, len(lst) - MAX_PENDING_PINS) for lst in (changed, added, removed))
         changed, added, removed = (lst[:MAX_PENDING_PINS] for lst in (changed, added, removed))
         return ScriptChange(
+            omitted=omitted,
             approval_id=int(rule["id"]),
             approved_at=rule.get("created_at"),
             changed=changed,
@@ -3350,11 +3519,16 @@ async def audit_route(body: AuditRequest) -> AuditResponse:
     mode="revocations" lists the rules removed by deny/re-decision (rule_revocations);
     mode="decisions" lists the prompt_decisions history.
     """
-    try:
-        since = parse_time_bound(body.since) if body.since else None
-        until = parse_time_bound(body.until) if body.until else None
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.mode == "placeholder_rules":
+        # since/until do not apply: pass them through unparsed so the mode notes them as ignored
+        # (an explicit empty string is still "supplied", so it keeps its ignored note)
+        since, until = body.since, body.until
+    else:
+        try:
+            since = parse_time_bound(body.since) if body.since else None
+            until = parse_time_bound(body.until) if body.until else None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     result = await asyncio.to_thread(
         db.audit_query,
         agent_id=body.agent_id,
@@ -3381,15 +3555,16 @@ def _script_approval_info(row: dict) -> ScriptApprovalInfo:
         pinned = json.loads(row["script_paths"])
     except (TypeError, ValueError):
         pinned = {}
+    files, links = _split_pins(pinned if isinstance(pinned, dict) else {})
+    shown = dict(list(files.items())[:MAX_PENDING_PINS])
     return ScriptApprovalInfo(
         id=row["id"],
         template=row["template"],
-        paths=(
-            sorted(p for p in pinned if not p.startswith(script_pin.LINK_PREFIX))
-            if isinstance(pinned, dict)
-            else []
-        ),
+        paths=list(files),
         sha256=row["pin_sha256"][:12],
+        pins=shown,
+        pins_omitted=len(files) - len(shown),
+        links=dict(list(links.items())[:MAX_PENDING_PINS]),
         created_at=row["created_at"],
         approved_by=row["approved_by"],
         source_prompt_id=row["source_prompt_id"],
@@ -3536,13 +3711,16 @@ async def _refresh_prompt_path_state(prompt: dict) -> None:
         command, cwd = prompt["raw_cmd"], prompt["cwd"]
         cls = await offload.classify_async(command, cwd, prompt["agent_id"])
         no_pin = bool(prompt["detach"]) or _script_approval_refusal(cls) is not None
-        approval_sha = await asyncio.to_thread(_approval_pin_sha, command, cwd, no_pin)
+        approval_sha, approval_paths = await asyncio.to_thread(
+            _approval_pin_state, command, cwd, no_pin
+        )
         dirs = await asyncio.to_thread(_untrusted_dirs_for, command, cwd, no_pin)
         done = await asyncio.to_thread(
             db.set_prompt_path_state,
             prompt["id"],
             untrusted_path_dirs=dirs,
             script_approval_sha256=approval_sha,
+            script_approval_paths=approval_paths,
             expected=(prompt.get("untrusted_path_dirs"), prompt.get("script_approval_sha256")),
         )
         if done:
