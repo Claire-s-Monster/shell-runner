@@ -79,12 +79,122 @@ def test_describe_script_change_short_fits_when_small() -> None:
 
 
 def test_describe_script_change_counts_added_and_removed() -> None:
+    # a same-path sha256 difference: still "changed"; the added and removed files count in +N
     short, _ = banner.describe_script_change(
-        _change(changed=[], added=["/a/1", "/a/2", "/a/3"], removed=["/a/9", "/a/8"])
+        _change(changed=["/a/0"], added=["/a/1", "/a/2"], removed=["/a/9", "/a/8"])
     )
-    assert short == "script changed since #19: 1, 2, 3 +2"  # the two removed files count in +N
-    only_removed, _ = banner.describe_script_change(_change(changed=[], added=[], removed=["/a/9"]))
-    assert only_removed == "script changed since #19 (1 files)"
+    assert short == "script changed since #19: 0, 1, 2 +2"
+
+
+def test_a_different_script_under_the_same_template_is_not_called_changed() -> None:
+    short, full = banner.describe_script_change(
+        _change(changed=[], added=["/w/b.sh"], removed=["/w/a.sh"])
+    )
+    assert short == "different script than #19: b.sh"  # the full form would exceed the cap
+    assert "changed" not in short
+    lines = full.splitlines()
+    assert lines[0] == "Different script than approval #19 (approved 2026-01-02T03:04:05)"
+    # the tooltip has room for the unabridged note
+    assert lines[1] == "different script than #19: b.sh (approved: a.sh)"
+    assert lines[2:] == ["added:", "  /w/b.sh", "removed:", "  /w/a.sh"]
+
+
+@pytest.mark.parametrize(
+    ("approval_id", "added", "removed", "expected"),
+    [
+        (
+            1,
+            ["/w/b.sh"],
+            ["/w/a.sh"],
+            "different script than #1: b.sh",
+        ),  # "(approved: a.sh)" no fit
+        (19, ["/w/b.sh", "/w/c.sh"], [], "different script than #19: b.sh +1"),
+        (19, [], ["/w/a.sh"], "different script than #19 (1 files)"),
+        (1, [], ["/w/a.sh"], "different script than #1 (1 files)"),
+        (19, ["/w/" + "n" * 60], ["/w/a.sh"], "different script than #19 (2 files)"),
+        (123456789012345, ["/w/b.sh"], [], "different script (1 files)"),
+    ],
+)
+def test_the_different_script_note_is_bounded_and_uses_basenames(
+    approval_id: int, added: list[str], removed: list[str], expected: str
+) -> None:
+    short, _ = banner.describe_script_change(
+        _change(approval_id=approval_id, changed=[], added=added, removed=removed)
+    )
+    assert short == expected
+    assert len(short) <= banner.NOTE_MAX_CHARS
+
+
+def test_a_mixed_change_says_changed_and_names_the_new_path() -> None:
+    short, _ = banner.describe_script_change(
+        _change(changed=["/w/a.sh"], added=["/w/b.sh"], removed=["/w/c.sh"])
+    )
+    # "changed", never "different script"; the new b.sh and the removed c.sh count in +2
+    assert short == "script changed since #19: a.sh +2"
+    tiny, _ = banner.describe_script_change(
+        _change(changed=["/w/a"], added=["/w/b"], removed=["/w/c"])
+    )
+    assert tiny == "script changed since #19: a, b +1"  # the new path is named when it fits
+
+
+def test_a_removed_only_change_is_a_different_script() -> None:
+    short, _ = banner.describe_script_change(_change(changed=[], added=[], removed=["/a/9"]))
+    assert short == "different script than #19 (1 files)"
+
+
+# --- script_pin_lines (issue #227) -------------------------------------------------------
+
+
+def test_script_pin_lines_show_each_file_with_its_own_short_sha() -> None:
+    sha_a, sha_b = "a" * 64, "b" * 64
+    lines, hover = banner.script_pin_lines({"/w/a.sh": sha_a, "/w/b.sh": sha_b})
+    assert lines == [f"/w/a.sh  sha256 {'a' * 12}", f"/w/b.sh  sha256 {'b' * 12}"]
+    assert hover == [f"/w/a.sh  sha256 {sha_a}", f"/w/b.sh  sha256 {sha_b}"]  # full digests
+
+
+def test_script_pin_lines_are_capped_and_count_the_rest() -> None:
+    pins = {f"/w/{i:02}.sh": "c" * 64 for i in range(banner.MAX_PIN_LINES + 3)}
+    lines, hover = banner.script_pin_lines(pins, omitted=4)
+    assert len(lines) == banner.MAX_PIN_LINES + 1 == len(hover)
+    assert lines[-1] == "+7 more"  # 3 beyond the cap + 4 the server left out
+
+
+def test_the_folder_pin_note_names_only_what_is_pinned() -> None:
+    note = banner.FOLDER_PIN_NOTE
+    assert "same-type sibling files" in note and "files it loads" in note
+    assert "other files in the folder are not pinned" in note
+    assert "any edited" not in note
+
+
+def test_script_pin_lines_label_an_absent_pin_and_never_call_it_a_digest() -> None:
+    lines, hover = banner.script_pin_lines({"/w/gone.sh": "missing", "/w/a.sh": "a" * 64})
+    assert lines[0] == "/w/gone.sh  pinned absent" and hover[0] == "/w/gone.sh  pinned absent"
+    assert lines[1] == f"/w/a.sh  sha256 {'a' * 12}"
+
+
+def test_script_pin_lines_keep_symlink_targets_out_of_the_digests_and_the_cap() -> None:
+    pins = {f"/w/{i:02}.sh": "c" * 64 for i in range(banner.MAX_PIN_LINES)}
+    pins["symlink:/w/link.sh"] = "/w/real.sh"
+    lines, _ = banner.script_pin_lines(pins, links={"/w/other": "/w/t.sh"})
+    assert not any("symlink:" in line or "real.sh" in line for line in lines)  # not a digest
+    assert lines[-1] == "link /w/other -> /w/t.sh"
+    assert sum(line.startswith("/w/") for line in lines) == banner.MAX_PIN_LINES  # none hidden
+
+
+def test_a_row_carries_links_and_the_folder_digest_and_drops_garbage() -> None:
+    raw = _raw(script_links={"/w/l": "/w/a.sh", "rel": 3}, script_pin_sha256="d" * 64)
+    row = banner._row(raw, resolve=False)
+    assert row.script_links == {"/w/l": "/w/a.sh"}
+    assert row.script_pin_sha256 == "d" * 64
+    bare = banner._row(_raw(script_links="x", script_pin_sha256=5), resolve=False)
+    assert bare.script_links == {} and bare.script_pin_sha256 == ""
+
+
+def test_describe_script_change_counts_and_marks_server_truncated_paths() -> None:
+    change = _change(changed=[], added=["/w/b.sh"], removed=["/w/a.sh"], omitted=40)
+    short, tip = banner.describe_script_change(change)
+    assert "(42 files)" in short
+    assert "+40 more" in tip and "not listed" in tip
 
 
 def test_describe_script_change_when_no_name_fits_it_counts_files() -> None:

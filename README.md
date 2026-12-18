@@ -908,12 +908,25 @@ its key match:
 
 - **Key:** the prompt's normalized template plus the content pin of the script file(s)
   the command runs: the `{realpath: sha256}` map, which must equal the stored
-  `script_paths` **exactly** (the combined `pin_sha256` is kept for indexing and display).
+  `script_paths` **exactly** (the combined `pin_sha256`, the "folder pin digest", is kept
+  for indexing and display). The rule is not "any `bash <path>`": the script, its
+  same-type siblings in the folder (the suffixes depend on the interpreter) and the files it
+  loads are pinned, and an edited, added or removed pinned file prompts again. Other files
+  in the folder are not pinned. Every surface that shows a script approval (banner confirm
+  dialog, UI pending and revoke pages, `shell_list_script_approvals`) lists one
+  `<realpath>  sha256 <short12>` line per pinned file (full digest on hover; "pinned absent"
+  for a path pinned as absent; at most 10 lines, then "+K more") next to the folder pin
+  digest, and pinned symlinks separately as `link <path> -> <target>`. The pending page
+  shows the pin snapshot taken with the prompt, which is exactly what Approve script binds.
   The same content at another path, or the same `./x.sh` run from another cwd (another
   realpath), never matches. Different arguments or flags give a different template and
-  prompt again; changed script content or another script path prompts again, and the
-  prompt's `why` says "script changed since approval" (`approval_rule_outcome =
-  script_changed` in `shell_audit`). Approving the new content adds a second rule.
+  prompt again; changed script content or another script path prompts again
+  (`approval_rule_outcome = script_changed` in `shell_audit`). The prompt's `why` says which:
+  "not approved: content changed since approval #N (a.sh)" when a pinned path has other
+  content, or "not approved: different script path (approved #N covers a.sh)" when only the
+  paths differ (the generic "script changed since approval" text remains when the
+  difference cannot be computed). The banner note reads "script changed since #N: a.sh" or
+  "different script than #N: b.sh". Approving the new content adds a second rule.
 - **What is bound, and what is not.** Bound: the script path(s) (realpath) + their
   content (sha256) + the argument template. **Not bound:** values the template collapses
   (numbers, paths and similar arguments are replaced by placeholders, so `./x.sh 1` and
@@ -983,8 +996,9 @@ its key match:
   prompt. The run is recorded in `shell_calls` with `approval_rule_kind = script` and the
   rule id.
 - **List and revoke:** `shell_list_script_approvals` (HTTP `POST /script_approvals`,
-  `include_revoked` optional) returns `id`, `template`, `paths`, a short `sha256`,
-  `created_at`, `approved_by`, `source_prompt_id`, `revoked_at`. Like `POST /pending`,
+  `include_revoked` optional) returns `id`, `template`, `paths`, `pins` (`{realpath: full sha256}` per
+  pinned file, capped, `pins_omitted` counts the rest), a short `sha256` (the folder pin
+  digest over all of them), `created_at`, `approved_by`, `source_prompt_id`, `revoked_at`. Like `POST /pending`,
   the list endpoint is **unauthenticated** (keep the server bound to `127.0.0.1`).
   Revoking is human-only: `POST /script_approvals/revoke` (`id`, `reason?`) on the decision
   socket (`shell_revoke_script_approval` refuses; see the interim revoke path in

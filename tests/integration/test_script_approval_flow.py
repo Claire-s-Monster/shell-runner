@@ -75,7 +75,7 @@ def test_approve_script_end_to_end(client: TestClient, tmp_path: Path) -> None:
     script.write_text("echo second-version\n")
     changed = _run(client, tmp_path)
     assert changed["decision"] == "prompt_required"
-    assert "script changed since approval" in changed["prompt"]["why"]
+    assert "not approved: content changed since approval" in changed["prompt"]["why"]
     assert "second-version" not in changed["stdout"]
 
     script.write_text("echo first-version\n")  # back to the approved content

@@ -177,6 +177,8 @@ class ScriptChange(BaseModel):
     # changed or added path
     old_sha256: dict[str, str] = {}
     new_sha256: dict[str, str] = {}
+    # changed/added/removed paths beyond the server's per-list cap (counted before capping)
+    omitted: int = 0
 
 
 class PendingPromptDetail(BaseModel):
@@ -220,6 +222,10 @@ class PendingPromptDetail(BaseModel):
     # script_pins_omitted counts the pins left out
     script_pins: dict[str, str] | None = None
     script_pins_omitted: int = 0
+    # {link path: realpath it must still resolve to}: the symlink constraints of the pin
+    script_links: dict[str, str] | None = None
+    # the combined (folder pin) sha256 an approve_script would bind; null when unpinned
+    script_pin_sha256: str | None = None
     script_change: ScriptChange | None = None
     # issue #219 phase 2: the human "Should be routine" decision may be offered (server-side
     # gate: a live prompt that is not T0/banned, agent-gated, protected/write-targeting,
@@ -343,7 +349,12 @@ class ScriptApprovalInfo(BaseModel):
     id: int
     template: str
     paths: list[str]  # realpaths of the pinned files
-    sha256: str  # short (12 hex) pin digest
+    sha256: str  # short (12 hex) FOLDER pin digest: one value over every pinned file below
+    # {realpath: full sha256} of each pinned file (capped; the rest is counted in pins_omitted)
+    pins: dict[str, str] = Field(default_factory=dict)
+    pins_omitted: int = 0
+    # {link path: realpath it must still resolve to}: the symlink constraints the rule enforces
+    links: dict[str, str] = Field(default_factory=dict)
     created_at: str
     approved_by: str | None = None
     source_prompt_id: str | None = None

@@ -396,8 +396,11 @@ TOOLS: dict[str, dict[str, Any]] = {
     "shell_list_script_approvals": {
         "description": (
             "Read-only list of approve_script rules (issue #153), newest first: id, template, "
-            "paths (realpaths of the pinned script files), sha256 (short pin digest), "
-            "created_at, approved_by (the human surface since #183), source_prompt_id and "
+            "paths (realpaths of the pinned script files), pins ({realpath: full sha256} per "
+            "pinned file, capped; pins_omitted counts the rest), links ({link path: realpath "
+            "it must still resolve to} for pinned symlinks), sha256 (short FOLDER pin "
+            "digest over all of them: an edited, added or removed pinned file re-prompts; "
+            "other files in the folder are not pinned), created_at, approved_by (the human surface since #183), source_prompt_id and "
             "revoked_at. A rule is global (every agent) and never expires: it auto-executes "
             "a command whose normalized template matches and whose script realpath(s) and "
             "content are exactly the pinned ones. Revoked rules are listed only with "
