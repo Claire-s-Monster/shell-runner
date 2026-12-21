@@ -113,6 +113,24 @@ def test_approve_template_global_unlocks_for_different_agent(client: TestClient)
 
 
 # ---------------------------------------------------------------------------
+# #236: per-lane rattler-build variant configs share one reusable template
+# ---------------------------------------------------------------------------
+
+
+def test_approve_template_covers_other_variant_lane_not_abs_path(client: TestClient) -> None:
+    base = "rattler-build build --recipe recipe -m"
+    data = _execute(client, f"{base} .ci_support/linux_64_a.yaml", _AGENT_A)
+    assert data["decision"] == "prompt_required"
+    resp = _approve(client, data["prompt"]["id"], "approve_template", promote_to_tier=2)
+    assert resp.json()["template_promoted"] is True
+
+    lane_b = _execute(client, f"{base} .ci_support/win-arm64-gnu.yaml", _AGENT_A)
+    assert lane_b["decision"] in ("executed", "running")
+    abs_cfg = _execute(client, f"{base} /abs/x.yaml", _AGENT_A)
+    assert abs_cfg["decision"] == "prompt_required"
+
+
+# ---------------------------------------------------------------------------
 # Agent-scoped approval does NOT unlock for a different agent
 # ---------------------------------------------------------------------------
 

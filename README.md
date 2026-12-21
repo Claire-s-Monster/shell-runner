@@ -396,6 +396,10 @@ included.
 
    `mkdir` stays AUTO_CAPPED only under a project cwd: with the cwd at `$HOME` itself, a
    system/credential path or a protected path it prompts.
+6. **`rattler-build build --render-only`** (AUTO_CAPPED, `rattler-build-render-only`):
+   only with a strict flag whitelist (`--recipe`, `-m`/`--variant-config`, `--variant`,
+   platform and channel flags, `--with-solve`, verbosity). Output-dir, config-file,
+   sandbox, test and other flags, and any other subcommand, still prompt.
 
 **Git-directory write guard** ([#84](https://github.com/Claire-s-Monster/shell-runner/issues/84)).
 Planting `core.fsmonitor`, `core.pager`, `diff.external`, a `filter.*.smudge`,
@@ -931,6 +935,10 @@ its key match:
   content (sha256) + the argument template. **Not bound:** values the template collapses
   (numbers, paths and similar arguments are replaced by placeholders, so `./x.sh 1` and
   `./x.sh 2` share a rule) and files the script itself sources or runs (see Known limits).
+  For `rattler-build`, the value of `-m`/`--variant-config` becomes `<variant_cfg>` when it
+  is a plain relative `.ci_support/<name>.yaml` (no `..`, no `$`), so every lane shares one
+  rule. It is not a path placeholder: it can only name a file in `.ci_support/`, so the
+  template stays reusable. Absolute or `..` paths keep their usual placeholders.
 - **Environment.** A command with any env-assignment prefix on any segment
   (`FOO=1 ./x.sh`, `PATH=/tmp/x:$PATH stale-artifacts.sh`, `PATH=...; tool`) or an
   `env`/`exec`/`command`/`sudo`-style head or builtin that changes the environment or

@@ -467,6 +467,23 @@ def _has_subst(tok: str) -> bool:
     )
 
 
+# rattler-build lane variant configs (#236). Deliberately NOT in PATH_PLACEHOLDERS: the
+# value is confined to a relative `.ci_support/<name>.yaml`, so the template stays reusable.
+VARIANT_CFG_PLACEHOLDER = "<variant_cfg>"
+_VARIANT_CFG_FLAGS = frozenset({"-m", "--variant-config"})
+_VARIANT_CFG_EQ = "--variant-config="
+_VARIANT_CFG_RE = re.compile(r"\.ci_support/[A-Za-z0-9_.+-]+\.ya?ml")
+
+
+def _is_variant_cfg(value: str) -> bool:
+    """True for a plain, unquoted `.ci_support/<name>.yaml` with no `..` segment or substitution."""
+    return (
+        _VARIANT_CFG_RE.fullmatch(value) is not None
+        and ".." not in value.split("/")
+        and not _has_subst(value)
+    )
+
+
 def _classify_token(
     tok: str,
     cwd: str,
@@ -891,6 +908,18 @@ def _normalize_segment(
                 i += 1
                 continue
             # else fall through to keep this token
+
+        # rattler-build per-lane variant configs (#236): .ci_support/<lane>.yaml
+        if verb == "rattler-build":
+            if tok in _VARIANT_CFG_FLAGS and i + 1 < len(tokens):
+                if _is_variant_cfg(tokens[i + 1]):
+                    normalized.extend([tok, VARIANT_CFG_PLACEHOLDER])
+                    i += 2
+                    continue
+            elif tok.startswith(_VARIANT_CFG_EQ) and _is_variant_cfg(tok[len(_VARIANT_CFG_EQ) :]):
+                normalized.append(_VARIANT_CFG_EQ + VARIANT_CFG_PLACEHOLDER)
+                i += 1
+                continue
 
         # Classify remaining tokens
         classified = _classify_token(tok, cwd, env, safe_domains, state, depth)
