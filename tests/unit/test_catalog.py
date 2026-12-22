@@ -162,7 +162,7 @@ _RB_LANE = ".ci_support/linux_64_xtarget_win-64.yaml"
         (f"{_RB} --render-only --render-only", Tier.APPROVE_ONCE),
         ("rattler-build publish --render-only", Tier.APPROVE_ONCE),
         ("rattler-build upload --render-only x.conda", Tier.APPROVE_ONCE),
-        (f"{_RB} --render-only; rm -rf x", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only; rm -rf x", Tier.ALWAYS_APPROVE),
         (f"{_RB} --render-only -c > out", Tier.APPROVE_ONCE),
         (f"{_RB} --render-only -c >out", Tier.APPROVE_ONCE),
         (f"{_RB} -c > --render-only", Tier.APPROVE_ONCE),
@@ -172,6 +172,9 @@ _RB_LANE = ".ci_support/linux_64_xtarget_win-64.yaml"
         (f"{_RB} --render-only | tee x", Tier.APPROVE_ONCE),
         (f"{_RB} --render-only -m {_RB_LANE} -c conda-forge", Tier.AUTO_CAPPED),
         (f"{_RB} --render-only -m $(echo x)", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --with-solve -c https://evil.example/ch", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --recipe /etc/passwd", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --recipe ../x", Tier.APPROVE_ONCE),
     ],
 )
 def test_rattler_build_render_only(raw, expected_tier, tmp_path):
@@ -180,8 +183,7 @@ def test_rattler_build_render_only(raw, expected_tier, tmp_path):
     if expected_tier == Tier.AUTO_CAPPED:
         assert result.command_tier == Tier.AUTO_CAPPED, result.decision_path
     else:
-        assert result.command_tier >= Tier.APPROVE_ONCE, result.decision_path
-        assert result.command_tier != Tier.AUTO_CAPPED
+        assert result.command_tier == expected_tier, result.decision_path
 
 
 def test_no_template_rule_matches_raw_t0_canonical():

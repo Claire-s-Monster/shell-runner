@@ -226,6 +226,23 @@ def test_variant_cfg_only_for_rattler_build() -> None:
     assert "<variant_cfg>" not in template
 
 
+def test_variant_cfg_symlink_escape_not_normalized(tmp_path) -> None:
+    ci = tmp_path / ".ci_support"
+    ci.mkdir()
+    (ci / "ok.yaml").write_text("x: 1\n")
+    outside = tmp_path / "secret.yaml"
+    outside.write_text("x: 2\n")
+    (ci / "evil.yaml").symlink_to(outside)
+    base = "rattler-build build --render-only --recipe recipe -m "
+    assert (
+        "<variant_cfg>" in normalize(base + ".ci_support/ok.yaml", str(tmp_path), env=ENV).template
+    )
+    assert (
+        "<variant_cfg>"
+        not in normalize(base + ".ci_support/evil.yaml", str(tmp_path), env=ENV).template
+    )
+
+
 def test_segments_for_pipe() -> None:
     r = normalize("cat /tmp/x | jq .foo", CWD, env=ENV)
     assert len(r.segments) == 2

@@ -475,13 +475,22 @@ _VARIANT_CFG_EQ = "--variant-config="
 _VARIANT_CFG_RE = re.compile(r"\.ci_support/[A-Za-z0-9_.+-]+\.ya?ml")
 
 
-def _is_variant_cfg(value: str) -> bool:
-    """True for a plain, unquoted `.ci_support/<name>.yaml` with no `..` segment or substitution."""
-    return (
-        _VARIANT_CFG_RE.fullmatch(value) is not None
-        and ".." not in value.split("/")
-        and not _has_subst(value)
-    )
+def _is_variant_cfg(value: str, cwd: str = "") -> bool:
+    """True for a plain, unquoted `.ci_support/<name>.yaml` with no `..` segment or substitution.
+
+    When cwd is given, the symlink-resolved path must stay inside `<cwd>/.ci_support`.
+    """
+    if _VARIANT_CFG_RE.fullmatch(value) is None or ".." in value.split("/") or _has_subst(value):
+        return False
+    if cwd:
+        try:
+            root = Path(cwd).resolve()
+            resolved = (root / value).resolve()
+        except (OSError, RuntimeError):
+            return False
+        if resolved.parent != root / ".ci_support":
+            return False
+    return True
 
 
 def _classify_token(
@@ -912,11 +921,13 @@ def _normalize_segment(
         # rattler-build per-lane variant configs (#236): .ci_support/<lane>.yaml
         if verb == "rattler-build":
             if tok in _VARIANT_CFG_FLAGS and i + 1 < len(tokens):
-                if _is_variant_cfg(tokens[i + 1]):
+                if _is_variant_cfg(tokens[i + 1], cwd):
                     normalized.extend([tok, VARIANT_CFG_PLACEHOLDER])
                     i += 2
                     continue
-            elif tok.startswith(_VARIANT_CFG_EQ) and _is_variant_cfg(tok[len(_VARIANT_CFG_EQ) :]):
+            elif tok.startswith(_VARIANT_CFG_EQ) and _is_variant_cfg(
+                tok[len(_VARIANT_CFG_EQ) :], cwd
+            ):
                 normalized.append(_VARIANT_CFG_EQ + VARIANT_CFG_PLACEHOLDER)
                 i += 1
                 continue
