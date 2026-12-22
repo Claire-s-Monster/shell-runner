@@ -65,6 +65,7 @@ import re
 import threading
 import tomllib
 import urllib.parse
+from bisect import bisect_left
 from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
@@ -2152,11 +2153,79 @@ _WRITE_ROUTES = tuple(
 )
 _URL_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*")
 _PR_URL_RE = re.compile(r"https?://[^/\s]+/([^/\s]+)/([^/\s]+)/pull/\d+", re.IGNORECASE)
-_MERGE_HINT_RE = re.compile(
-    r"\bgh\b[^\n]*\bpr\b[^\n]*\bmerge\b"
-    r"|\bpulls/[^/\s\"']+/merge\b|/merges\b"
+# Merge / approve hints (#232). The old single regexes
+# `\bgh\b[^\n]*\bpr\b[^\n]*\bmerge\b|...` backtracked polynomially (every `gh` rescanned the
+# line). Chosen approach: a linear token walk, not rewritten patterns. Each line is tokenised
+# once with a regex whose alternatives are single whole words (mutually exclusive, no
+# quantifier over overlapping classes); the ordered chain gh -> pr -> merge is then resolved
+# on the token lists with bisect (O(log n) per match), and the leftmost-first, non-overlapping
+# match counts of the old regex are reproduced exactly. The remaining alternatives
+# (`pulls/X/merge`, GraphQL names) have no unbounded gap and stay plain regexes.
+_MERGE_TOKEN_RE = re.compile(r"\b(?:(?P<gh>gh)|(?P<pr>pr)|(?P<end>merge))\b")
+_MERGE_REST_RE = re.compile(
+    r"\bpulls/[^/\s\"']+/merge\b|/merges\b"
     r"|\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch)\b"
 )
+_Tokens = dict[str, tuple[list[int], list[int]]]
+
+
+def _chain_match(tokens: _Tokens, stages: tuple[str, ...], pos: int) -> tuple[int, int] | None:
+    """Leftmost chain match (start, end) at or after `pos`: the first `stages[0]` token, then the
+    first token of each middle stage after it, then the last `stages[-1]` token after those
+    (what `A[^\\n]*B[^\\n]*C` matches greedily)."""
+    starts, ends = tokens[stages[0]]
+    i = bisect_left(starts, pos)
+    if i == len(starts):
+        return None
+    start, bound = starts[i], ends[i]
+    for kind in stages[1:-1]:
+        starts, ends = tokens[kind]
+        i = bisect_left(starts, bound)
+        if i == len(starts):
+            return None
+        bound = ends[i]
+    starts, ends = tokens[stages[-1]]
+    if not starts or starts[-1] < bound:
+        return None
+    return start, ends[-1]
+
+
+def _count_line_hints(
+    line: str, token_re: re.Pattern[str], stages: tuple[str, ...], rest_re: re.Pattern[str]
+) -> int:
+    tokens: _Tokens = {kind: ([], []) for kind in stages}
+    for tok in token_re.finditer(line):
+        starts, ends = tokens[tok.lastgroup or ""]
+        starts.append(tok.start())
+        ends.append(tok.end())
+    count = pos = 0
+    chain = rest = None
+    chain_set = rest_set = False
+    while True:
+        if not chain_set or (chain is not None and chain[0] < pos):
+            chain, chain_set = _chain_match(tokens, stages, pos), True
+        if not rest_set or (rest is not None and rest[0] < pos):
+            found = rest_re.search(line, pos)
+            rest, rest_set = (found.span() if found else None), True
+        if chain is None and rest is None:
+            return count
+        # leftmost wins; the chain alternative is listed first, so it wins a tie
+        if rest is None or (chain is not None and chain[0] <= rest[0]):
+            pos = chain[1] if chain else pos
+        else:
+            pos = rest[1]
+        count += 1
+
+
+def _count_hints(
+    text: str, token_re: re.Pattern[str], stages: tuple[str, ...], rest_re: re.Pattern[str]
+) -> int:
+    return sum(_count_line_hints(line, token_re, stages, rest_re) for line in text.split("\n"))
+
+
+def _count_merge_hints(text: str) -> int:
+    """Non-overlapping merge-route hints in `text` (a hint never spans a newline)."""
+    return _count_hints(text, _MERGE_TOKEN_RE, ("gh", "pr", "end"), _MERGE_REST_RE)
 
 
 def _gated_why(ctx: _Ctx, slugs: frozenset[str] | None) -> str | None:
@@ -2327,10 +2396,21 @@ _REVIEW_ROUTE_TAIL = r"pulls/[^/]+/reviews(?:/[^/]+/events)?/?$"
 _REVIEW_ROUTE_RE = re.compile(rf"(?:^|/)repos/{_SEG}/{_SEG}/{_REVIEW_ROUTE_TAIL}", re.IGNORECASE)
 _LOOSE_REVIEW_RE = re.compile(rf"(?:^|/){_REVIEW_ROUTE_TAIL}", re.IGNORECASE)
 _GRAPHQL_REVIEW_RE = re.compile(r"\b(addPullRequestReview|submitPullRequestReview)\b")
-_APPROVE_HINT_RE = re.compile(
-    r"\bgh\b[^\n]*\bpr\b[^\n]*\breview\b[^\n]*(?:--approve\b|\s-[A-Za-z]*a[A-Za-z]*\b)"
-    r"|\bpulls/[^/\s\"']+/reviews\b|\b(?:addPullRequestReview|submitPullRequestReview)\b"
+# linear token walk, see the merge hints above (#232): gh -> pr -> review -> approve flag
+_APPROVE_TOKEN_RE = re.compile(
+    r"\b(?:(?P<gh>gh)|(?P<pr>pr)|(?P<review>review))\b"
+    r"|(?P<end>--approve\b|\s-[A-Za-z]*a[A-Za-z]*\b)"
 )
+_APPROVE_REST_RE = re.compile(
+    r"\bpulls/[^/\s\"']+/reviews\b|\b(?:addPullRequestReview|submitPullRequestReview)\b"
+)
+
+
+def _count_approve_hints(text: str) -> int:
+    """Non-overlapping approve-route hints in `text` (a hint never spans a newline)."""
+    return _count_hints(text, _APPROVE_TOKEN_RE, ("gh", "pr", "review", "end"), _APPROVE_REST_RE)
+
+
 _SAFE_EVENT_RE = re.compile(r"\bevent\W+(?:comment|request_changes)\b", re.IGNORECASE)
 # `event=V`, `event: V`, JSON `"event":"V"`, HTTPie raw JSON `event:='"V"'`
 _EVENT_RE = re.compile(r"event\b[\"']?\s*(?::=|[=:])\s*[\"']*([^\s\"'&,})]*)", re.IGNORECASE)
@@ -2465,7 +2545,7 @@ def _check_graphql_approve(tool: str, texts: list[str], unreadable: str | None, 
 def _hints_approve(text: str, ctx: _Ctx) -> bool:
     """`text` may approve a pull request and the gate would refuse it (a review route whose
     event is a literal COMMENT / REQUEST_CHANGES is not a hint)."""
-    if not ctx.merge_gated or not _APPROVE_HINT_RE.search(text):
+    if not ctx.merge_gated or not _count_approve_hints(text):
         return False
     return bool(_APPROVE_WORD_RE.search(text) or not _SAFE_EVENT_RE.search(text))
 
@@ -3605,7 +3685,7 @@ def _hints_protected(text: str, ctx: _Ctx) -> bool:
 
 def _hints_merge(text: str, ctx: _Ctx) -> bool:
     """`text` may run a merge route and the gate would refuse one."""
-    return bool(ctx.merge_gated and _MERGE_HINT_RE.search(text))
+    return bool(ctx.merge_gated and _count_merge_hints(text))
 
 
 def _raw_scan(command: str, ctx: _Ctx, why: str) -> None:
@@ -3885,15 +3965,15 @@ def _hidden_scan(command: str, visible: str, ctx: _Ctx) -> None:
             "git commit/merge/rebase in a heredoc or other text that is not analysed; "
             + _COMMIT_HINT,
         )
-    if _hints_merge(command, ctx) and len(_MERGE_HINT_RE.findall(command)) > len(
-        _MERGE_HINT_RE.findall(visible.replace("\n", " "))
+    if _hints_merge(command, ctx) and _count_merge_hints(command) > _count_merge_hints(
+        visible.replace("\n", " ")
     ):
         ctx.hit(
             CATEGORY_GATED_MERGE,
             f"a merge route in a heredoc or other text that is not analysed{_MERGE_HINT}",
         )
-    if _hints_approve(command, ctx) and len(_APPROVE_HINT_RE.findall(command)) > len(
-        _APPROVE_HINT_RE.findall(visible.replace("\n", " "))
+    if _hints_approve(command, ctx) and _count_approve_hints(command) > _count_approve_hints(
+        visible.replace("\n", " ")
     ):
         ctx.hit(
             CATEGORY_GATED_APPROVE,
