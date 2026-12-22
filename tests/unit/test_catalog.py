@@ -11,6 +11,7 @@ from shell_runner.catalog import (
     all_rules,
     compiled_for,
 )
+from shell_runner.classifier import classify
 
 
 def test_all_rules_compile():
@@ -134,6 +135,57 @@ def test_template_matches(template, expected_tier, expected_category):
     )
 
 
+_RB = "rattler-build build"
+_RB_LANE = ".ci_support/linux_64_xtarget_win-64.yaml"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_tier"),
+    [
+        (f"{_RB} --render-only --recipe recipe -m {_RB_LANE}", Tier.AUTO_CAPPED),
+        (f"{_RB} --render-only --recipe recipe --variant-config {_RB_LANE}", Tier.AUTO_CAPPED),
+        (f"{_RB} --render-only --recipe recipe --variant-config={_RB_LANE}", Tier.AUTO_CAPPED),
+        (
+            f"{_RB} --render-only --with-solve --target-platform win-64 -r recipe -m {_RB_LANE}",
+            Tier.AUTO_CAPPED,
+        ),
+        ("rattler-build --help", Tier.AUTO_CAPPED),
+        ("rattler-build --version", Tier.AUTO_CAPPED),
+        ("rattler-build build --help", Tier.AUTO_CAPPED),
+        (f"{_RB} --recipe recipe -m {_RB_LANE}", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --output-dir /tmp/x", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --sandbox", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --config-file c.toml", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --allow-insecure-host x", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --test native", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only recipe", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --render-only", Tier.APPROVE_ONCE),
+        ("rattler-build publish --render-only", Tier.APPROVE_ONCE),
+        ("rattler-build upload --render-only x.conda", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only; rm -rf x", Tier.ALWAYS_APPROVE),
+        (f"{_RB} --render-only -c > out", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only -c >out", Tier.APPROVE_ONCE),
+        (f"{_RB} -c > --render-only", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only -m {_RB_LANE} > /tmp/x", Tier.APPROVE_ONCE),
+        (f"{_RB} 2> err --render-only", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only < in", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only | tee x", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only -m {_RB_LANE} -c conda-forge", Tier.AUTO_CAPPED),
+        (f"{_RB} --render-only -m $(echo x)", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --with-solve -c https://evil.example/ch", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --recipe /etc/passwd", Tier.APPROVE_ONCE),
+        (f"{_RB} --render-only --recipe ../x", Tier.APPROVE_ONCE),
+    ],
+)
+def test_rattler_build_render_only(raw, expected_tier, tmp_path):
+    """#236: render-only is T2 under a strict flag whitelist; everything else is not."""
+    result = classify(raw, str(tmp_path), "focused-code-modifier")
+    if expected_tier == Tier.AUTO_CAPPED:
+        assert result.command_tier == Tier.AUTO_CAPPED, result.decision_path
+    else:
+        assert result.command_tier == expected_tier, result.decision_path
+
+
 def test_no_template_rule_matches_raw_t0_canonical():
     """Sanity: a template rule must not accidentally match a raw T0 string."""
     raw_t0_examples = ["sudo apt update", "rm -rf /", "kill -9 1"]
@@ -165,6 +217,7 @@ def test_categories_are_known_set():
         "git-write",
         "system-info",
         "human-only",  # #183: the human decision surfaces
+        "rattler-build-render-only",  # #236
     }
     for rule in all_rules():
         assert rule.category in known, f"Unknown category {rule.category!r} in {rule}"

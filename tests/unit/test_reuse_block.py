@@ -28,6 +28,15 @@ def test_glob_is_a_path_placeholder_but_n_is_not() -> None:
     assert reuse_block_reason("kill -9 <n>") is None
 
 
+def test_variant_cfg_is_reusable_but_abs_path_still_blocks() -> None:
+    base = "rattler-build build --render-only --recipe recipe -m <variant_cfg>"
+    assert "<variant_cfg>" not in PATH_PLACEHOLDERS
+    assert reuse_block_reason(base) is None
+    reason = reuse_block_reason(f"{base} --output-dir <abs_path>")
+    assert reason is not None
+    assert "<abs_path>" in reason
+
+
 @pytest.mark.parametrize("template", ["pixi run test", "", None])
 def test_helper_allows_plain_templates(template: str | None) -> None:
     assert reuse_block_reason(template) is None

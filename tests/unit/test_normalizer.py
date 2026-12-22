@@ -173,6 +173,76 @@ def test_normalize_template(raw: str, expected_template: str) -> None:
     )
 
 
+_RB_TEMPLATE = "rattler-build build --render-only --recipe recipe -m <variant_cfg>"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "rattler-build build --render-only --recipe recipe -m .ci_support/linux_64_xtarget_win-64.yaml",
+        "rattler-build build --render-only --recipe recipe -m .ci_support/win-arm64-gnu.yaml",
+        "rattler-build build --render-only --recipe recipe -m .ci_support/a_b.yml",
+    ],
+)
+def test_variant_cfg_lanes_share_one_template(raw: str) -> None:
+    assert normalize(raw, CWD, env=ENV).template == _RB_TEMPLATE
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected"),
+    [
+        ("--variant-config .ci_support/win-arm64-gnu.yaml", "--variant-config <variant_cfg>"),
+        ("--variant-config=.ci_support/win-arm64-gnu.yaml", "--variant-config=<variant_cfg>"),
+        ("--variant-config=.ci_support/linux_64_x.yaml", "--variant-config=<variant_cfg>"),
+    ],
+)
+def test_variant_cfg_long_flag_forms(flag: str, expected: str) -> None:
+    result = normalize(f"rattler-build build --render-only --recipe recipe {flag}", CWD, env=ENV)
+    assert result.template == f"rattler-build build --render-only --recipe recipe {expected}"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/abs/x.yaml",
+        "../x.yaml",
+        ".ci_support/../../x.yaml",
+        ".ci_support/$X.yaml",
+        "other/x.yaml",
+        "'.ci_support/x.yaml'",
+        "./.ci_support/x.yaml",
+        ".ci_support/x.txt",
+    ],
+)
+@pytest.mark.parametrize("flag", ["-m", "--variant-config", "--variant-config="])
+def test_variant_cfg_negatives(flag: str, value: str) -> None:
+    sep = "" if flag.endswith("=") else " "
+    raw = f"rattler-build build --render-only --recipe recipe {flag}{sep}{value}"
+    assert "<variant_cfg>" not in normalize(raw, CWD, env=ENV).template
+
+
+def test_variant_cfg_only_for_rattler_build() -> None:
+    template = normalize("conda-build recipe -m .ci_support/a.yaml", CWD, env=ENV).template
+    assert "<variant_cfg>" not in template
+
+
+def test_variant_cfg_symlink_escape_not_normalized(tmp_path) -> None:
+    ci = tmp_path / ".ci_support"
+    ci.mkdir()
+    (ci / "ok.yaml").write_text("x: 1\n")
+    outside = tmp_path / "secret.yaml"
+    outside.write_text("x: 2\n")
+    (ci / "evil.yaml").symlink_to(outside)
+    base = "rattler-build build --render-only --recipe recipe -m "
+    assert (
+        "<variant_cfg>" in normalize(base + ".ci_support/ok.yaml", str(tmp_path), env=ENV).template
+    )
+    assert (
+        "<variant_cfg>"
+        not in normalize(base + ".ci_support/evil.yaml", str(tmp_path), env=ENV).template
+    )
+
+
 def test_segments_for_pipe() -> None:
     r = normalize("cat /tmp/x | jq .foo", CWD, env=ENV)
     assert len(r.segments) == 2
