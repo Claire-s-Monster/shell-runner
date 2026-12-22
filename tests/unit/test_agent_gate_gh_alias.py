@@ -1182,26 +1182,48 @@ _HINT_FRAGMENTS = ["gh ", "gh pr ", "gh api ", "pr ", "approve ", "merge ", "rev
 def test_hint_scans_classify_in_linear_time(gated: Path, fragment: str, n: int) -> None:
     # the rest of the gate costs ~0.15 ms per word, so 10k words get a 3 s budget; the old
     # regexes alone took ~3 s per scan at 10k and grew quadratically
+    command = fragment * n
     start = time.perf_counter()
-    agent_gate.evaluate(fragment * n, str(gated))
+    verdict = agent_gate.evaluate(command, str(gated))
     assert time.perf_counter() - start < (1.0 if n <= 5000 else 3.0)
-
-
-@pytest.mark.parametrize("fragment", ["gh pr ", "gh pr review ", "pr merge ", "gh pr merge "])
-def test_hint_scans_heredoc_variants_are_linear(gated: Path, fragment: str) -> None:
-    start = time.perf_counter()
-    agent_gate.evaluate("sh <<EOF\n" + fragment * 10000 + "\nEOF", str(gated))
-    assert time.perf_counter() - start < 3.0
+    # the scan really ran: the counts the gate relied on are observable on the same input
+    assert agent_gate._count_merge_hints(command) == (1 if fragment == "gh pr merge " else 0)
+    assert agent_gate._count_approve_hints(command) == 0
+    assert verdict is None or verdict.category  # a real verdict object, never an error
 
 
 @pytest.mark.parametrize(
-    "text", ["gh " * 10000, "gh pr " * 10000, "gh pr review " * 10000, "gh pr merge " * 10000]
+    ("fragment", "merges", "approves"),
+    [("gh pr ", 0, 0), ("gh pr review ", 0, 0), ("pr merge ", 0, 0), ("gh pr merge ", 1, 0)],
 )
-def test_hint_counters_alone_are_fast(text: str) -> None:
+def test_hint_scans_heredoc_variants_are_linear(
+    gated: Path, fragment: str, merges: int, approves: int
+) -> None:
+    command = "sh <<EOF\n" + fragment * 10000 + "\nEOF"
     start = time.perf_counter()
-    agent_gate._count_merge_hints(text)
-    agent_gate._count_approve_hints(text)
+    agent_gate.evaluate(command, str(gated))
+    assert time.perf_counter() - start < 3.0
+    assert agent_gate._count_merge_hints(command) == merges
+    assert agent_gate._count_approve_hints(command) == approves
+
+
+@pytest.mark.parametrize(
+    ("text", "merges", "approves"),
+    [
+        ("gh " * 10000, 0, 0),
+        ("gh pr " * 10000, 0, 0),
+        ("gh pr review " * 10000, 0, 0),
+        ("gh pr merge " * 10000, 1, 0),
+        ("gh pr review -a " * 10000, 0, 1),
+        ("gh pr merge\n" * 10000, 10000, 0),
+        ("gh pr review -a\n" * 10000, 0, 10000),
+    ],
+)
+def test_hint_counters_alone_are_fast(text: str, merges: int, approves: int) -> None:
+    start = time.perf_counter()
+    got = (agent_gate._count_merge_hints(text), agent_gate._count_approve_hints(text))
     assert time.perf_counter() - start < 0.5
+    assert got == (merges, approves)  # a no-op counter would fail here
 
 
 @pytest.mark.parametrize(
@@ -1223,6 +1245,11 @@ def test_hint_counters_alone_are_fast(text: str) -> None:
         "pulls/5/reviews addPullRequestReview gh pr review -a",
         "ghpr merge gh_pr merge gh pr mergex",
         "gh pr review --approve--approve -a-a",
+        "gh pr review 5\n-a",
+        "gh pr review 5\n-ab body\ngh pr review -a",
+        "gh pr review 5\n-b\n-a",
+        "gh pr\nreview\n-a",
+        "gh pr review mergePullRequest\n-a",
     ],
 )
 def test_hint_counts_match_the_old_regexes(text: str) -> None:

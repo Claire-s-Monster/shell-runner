@@ -2191,13 +2191,22 @@ def _chain_match(tokens: _Tokens, stages: tuple[str, ...], pos: int) -> tuple[in
 
 
 def _count_line_hints(
-    line: str, token_re: re.Pattern[str], stages: tuple[str, ...], rest_re: re.Pattern[str]
+    line: str,
+    token_re: re.Pattern[str],
+    stages: tuple[str, ...],
+    rest_re: re.Pattern[str],
+    newline_end: bool = False,
 ) -> int:
     tokens: _Tokens = {kind: ([], []) for kind in stages}
     for tok in token_re.finditer(line):
         starts, ends = tokens[tok.lastgroup or ""]
         starts.append(tok.start())
         ends.append(tok.end())
+    if newline_end:
+        # the old `\s-flag` end alternative could take the line break itself as its `\s`
+        starts, ends = tokens[stages[-1]]
+        starts.append(len(line))
+        ends.append(len(line) + 1)
     count = pos = 0
     chain = rest = None
     chain_set = rest_set = False
@@ -2218,9 +2227,25 @@ def _count_line_hints(
 
 
 def _count_hints(
-    text: str, token_re: re.Pattern[str], stages: tuple[str, ...], rest_re: re.Pattern[str]
+    text: str,
+    token_re: re.Pattern[str],
+    stages: tuple[str, ...],
+    rest_re: re.Pattern[str],
+    next_line_end: re.Pattern[str] | None = None,
 ) -> int:
-    return sum(_count_line_hints(line, token_re, stages, rest_re) for line in text.split("\n"))
+    """`next_line_end`: a pattern that, matched at the start of the NEXT line, lets the chain end
+    across the line break (the old approve regex's `\\s-a` took the newline as its `\\s`)."""
+    lines = text.split("\n")
+    return sum(
+        _count_line_hints(
+            line,
+            token_re,
+            stages,
+            rest_re,
+            bool(next_line_end and i + 1 < len(lines) and next_line_end.match(lines[i + 1])),
+        )
+        for i, line in enumerate(lines)
+    )
 
 
 def _count_merge_hints(text: str) -> int:
@@ -2401,14 +2426,22 @@ _APPROVE_TOKEN_RE = re.compile(
     r"\b(?:(?P<gh>gh)|(?P<pr>pr)|(?P<review>review))\b"
     r"|(?P<end>--approve\b|\s-[A-Za-z]*a[A-Za-z]*\b)"
 )
+_APPROVE_NEXT_LINE_RE = re.compile(r"-[A-Za-z]*a[A-Za-z]*\b")
 _APPROVE_REST_RE = re.compile(
     r"\bpulls/[^/\s\"']+/reviews\b|\b(?:addPullRequestReview|submitPullRequestReview)\b"
 )
 
 
 def _count_approve_hints(text: str) -> int:
-    """Non-overlapping approve-route hints in `text` (a hint never spans a newline)."""
-    return _count_hints(text, _APPROVE_TOKEN_RE, ("gh", "pr", "review", "end"), _APPROVE_REST_RE)
+    """Non-overlapping approve-route hints in `text` (only a short `-a` flag opening the next
+    line can continue a hint across a newline, as `\\s-a` did)."""
+    return _count_hints(
+        text,
+        _APPROVE_TOKEN_RE,
+        ("gh", "pr", "review", "end"),
+        _APPROVE_REST_RE,
+        _APPROVE_NEXT_LINE_RE,
+    )
 
 
 _SAFE_EVENT_RE = re.compile(r"\bevent\W+(?:comment|request_changes)\b", re.IGNORECASE)
