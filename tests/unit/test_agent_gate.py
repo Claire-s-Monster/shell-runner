@@ -716,7 +716,7 @@ PUSH_ALLOWED = [
 
 def _ungated(command: str, cwd: Path, monkeypatch: pytest.MonkeyPatch) -> ClassificationResult:
     with monkeypatch.context() as m:
-        m.setattr(agent_gate, "evaluate", lambda *_a, **_k: None)
+        m.setattr(agent_gate, "evaluate_with_notes", lambda *_a, **_k: (None, ()))
         return _cls(command, cwd)
 
 

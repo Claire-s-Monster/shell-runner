@@ -163,6 +163,9 @@ class ClassifyResponse(BaseModel):
     # issue #121: the cwd is unusable (outside the allowed roots, missing, or not a
     # directory); the message is the same one shell_execute reports in stderr
     cwd_error: str | None = None
+    # issue #244: advisory notes for writes to policy.toml mode=flag protected paths;
+    # never changes the decision or tier
+    flag_notes: list[str] = []
 
 
 class ScriptChange(BaseModel):

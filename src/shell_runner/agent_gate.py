@@ -411,6 +411,9 @@ class _Ctx:
     gate_error: str | None = None  # the gated set is unknown (invalid policy, corrupt detected)
     deny_globs: dict[str, tuple[re.Pattern[str], ...]] = field(default_factory=dict)
     deny_prefixes: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
+    flag_globs: dict[str, tuple[re.Pattern[str], ...]] = field(default_factory=dict)
+    flag_prefixes: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
+    flag_notes: list[str] = field(default_factory=list)  # advisory only, never a verdict
     dir_roots: dict[str, str | None] = field(default_factory=dict)  # dir -> work-tree root
     repos: dict[str, _RepoInfo] = field(default_factory=dict)  # root -> repo info
     gh_named: bool = False  # the command line has a `gh` word (dynamic dispatch may run gh)
@@ -690,6 +693,21 @@ def _deny_globs(policy: Policy) -> dict[str, tuple[re.Pattern[str], ...]]:
     return {repo: tuple(pats) for repo, pats in out.items()}
 
 
+def _flag_globs(policy: Policy) -> dict[str, tuple[re.Pattern[str], ...]]:
+    """Compiled globs of the policy.toml mode = "flag" entries, pooled per repo. Advisory
+    only: a glob that cannot be compiled is skipped (it never blocks anything)."""
+    out: dict[str, list[re.Pattern[str]]] = {}
+    for entry in policy.protected:
+        if entry.mode != "flag":
+            continue
+        for path in entry.paths:
+            try:
+                out.setdefault(entry.repo, []).append(policy_globs.compile_glob(path))
+            except ValueError:
+                continue
+    return {repo: tuple(pats) for repo, pats in out.items()}
+
+
 def _work_tree_root(directory: str) -> str | None:
     """The nearest ancestor (or `directory`) holding a .git dir or .git file."""
     for cand in (Path(directory), *Path(directory).parents):
@@ -738,12 +756,12 @@ def _in_git_dir(path: str, rel: str, info: _RepoInfo) -> bool:
     return real == git or real.startswith(git.rstrip("/") + "/")
 
 
-def _deny_prefixes(policy: Policy) -> dict[str, tuple[tuple[str, ...], ...]]:
-    """Per deny repo: the normalised segments of every glob (wildcard segments kept). An
-    uncompilable glob is ("**",): it protects the whole repo."""
+def _deny_prefixes(policy: Policy, mode: str = "deny") -> dict[str, tuple[tuple[str, ...], ...]]:
+    """Per repo of the given mode: the normalised segments of every glob (wildcard segments
+    kept). An uncompilable glob is ("**",): it covers the whole repo."""
     out: dict[str, list[tuple[str, ...]]] = {}
     for entry in policy.protected:
-        if entry.mode != "deny":
+        if entry.mode != mode:
             continue
         items = out.setdefault(entry.repo, [])
         for path in entry.paths:
@@ -931,22 +949,56 @@ def _copy_children(cp: CommandPaths) -> list[str]:
     return out
 
 
+def _note_flagged(
+    target: str, roots: list[str], ctx: _Ctx, *, probe: bool, above: bool = False
+) -> None:
+    """Record an advisory note when the write `target` is in a mode = "flag" protected path
+    (policy.toml). Only actual write targets come here, never a path a verb merely names."""
+    for expanded in _expansions(target, ctx):
+        forms = [*_probe_forms(expanded), *_wildcard_matches(expanded, roots)]
+        for form in forms:
+            for path in _abs_forms(form, roots):
+                info = _repo_info(path, ctx)
+                if info is None or info.slugs is None:
+                    continue
+                rel = os.path.relpath(path, info.root)
+                for slug in sorted(info.slugs & ctx.flag_globs.keys()):
+                    globs = ctx.flag_globs[slug]
+                    if (
+                        policy_globs.matches_any(globs, rel)
+                        or (probe and policy_globs.matches_any(globs, f"{rel}/{_PROBE}"))
+                        or (above and _above_glob(ctx.flag_prefixes.get(slug, ()), rel))
+                    ):
+                        note = (
+                            f"agent-gate: {rel} in {slug} is a flagged protected path (mode=flag)"
+                        )
+                        if note not in ctx.flag_notes:
+                            ctx.flag_notes.append(note)
+                        return
+
+
 def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> None:
     """A write target in a deny repo's protected path or .git dir (an unknown repo too), or a
-    non-read-only verb naming such a path (python -c, editors, rsync, patch, ...)."""
-    if not ctx.deny_globs:
+    non-read-only verb naming such a path (python -c, editors, rsync, patch, ...). Write
+    targets in a mode = "flag" path only add an advisory note."""
+    if not ctx.deny_globs and not ctx.flag_globs:
         return
     label = cp.verb or "redirect"
     probe = cp.verb in _PROBE_VERBS
     destructive = _destructive_targets(cp)
     extra = [t for t in (*destructive, *_copy_children(cp)) if t not in cp.writes]
     for target in [*cp.writes, *dict.fromkeys(extra)]:
-        why = _protected_target(
-            target, roots, ctx, probe=probe, strict=True, above=target in destructive
-        )
-        if why:
-            ctx.hit(CATEGORY_PROTECTED_WRITE, f"{label} writes {why}{_WRITE_HINT}")
-            return
+        if ctx.deny_globs:
+            why = _protected_target(
+                target, roots, ctx, probe=probe, strict=True, above=target in destructive
+            )
+            if why:
+                ctx.hit(CATEGORY_PROTECTED_WRITE, f"{label} writes {why}{_WRITE_HINT}")
+                return
+        if ctx.flag_globs:
+            _note_flagged(target, roots, ctx, probe=probe, above=target in destructive)
+    if not ctx.deny_globs:
+        return
     if cp.verb in _READ_ONLY_VERBS or cp.verb == "git":  # git: PR3 verbs and analyze() targets
         return
     for word in cp.words:
@@ -4274,13 +4326,15 @@ _VERDICT_ORDER = (
 )
 
 
-def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None:
+def _evaluate(command: str, cwd: str, env: dict[str, str]) -> tuple[GateVerdict | None, list[str]]:
     state = current_state()
     ctx = _make_ctx(cwd, env, Path(state.gate_dir))
     if state.policy is not None:
         ctx.deny_repos = deny_repos(state.policy)
         ctx.deny_globs = _deny_globs(state.policy)
         ctx.deny_prefixes = _deny_prefixes(state.policy)
+        ctx.flag_globs = _flag_globs(state.policy)
+        ctx.flag_prefixes = _deny_prefixes(state.policy, "flag")
     ctx.policy_error = state.policy_error
     ctx.gh_named = _gh_named_in(command)
     ctx.cwd_stable = not (
@@ -4298,27 +4352,37 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> GateVerdict | None
     _judge_recovered(ctx)
     for category in _VERDICT_ORDER:
         if category in ctx.findings:
-            return GateVerdict(category, ctx.findings[category])
+            return GateVerdict(category, ctx.findings[category]), []
     if state.policy_error is not None and ctx.any_push:
         return GateVerdict(
             CATEGORY_CONFIG,
             f"agent gate policy is invalid, so every push is refused ({ctx.any_push}); "
             f"{state.policy_error}",
-        )
+        ), []
     if state.detected_error is not None and ctx.any_push:
         return GateVerdict(
             CATEGORY_CONFIG,
             f"agent gate detected repos are unknown, so every push is refused ({ctx.any_push}); "
             f"{state.detected_error}",
+        ), []
+    return None, ctx.flag_notes
+
+
+def evaluate_with_notes(
+    command: str, cwd: str, env: dict[str, str] | None = None
+) -> tuple[GateVerdict | None, tuple[str, ...]]:
+    """The DENY verdict (or None) plus advisory mode = "flag" notes (empty on a verdict).
+    Never raises: any error denies."""
+    try:
+        verdict, notes = _evaluate(command, cwd, dict(env or {}))
+    except Exception as exc:  # fail closed: the gate never passes on its own error
+        failed = GateVerdict(
+            CATEGORY_CONFIG, f"agent gate failed closed ({type(exc).__name__}: {exc})"
         )
-    return None
+        return failed, ()
+    return verdict, tuple(notes)
 
 
 def evaluate(command: str, cwd: str, env: dict[str, str] | None = None) -> GateVerdict | None:
     """The gate's DENY verdict for `command`, or None. Never raises: any error denies."""
-    try:
-        return _evaluate(command, cwd, dict(env or {}))
-    except Exception as exc:  # fail closed: the gate never passes on its own error
-        return GateVerdict(
-            CATEGORY_CONFIG, f"agent gate failed closed ({type(exc).__name__}: {exc})"
-        )
+    return evaluate_with_notes(command, cwd, env)[0]
