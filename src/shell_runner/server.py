@@ -736,6 +736,7 @@ async def _apply_script_approval(
                 ),
                 script_stats=stats,
                 script_paths=paths,
+                flag_notes=cls.flag_notes,
             ),
             telemetry_writer,
             catalog_writer,
@@ -1533,6 +1534,7 @@ async def _execute_approved_command(
             normalizer_warnings=[],
             protected_path_match=recheck_cls.protected_path_json,
             flagged=int(recheck_cls.flagged),
+            flag_notes=recheck_cls.flag_notes,
             approval_id=prompt["id"],
             script_stats=consumed_stats or None,
             script_paths=consumed_paths or None,
@@ -1566,6 +1568,7 @@ class _DispatchContext:
     # approve_script (#153): descriptor stats of the pinned files, re-checked after the spawn
     script_stats: script_pin.StatMap | None = None
     script_paths: dict[str, str] | None = None  # the pinned {realpath: sha256}, re-hashed too
+    flag_notes: tuple[str, ...] = ()  # issue #244: advisory mode=flag notes (never a verdict)
 
 
 PIN_GUARD_AGENT = "shell-runner:pin-guard"  # approver recorded on an auto-revocation
@@ -1935,6 +1938,7 @@ async def _dispatch_approved(
             duration_ms=int((time.monotonic() - t0) * 1000),
             telemetry_id=telemetry_id,
             job_id=job_id,
+            execution_note="; ".join(ctx.flag_notes) or None,
         )
     telemetry_id = str(uuid.uuid4())
     budget = inline_budget_s()
@@ -1985,7 +1989,7 @@ async def _dispatch_approved(
             duration_ms=duration_ms,
             telemetry_id=telemetry_id,
             job_id=diverted_job_id,
-            execution_note=note,
+            execution_note="; ".join([note, *ctx.flag_notes]),
         )
     if exec_result is None:
         # Defensive: _run_with_inline_budget's contract guarantees a result
@@ -2051,6 +2055,7 @@ async def _dispatch_approved(
         duration_ms=duration_ms,
         telemetry_id=telemetry_id,
         approval_note=approval_note,
+        execution_note="; ".join(ctx.flag_notes) or None,
     )
 
 
@@ -2500,6 +2505,7 @@ async def _execute_classified(
                     protected_path_match=cls.protected_path_json,
                     flagged=int(cls.flagged),
                     approval_rule=cls.approval_rule,
+                    flag_notes=cls.flag_notes,
                 ),
                 telemetry_writer,
                 catalog_writer,
@@ -2811,6 +2817,7 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
             {"verb": s.segment.verb, "tier": int(s.tier), "step": s.decision_step}
             for s in cls.segments
         ],
+        flag_notes=list(cls.flag_notes),
     )
 
 

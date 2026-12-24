@@ -221,6 +221,9 @@ class ClassificationResult:
     # issue #98: the command loads code through environment variables (PYTHONPATH=..., BASH_ENV,
     # a relative PATH, ...): approve_once only, never matched by or promoted to a reusable rule
     non_durable_reason: str | None = None
+    # issue #244: advisory notes for writes to policy.toml mode=flag protected paths. Never
+    # part of a verdict: no tier, decision or approval reads it.
+    flag_notes: tuple[str, ...] = ()
 
     @property
     def protected_path_json(self) -> str | None:
@@ -567,9 +570,9 @@ def _apply_agent_gate(
     The gate's rule replaces the matched rule unless the catalog already denied (its
     rule then stays, as with rules-file denies); the gate note is recorded either way.
     """
-    verdict = agent_gate.evaluate(command, cwd, env)
+    verdict, flag_notes = agent_gate.evaluate_with_notes(command, cwd, env)
     if verdict is None:
-        return result
+        return replace(result, flag_notes=flag_notes) if flag_notes else result
     note = f"{verdict.category}: {verdict.reason} -> DENY"
     rule = result.matched_rule
     if result.command_tier != Tier.DENY or rule is None:
