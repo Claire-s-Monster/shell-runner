@@ -682,9 +682,12 @@ T2_AUTO_CAPPED: list[Rule] = [
     Rule(
         r"^rattler-build build(?=.*\s--render-only(?:\s|$))(?!.*\s--render-only(?=\s).*\s--render-only(?:\s|$))"
         r"(?:\s+(?:--render-only|--with-solve|--ignore-recipe-variants|-v{1,3}|-q|--verbose|--quiet"
-        r"|(?:-[rmc]\s+|--(?:recipe|variant-config|variant|target-platform|build-platform"
+        r"|(?:-[mc]\s+|--(?:variant-config|variant|target-platform|build-platform"
         r"|host-platform|channel|log-style|color)(?:\s+|=))"
         r"(?:<(?:variant_cfg|safe_url|cwd_path)>"
+        r"|(?!\S*(?:\.\.|://))[A-Za-z0-9_.,+=:@][A-Za-z0-9_.,+=:/@-]*)"
+        r"|(?:-r\s+|--recipe(?:\s+|=))"
+        r"(?:<(?:recipe_cfg|safe_url|cwd_path)>"
         r"|(?!\S*(?:\.\.|://))[A-Za-z0-9_.,+=:@][A-Za-z0-9_.,+=:/@-]*)"
         r"))+$",
         Tier.AUTO_CAPPED,
