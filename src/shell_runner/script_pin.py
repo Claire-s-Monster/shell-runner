@@ -124,6 +124,9 @@ MAX_FOLDER_BYTES = 5 << 20
 MAX_FOLDER_ENTRIES = 5000  # directory entries looked at per folder ref (bounds the scan)
 _FOLDER_MAX_DEPTH = 8
 _FOLDER_KINDS = frozenset({"folder", "dir", "tree"})
+# rattler-build recipe dir (#239): every file regardless of suffix (the empty suffix matches
+# all names); _FOLDER_SKIP still excludes VCS/cache dirs and the folder caps still apply.
+_RECIPE_DIR_SUFFIXES = ("",)
 _FOLDER_SKIP = frozenset(
     {
         "__pycache__",
@@ -3932,6 +3935,9 @@ class _Analyzer:
                 self.add_file(f)
         elif base == "make":
             self.make(args)
+        elif base == "rattler-build":
+            self.rattler_build(args)
+            self.unknown_head(base, args, depth)
         elif base == "find":
             self.find(args, depth)
         elif base == "xargs":
@@ -4507,6 +4513,46 @@ class _Analyzer:
         self.emit(ref)
         if spec.shell or spec == _FISH:
             self.pin_sourced(operand)
+
+    def rattler_build(self, args: list[str]) -> None:
+        """approve_script (#239): `rattler-build build -r RECIPE` pins RECIPE's directory.
+
+        The recipe dir (recipe, build scripts, patches; recursive) is hashed on the folder-pin
+        budget, so an edit, addition or removal re-prompts. Over the folder caps the command is
+        unpinnable (the pre-#239 behaviour: no durable approval). Resolved per invocation from
+        the actual -r value, so each package is pinned on its own files.
+        """
+        if not self.resolve_heads or "build" not in args:
+            return
+        if self.base_unknown:
+            self.unpin("rattler-build recipe lookup depends on an unknown cd target")
+            return
+        recipes: list[str] = []
+        for i, arg in enumerate(args):
+            if arg in ("-r", "--recipe") and i + 1 < len(args):
+                recipes.append(args[i + 1])
+            elif arg.startswith("--recipe="):
+                recipes.append(arg.partition("=")[2])
+        for recipe in recipes:
+            if not _literal(recipe):
+                # fail closed: a variable/glob/substitution picks the recipe at run time
+                self.unpin("rattler-build recipe path is not a literal")
+                return
+            is_file = recipe.endswith((".yaml", ".yml"))
+            # Keep the operand as written (not a realpath): _folder_dirs expands `~`, applies
+            # every cd base and resolves symlinks on each verification, so a retargeted link
+            # or a different cd target changes the pinned file set.
+            directory = (posixpath.dirname(recipe) or ".") if is_file else recipe
+            ref = ScriptRef(
+                directory,
+                tuple(self.bases),
+                "tree",
+                _RECIPE_DIR_SUFFIXES,
+                required=False,
+                script=False,
+            )
+            if not self.excluded_dir(ref):
+                self.emit(ref)
 
     def pin_sourced(self, operand: str) -> None:
         """Pin every file a literal `source` / `.` in the script (transitively) names."""

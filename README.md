@@ -939,6 +939,22 @@ its key match:
   is a plain relative `.ci_support/<name>.yaml` (no `..`, no `$`), so every lane shares one
   rule. It is not a path placeholder: it can only name a file in `.ci_support/`, so the
   template stays reusable. Absolute or `..` paths keep their usual placeholders.
+  Likewise the value of `-r`/`--recipe` becomes `<recipe_cfg>` when it is a plain relative
+  `recipes/<name>/recipe.yaml|yml` or `recipe/recipe.yaml|yml` (single-segment name, no glob,
+  `..`, `$` or symlink escape), so every package shares one template. **Trust note:** a
+  Template approval containing `<recipe_cfg>` trusts full builds (the recipe's build script
+  runs) of ANY recipe under `recipes/`. `--render-only` runs stay auto-approved. For
+  per-recipe pinning use `approve_script`: for `rattler-build build -r <recipe>` it also pins
+  the recipe directory (every regular file regardless of suffix, recursive; VCS and cache
+  directories excluded), resolved per invocation from the actual `-r` value. An unchanged
+  directory runs without a prompt; any changed, added or removed file prompts again
+  ("different script"), and another package is not covered. A recipe directory over the
+  folder-pin caps (200 files / 5 MiB) cannot be pinned, so no durable approval is recorded.
+  Symlink rule (fail closed): `<recipe_cfg>` is only produced when the recipe directory and
+  `recipe.yaml` are not symlinks that redirect elsewhere; `recipes/a/recipe.yaml` linking to
+  `recipes/b/recipe.yaml`, or `recipes/a` linking to another dir, keeps the raw path. The
+  recipe-dir pin does NOT cover local `source: path:` trees outside the recipe directory, or
+  `-m <variant_cfg>` files under `.ci_support/` (accepted trust, same as #236).
 - **Environment.** A command with any env-assignment prefix on any segment
   (`FOO=1 ./x.sh`, `PATH=/tmp/x:$PATH stale-artifacts.sh`, `PATH=...; tool`) or an
   `env`/`exec`/`command`/`sudo`-style head or builtin that changes the environment or

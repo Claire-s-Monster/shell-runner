@@ -493,6 +493,39 @@ def _is_variant_cfg(value: str, cwd: str = "") -> bool:
     return True
 
 
+# rattler-build recipe files (#239): recipes/<name>/recipe.yaml or recipe/recipe.yaml. Same
+# reusable-template rationale as <variant_cfg>; NOT in PATH_PLACEHOLDERS. A Template approval
+# therefore trusts full builds of any recipe under recipes/ (approve_script pins per recipe).
+RECIPE_CFG_PLACEHOLDER = "<recipe_cfg>"
+_RECIPE_CFG_FLAGS = frozenset({"-r", "--recipe"})
+_RECIPE_CFG_EQ = "--recipe="
+_RECIPE_CFG_RE = re.compile(r"(?:recipes/[A-Za-z0-9_.+-]+|recipe)/recipe\.ya?ml")
+
+
+def is_recipe_cfg(value: str, cwd: str = "") -> bool:
+    """True for a plain relative `recipes/<name>/recipe.yaml|yml` (or `recipe/recipe.yaml|yml`).
+
+    No `..` segment or substitution. When cwd is given, the symlink-resolved path must stay
+    inside `<cwd>/recipes/<name>` (or `<cwd>/recipe`).
+    """
+    if _RECIPE_CFG_RE.fullmatch(value) is None or ".." in value.split("/") or _has_subst(value):
+        return False
+    if cwd:
+        try:
+            root = Path(cwd).resolve()
+            resolved = (root / value).resolve()
+        except (OSError, RuntimeError):
+            return False
+        recipe_dir = resolved.parent
+        if recipe_dir != root / "recipe" and recipe_dir.parent != root / "recipes":
+            return False
+        # fail closed on any symlink in the recipe dir or file that redirects elsewhere
+        # (recipes/a -> recipes/b, recipes/a/recipe.yaml -> recipes/b/recipe.yaml)
+        if recipe_dir != root / Path(value).parent:
+            return False
+    return True
+
+
 def _classify_token(
     tok: str,
     cwd: str,
@@ -929,6 +962,16 @@ def _normalize_segment(
                 tok[len(_VARIANT_CFG_EQ) :], cwd
             ):
                 normalized.append(_VARIANT_CFG_EQ + VARIANT_CFG_PLACEHOLDER)
+                i += 1
+                continue
+            # per-package recipes (#239): recipes/<name>/recipe.yaml
+            if tok in _RECIPE_CFG_FLAGS and i + 1 < len(tokens):
+                if is_recipe_cfg(tokens[i + 1], cwd):
+                    normalized.extend([tok, RECIPE_CFG_PLACEHOLDER])
+                    i += 2
+                    continue
+            elif tok.startswith(_RECIPE_CFG_EQ) and is_recipe_cfg(tok[len(_RECIPE_CFG_EQ) :], cwd):
+                normalized.append(_RECIPE_CFG_EQ + RECIPE_CFG_PLACEHOLDER)
                 i += 1
                 continue
 
