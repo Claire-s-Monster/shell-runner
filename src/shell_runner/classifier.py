@@ -559,6 +559,8 @@ def classify(
     labels = path_guard.write_labels(command)
     if labels:
         result = replace(result, decision_path=(*result.decision_path, *labels))
+    if result.flag_notes and Tier.DENY in (result.tier, result.command_tier):
+        result = replace(result, flag_notes=())  # #244: a denied command carries no advisory
     return result
 
 

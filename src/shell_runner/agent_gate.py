@@ -412,6 +412,7 @@ class _Ctx:
     deny_globs: dict[str, tuple[re.Pattern[str], ...]] = field(default_factory=dict)
     deny_prefixes: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
     flag_globs: dict[str, tuple[re.Pattern[str], ...]] = field(default_factory=dict)
+    flag_prefixes: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
     flag_notes: list[str] = field(default_factory=list)  # advisory only, never a verdict
     dir_roots: dict[str, str | None] = field(default_factory=dict)  # dir -> work-tree root
     repos: dict[str, _RepoInfo] = field(default_factory=dict)  # root -> repo info
@@ -755,12 +756,12 @@ def _in_git_dir(path: str, rel: str, info: _RepoInfo) -> bool:
     return real == git or real.startswith(git.rstrip("/") + "/")
 
 
-def _deny_prefixes(policy: Policy) -> dict[str, tuple[tuple[str, ...], ...]]:
-    """Per deny repo: the normalised segments of every glob (wildcard segments kept). An
-    uncompilable glob is ("**",): it protects the whole repo."""
+def _deny_prefixes(policy: Policy, mode: str = "deny") -> dict[str, tuple[tuple[str, ...], ...]]:
+    """Per repo of the given mode: the normalised segments of every glob (wildcard segments
+    kept). An uncompilable glob is ("**",): it covers the whole repo."""
     out: dict[str, list[tuple[str, ...]]] = {}
     for entry in policy.protected:
-        if entry.mode != "deny":
+        if entry.mode != mode:
             continue
         items = out.setdefault(entry.repo, [])
         for path in entry.paths:
@@ -948,7 +949,9 @@ def _copy_children(cp: CommandPaths) -> list[str]:
     return out
 
 
-def _note_flagged(target: str, roots: list[str], ctx: _Ctx, *, probe: bool) -> None:
+def _note_flagged(
+    target: str, roots: list[str], ctx: _Ctx, *, probe: bool, above: bool = False
+) -> None:
     """Record an advisory note when the write `target` is in a mode = "flag" protected path
     (policy.toml). Only actual write targets come here, never a path a verb merely names."""
     for expanded in _expansions(target, ctx):
@@ -961,8 +964,10 @@ def _note_flagged(target: str, roots: list[str], ctx: _Ctx, *, probe: bool) -> N
                 rel = os.path.relpath(path, info.root)
                 for slug in sorted(info.slugs & ctx.flag_globs.keys()):
                     globs = ctx.flag_globs[slug]
-                    if policy_globs.matches_any(globs, rel) or (
-                        probe and policy_globs.matches_any(globs, f"{rel}/{_PROBE}")
+                    if (
+                        policy_globs.matches_any(globs, rel)
+                        or (probe and policy_globs.matches_any(globs, f"{rel}/{_PROBE}"))
+                        or (above and _above_glob(ctx.flag_prefixes.get(slug, ()), rel))
                     ):
                         note = (
                             f"agent-gate: {rel} in {slug} is a flagged protected path (mode=flag)"
@@ -991,7 +996,7 @@ def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> Non
                 ctx.hit(CATEGORY_PROTECTED_WRITE, f"{label} writes {why}{_WRITE_HINT}")
                 return
         if ctx.flag_globs:
-            _note_flagged(target, roots, ctx, probe=probe)
+            _note_flagged(target, roots, ctx, probe=probe, above=target in destructive)
     if not ctx.deny_globs:
         return
     if cp.verb in _READ_ONLY_VERBS or cp.verb == "git":  # git: PR3 verbs and analyze() targets
@@ -4329,6 +4334,7 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> tuple[GateVerdict 
         ctx.deny_globs = _deny_globs(state.policy)
         ctx.deny_prefixes = _deny_prefixes(state.policy)
         ctx.flag_globs = _flag_globs(state.policy)
+        ctx.flag_prefixes = _deny_prefixes(state.policy, "flag")
     ctx.policy_error = state.policy_error
     ctx.gh_named = _gh_named_in(command)
     ctx.cwd_stable = not (

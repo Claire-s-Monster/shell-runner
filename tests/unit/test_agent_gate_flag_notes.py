@@ -12,6 +12,7 @@ import pytest
 import shell_runner.server as server_module
 from shell_runner import agent_gate
 from shell_runner.executor import ExecutionResult
+from shell_runner.classifier import Tier
 from shell_runner.models import ClassifyRequest, ExecuteRequest
 from shell_runner.persistence import Persistence
 
@@ -96,19 +97,23 @@ async def test_flag_notes_reach_classify_and_execute_responses(
 
     monkeypatch.setattr(server_module, "_run_with_inline_budget", fake_run)
     cls = await server_module.offload.classify_async(command, str(repo), AGENT)
-    ctx = server_module._DispatchContext(
-        template=cls.template,
-        command_tier=int(cls.command_tier),
-        final_tier=int(cls.tier),
-        matched_rule_pattern=None,
-        matched_rule_category=None,
-        decision_path=[],
-        normalizer_warnings=[],
-        protected_path_match=None,
-        flagged=0,
-        flag_notes=cls.flag_notes,
-    )
     req = ExecuteRequest(command=command, cwd=str(repo), agent_id=AGENT)
-    resp = await server_module._dispatch_approved(req, ctx, None, None, time.monotonic())
+    # production handoff: _execute_classified builds the dispatch context itself
+    assert cls.tier in (Tier.AUTO_LOG, Tier.AUTO_CAPPED)
+    resp = await server_module._execute_classified(req, cls, None, None, time.monotonic())
     assert resp.decision == "executed"
     assert resp.execution_note == NOTE
+
+
+def test_flagged_write_denied_by_catalog_gives_no_note(repo: Path, gate: Path) -> None:  # noqa: F811
+    _write(gate / "policy.toml", FLAG_ONLY)
+    cls = _cls("rm -rf / && echo x > src/a.py", repo)
+    assert cls.tier == Tier.DENY
+    assert cls.flag_notes == ()
+
+
+def test_destructive_dir_over_flagged_paths_adds_note(repo: Path, gate: Path) -> None:  # noqa: F811
+    _write(gate / "policy.toml", FLAG_ONLY)
+    cls = _cls("rm -rf src", repo)
+    assert cls.flag_notes
+    assert all(n.endswith("is a flagged protected path (mode=flag)") for n in cls.flag_notes)
