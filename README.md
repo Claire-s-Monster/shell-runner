@@ -1461,8 +1461,11 @@ right after the catalog, on every repo:
   - Feeders in a gated target: `gh` after `xargs`, `parallel`, `rush`, `find -exec` or
     `fd -x` (its arguments come from input), and a feeder whose command is not statically
     resolvable: `parallel` / `rush` with no command (they run their input), a command with
-    `{}` or an expansion, a shell / `eval` running `{}`, or a shell / unknown option while
-    the line names `gh`.
+    `{}` or an expansion, a shell / `eval` running `{}` or an expansion, a launcher (`env`,
+    `nice`, `timeout` ...) with no command of its own, a nested feeder (`xargs xargs`), or an
+    unknown option, with no `gh` marker needed; a static shell / launcher child only while
+    the line names `gh`. `find -execdir` / `-okdir` run in an UNKNOWN directory (`gh pr view`
+    after them is refused too, a fail-closed false positive).
   - The word that runs is decided first: assignments, shell keywords and launchers (`env`,
     `sudo`, `xargs`, `timeout`, `nice`, `exec`, `command`, ...) are skipped. Verbs that never
     execute their arguments are exempt: `echo`, `printf`, `which`, `type`, `man`, `whatis`,
@@ -1562,6 +1565,8 @@ the command (`agent_gate_config_error`).
   design); a heredoc that names `gh <word>` is refused as well. In a plain target they run:
   an alias body (a `!` shell alias in particular) can itself `cd` into or name a gated repo,
   which the gate does not see (aliases are never resolved; creating one is refused).
+  A literal an inline interpreter prints is data only when it cannot interpolate (a plain
+  single-quoted literal, or one with no `{ $ @` or backtick); any other stays judged.
 - Approvals: GraphQL review mutations cannot resolve the repo, so with any gated repo they are
   denied for every repo when the event is APPROVE or undeterminable, or the text says `approve`.
 - Scripts, `make` or `pixi` tasks that write to protected paths or merge: only the command
