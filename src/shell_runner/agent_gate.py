@@ -417,8 +417,12 @@ class _Ctx:
     gh_config_dirs: frozenset[str] = frozenset()  # GH_CONFIG_DIR values (env, command text)
     # gh calls parsed + judged, per (argv, target) key: occurrence counts (round 4, H7)
     gh_parsed: Counter[tuple[Any, ...]] = field(default_factory=Counter)
-    # gh calls recovered from text, per (argv, target) key: [argv, dirs, occurrences, session]
+    # gh calls recovered from text, per (argv, target) key: [argv, contexts, occurrences];
+    # contexts: every distinct (dirs, GH_REPO view) the call was recovered in
     gh_recovered: dict[tuple[Any, ...], list[Any]] = field(default_factory=dict)
+    # the GH_REPO views the variables had at earlier points of the command a whole-text walk
+    # is judging (the walk itself sees the variables as the command left them)
+    gh_walk_sessions: list[dict[str, str]] = field(default_factory=list)
     gh_walk_total: int = 0  # recovered occurrences seen, repeats included
     gh_walk_overflow: bool = False  # more distinct recovered calls than are remembered
     cwd_stable: bool = True  # the request never changes directory (_CWD_CHANGE_RE)
@@ -2535,6 +2539,26 @@ _GH_ARG_FEEDERS = frozenset({"xargs", "parallel", "rush"})
 _GH_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"})
 # env options that take the next word as their value (`env -u NAME`, `env -C DIR`)
 _GH_ENV_VALUE_OPTS = frozenset({"-u", "--unset", "-C", "--chdir"})
+# options of the launchers the gate knows: (options with a separate value, options without
+# one). A launcher or option missing here is "unknown": its value may hide the command
+# (round 5, H3; the review of #240)
+_GH_LAUNCHER_OPTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "env": (_GH_ENV_VALUE_OPTS, frozenset({"-i", "-0", "-v", "--ignore-environment", "--null"})),
+    "sudo": (
+        frozenset({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group"}),
+        frozenset({"-b", "-E", "-H", "-i", "-k", "-n", "-P", "-S", "-s", "-A", "--login"}),
+    ),
+    "doas": (frozenset({"-u", "-C"}), frozenset({"-n", "-s"})),
+    "timeout": (
+        frozenset({"-s", "-k", "--signal", "--kill-after"}),
+        frozenset({"-f", "-p", "-v", "--foreground", "--preserve-status", "--verbose"}),
+    ),
+    "nice": (frozenset({"-n", "--adjustment"}), frozenset()),
+    "ionice": (frozenset({"-c", "-n", "-p", "-P", "-u"}), frozenset({"-t"})),
+    "stdbuf": (frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}), frozenset()),
+    "nohup": (frozenset(), frozenset()),
+    "setsid": (frozenset(), frozenset({"-c", "-f", "-w", "--ctty", "--fork", "--wait"})),
+}  # fmt: skip
 # split work allowed per character of the words (nested `-S-S-S...` rescans a suffix at
 # each level: past the budget the text counts as not static; round 4, R5)
 _GH_SPLIT_BUDGET = 16
@@ -2547,6 +2571,7 @@ _GNU_SPLIT_ESCAPES = {
 _GH_CONFIG_FILES = frozenset({"config.yml", "hosts.yml"})
 _GH_MAX_RECOVERED = 64  # recovered gh calls judged with the full policy; more fail closed
 _GH_MAX_WALKED = 4096  # distinct recovered calls remembered; more fail closed while gated
+_GH_MAX_CONTEXTS = 8  # distinct (directories, GH_REPO) contexts kept per recovered call
 # a directory change anywhere in the request (cd, pushd, chdir, cwd=, -C, GIT_DIR): text
 # recovered from heredocs / stdin / inline code then runs in an UNKNOWN directory (R1)
 _CWD_CHANGE_RE = re.compile(
@@ -2852,9 +2877,38 @@ def _gh_spans(text: str) -> list[_GhSpan]:
     return spans
 
 
+def _skip_launcher_opts(base: str, words: list[str], i: int) -> tuple[int, bool]:
+    """(the index after the options and numeric arguments of the launcher `base` whose word
+    precedes `i` (`timeout -s KILL 5`, `nice -n 5`, `sudo -u root`), whether an option the
+    gate does not know was skipped: its value may be the word that looks like the command)."""
+    n = len(words)
+    value_opts, flags = _GH_LAUNCHER_OPTS.get(base, (frozenset(), frozenset()))
+    known_letters = {f[1] for f in flags if len(f) == 2}
+    unknown = False
+    while i < n and (words[i].startswith("-") or words[i][:1].isdigit()):
+        w = words[i]
+        if not w.startswith("-"):  # a number: `timeout 5`
+            i += 1
+        elif w in value_opts:
+            i += 2
+        elif base not in _GH_LAUNCHER_OPTS:
+            unknown = True
+            i += 1
+        elif w.startswith("--"):
+            unknown = unknown or not ("=" in w or w in flags)
+            i += 1
+        else:
+            unknown = unknown or not (
+                w in flags or w[:2] in value_opts or all(c in known_letters for c in w[1:])
+            )
+            i += 1
+    return i, unknown
+
+
 def _gh_lead(words: list[str]) -> int | None:
     """The index of the word that runs: assignments, shell keywords and launchers (with their
-    options and numeric arguments: `timeout 5`, `nice -n 5`) are skipped."""
+    options and numeric arguments: `timeout 5`, `nice -n 5`, `timeout -s KILL`) are
+    skipped."""
     i, n = 0, len(words)
     while i < n:
         w = words[i]
@@ -2864,10 +2918,7 @@ def _gh_lead(words: list[str]) -> int | None:
             ["command", "-v"],
             ["command", "-V"],
         ):
-            env = _gh_base(w) == "env"
-            i += 1
-            while i < n and (words[i].startswith("-") or words[i][:1].isdigit()):
-                i += 2 if env and words[i] in _GH_ENV_VALUE_OPTS else 1
+            i, _ = _skip_launcher_opts(_gh_base(w), words, i + 1)
         else:
             return i
     return None
@@ -3185,11 +3236,12 @@ def _gh_key(argv: list[str]) -> tuple[str, ...]:
 def _gh_feeder_index(words: list[str]) -> int | None:
     """The index of a feeder in command position (after assignments and launchers): `xargs`,
     `parallel`, `rush`, or the -exec / -x flag of `find` / `fd`; None when there is none.
-    A launcher option whose value the gate does not know (`sudo -u root`, `timeout -s KILL`,
-    `stdbuf -o L`) hides the command position: the first feeder word after it counts
-    (round 5, H3)."""
+    The values of the options of known launchers are skipped (`timeout -s KILL`); an option
+    the gate does not know (`chrt -f 10`) hides the command position: the first feeder word
+    after it counts (round 5, H3). A statically resolved command's own arguments are not
+    searched."""
     i, n = 0, len(words)
-    launched = False
+    hidden = False
     while i < n:
         w = words[i]
         base = _gh_base(w)
@@ -3198,13 +3250,11 @@ def _gh_feeder_index(words: list[str]) -> int | None:
         elif base in _GH_ARG_FEEDERS:
             return i
         elif base in _GH_LAUNCHERS:
-            launched = True
-            i += 1
-            while i < n and (words[i].startswith("-") or words[i][:1].isdigit()):
-                i += 2 if base == "env" and words[i] in _GH_ENV_VALUE_OPTS else 1
+            i, unknown = _skip_launcher_opts(base, words, i + 1)
+            hidden = hidden or unknown
         else:
             break
-    if launched and i < n:
+    if hidden and i < n:
         for k in range(i, n):
             if _gh_base(words[k]) in _GH_ARG_FEEDERS or words[k] in _GH_EXEC_FLAGS:
                 return k
@@ -3268,9 +3318,7 @@ def _feeder_behind_launcher(words: list[str], ci: int) -> int | None:
         if _ASSIGN_RE.match(w):
             i += 1
         elif base in _GH_LAUNCHERS:
-            i += 1
-            while i < n and (words[i].startswith("-") or words[i][:1].isdigit()):
-                i += 2 if base == "env" and words[i] in _GH_ENV_VALUE_OPTS else 1
+            i, _ = _skip_launcher_opts(base, words, i + 1)
         else:
             return None
     return None
@@ -3360,6 +3408,11 @@ def _hit_feeder_problem(words: list[str], ctx: _Ctx, where: str) -> None:
         ctx.hit(CATEGORY_GH_ALIAS, f"{problem}{where}, {_GH_GATED}{_ALIAS_HINT}")
 
 
+def _gh_repo_view(session: dict[str, str]) -> dict[str, str]:
+    """The part of the shell variables that decides a gh call's repo: GH_REPO."""
+    return {k: session[k] for k in ("GH_REPO",) if k in session}
+
+
 def _note_gh_calls(
     words: list[str],
     lead: int,
@@ -3384,13 +3437,24 @@ def _note_gh_calls(
             ctx.gh_parsed[key] += 1
             continue
         ctx.gh_walk_total += 1
+        views = [_gh_repo_view(session)]
+        for earlier in ctx.gh_walk_sessions:
+            if earlier not in views:
+                views.append(earlier)
         entry = ctx.gh_recovered.get(key)
         if entry is not None:
             entry[2] += 1
         elif len(ctx.gh_recovered) < _GH_MAX_WALKED:
-            ctx.gh_recovered[key] = [argv, dirs, 1, dict(session)]
+            entry = ctx.gh_recovered[key] = [argv, [], 1]
         else:
             ctx.gh_walk_overflow = True
+        if entry is not None:  # every distinct context counts, not the first one only
+            for view in views:
+                if (dirs, view) not in entry[1]:
+                    if len(entry[1]) < _GH_MAX_CONTEXTS:
+                        entry[1].append((dirs, view))
+                    else:
+                        ctx.gh_walk_overflow = True
 
 
 _GH_ALIAS_WRITE_TEXT_RE = re.compile(r"\b(?:set|import|delete)\b|\$")
@@ -3426,6 +3490,11 @@ def _judge_gh_span(
     }
     rest = (raw if unsplit is not None else split)[(lead or 0) + 1 :]
     span_target = _gh_target(rest, prefix, dirs, session, ctx)
+    if unsplit is not None and not ctx.gh_guessing and ctx.gh_named:
+        # an `env -S` text that is not static may carry `-R owner/gated` or GH_REPO: where the
+        # command line names gh its target is UNKNOWN, whatever the directory (the review of
+        # #240); without a gh marker the plain-cwd verdict of H5 stands
+        span_target = None
     gated = _gh_gated(ctx, span_target)
     if unsplit is not None:
         named = _gh_named_in(unsplit)
@@ -3558,23 +3627,25 @@ def _judge_recovered(ctx: _Ctx) -> None:
     occurrence beyond the parsed calls with the same (argv, target) key, in its own context
     (its directory is UNKNOWN unless the request never changes directory; round 4, H7).
     Every such occurrence counts toward the cap, repeats included."""
-    pending: list[tuple[list[str], list[str] | None, dict[str, str]]] = []
+    pending: list[tuple[list[str], list[tuple[list[str] | None, dict[str, str]]]]] = []
     total = 0
-    for key, (argv, dirs, count, session) in ctx.gh_recovered.items():
+    for key, (argv, contexts, count) in ctx.gh_recovered.items():
         extra = count - ctx.gh_parsed.get(key, 0)
         if extra > 0:
             total += extra
-            pending.append((argv, dirs, session))
+            pending.append((argv, contexts))
     if (total > _GH_MAX_RECOVERED or ctx.gh_walk_overflow) and ctx.merge_gated:
         ctx.hit(CATEGORY_GH_ALIAS, f"too many gh calls in text to judge, {_GH_GATED}")
     roots = [ctx.cwd]
-    for argv, dirs, session in pending[:_GH_MAX_RECOVERED]:
+    for argv, contexts in pending[:_GH_MAX_RECOVERED]:
         _check_gh(argv, ctx)
-        # the variables known where the call was recovered (GH_REPO) and, as before, none:
-        # a refusal under either context stands (round 5, H7)
-        for known in ({}, session) if session else ({},):
-            _check_gh_merge(argv, dirs, known, ctx)
-            _check_gh_approve(argv, dirs, known, ctx)
+        # every context the call was recovered in (its directories and the GH_REPO known
+        # there, earlier points of the command included) and, as before, none: a refusal
+        # under any of them stands (round 5, H7; the review of #240)
+        for dirs, view in contexts:
+            for known in ({}, view) if view else ({},):
+                _check_gh_merge(argv, dirs, known, ctx)
+                _check_gh_approve(argv, dirs, known, ctx)
         _check_api(argv, roots, ctx)
 
 
@@ -3968,6 +4039,10 @@ def _scan_command(
     session: dict[str, str] = dict(ctx.env if inherited is None else inherited)
     visible: list[str] = []
     stdin_shell = False
+    # the GH_REPO views the command went through (the whole-text walk below sees only the
+    # last one) and whether a `find -execdir` child may run in a directory not known here
+    views: list[dict[str, str]] = [_gh_repo_view(session)]
+    walk_unknown = False
     fd_sets = _fd_words(tokens, command)
     if len(fd_sets) != len(simple):
         fd_sets = [set() for _ in simple]
@@ -3995,7 +4070,9 @@ def _scan_command(
         _note_config_write(cp, ctx)
         _check_git(words, dirs, session, ctx)
         # `find -execdir CMD`: CMD runs in the directory of each match (UNKNOWN; round 5, R1)
-        run_dirs = None if _runs_in_match_dir(gh_raw) else dirs
+        match_dir = _runs_in_match_dir(gh_raw)
+        run_dirs = None if match_dir else dirs
+        walk_unknown = walk_unknown or match_dir
         _check_gh(words, ctx)
         _check_gh_merge(words, run_dirs, session, ctx)
         _check_gh_approve(words, run_dirs, session, ctx)
@@ -4012,18 +4089,28 @@ def _scan_command(
         finally:
             ctx.gh_guessing -= 1
         _track_env(cp, raw_words, session)
+        if _gh_repo_view(session) not in views:
+            views.append(_gh_repo_view(session))
         dirs = _next_dirs(cp, dirs, ctx)
     # the whole text, heredoc bodies included, span by span (the parsed words above are
-    # judged again: same verdicts); text a shell reads from stdin and heredocs are code
-    _judge_gh_text(
-        _subst(command, session),
-        ctx,
-        "",
-        deep=stdin_shell or "<<" in command,
-        dirs=_walk_dirs(ctx),
-        session=session,
-        code=stdin_shell,
-    )
+    # judged again: same verdicts); text a shell reads from stdin and heredocs are code. A
+    # `find -execdir` child may read the text in a directory not known here: UNKNOWN (R1).
+    outer_views = ctx.gh_walk_sessions
+    ctx.gh_walk_sessions = views[:_GH_MAX_CONTEXTS]
+    if len(views) > _GH_MAX_CONTEXTS:
+        ctx.gh_walk_overflow = True  # more GH_REPO values than are tracked: fail closed
+    try:
+        _judge_gh_text(
+            _subst(command, session),
+            ctx,
+            "",
+            deep=stdin_shell or "<<" in command,
+            dirs=None if walk_unknown else _walk_dirs(ctx),
+            session=session,
+            code=stdin_shell,
+        )
+    finally:
+        ctx.gh_walk_sessions = outer_views
     _hidden_scan(command, "\n".join(visible), ctx)
 
 
