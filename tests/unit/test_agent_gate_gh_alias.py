@@ -1163,11 +1163,107 @@ def test_long_gh_option_runs_classify_in_linear_time(gated: Path, command: str) 
     ],
 )
 def test_gh_text_walk_is_linear(text: str) -> None:
-    """The gh walk alone (the merge / approve hint regexes predate #228 and are not part of
-    it) stays fast on long and repetitive text."""
+    """The gh walk alone stays fast on long and repetitive text."""
     ctx = agent_gate._make_ctx("/", {}, Path("/nonexistent-gate"))
     ctx.gated = frozenset({"o/r"})
     ctx.gh_named = True
     start = time.perf_counter()
     agent_gate._judge_gh_text(text, ctx, "", deep=True)
     assert time.perf_counter() - start < 1.0
+
+
+# --- #232: the merge / approve hint scans are linear -------------------------------------------
+
+_HINT_FRAGMENTS = ["gh ", "gh pr ", "gh api ", "pr ", "approve ", "merge ", "review ", "-a "]
+
+
+@pytest.mark.parametrize("n", [1000, 5000, 10000])
+@pytest.mark.parametrize("fragment", _HINT_FRAGMENTS)
+def test_hint_scans_classify_in_linear_time(gated: Path, fragment: str, n: int) -> None:
+    # the rest of the gate costs ~0.15 ms per word, so 10k words get a 3 s budget; the old
+    # regexes alone took ~3 s per scan at 10k and grew quadratically
+    command = fragment * n
+    start = time.perf_counter()
+    verdict = agent_gate.evaluate(command, str(gated))
+    assert time.perf_counter() - start < (1.0 if n <= 5000 else 3.0)
+    # the scan really ran: the counts the gate relied on are observable on the same input
+    assert agent_gate._count_merge_hints(command) == (1 if fragment == "gh pr merge " else 0)
+    assert agent_gate._count_approve_hints(command) == 0
+    assert verdict is None or verdict.category  # a real verdict object, never an error
+
+
+@pytest.mark.parametrize(
+    ("fragment", "merges", "approves"),
+    [("gh pr ", 0, 0), ("gh pr review ", 0, 0), ("pr merge ", 0, 0), ("gh pr merge ", 1, 0)],
+)
+def test_hint_scans_heredoc_variants_are_linear(
+    gated: Path, fragment: str, merges: int, approves: int
+) -> None:
+    command = "sh <<EOF\n" + fragment * 10000 + "\nEOF"
+    start = time.perf_counter()
+    agent_gate.evaluate(command, str(gated))
+    assert time.perf_counter() - start < 3.0
+    assert agent_gate._count_merge_hints(command) == merges
+    assert agent_gate._count_approve_hints(command) == approves
+
+
+@pytest.mark.parametrize(
+    ("text", "merges", "approves"),
+    [
+        ("gh " * 10000, 0, 0),
+        ("gh pr " * 10000, 0, 0),
+        ("gh pr review " * 10000, 0, 0),
+        ("gh pr merge " * 10000, 1, 0),
+        ("gh pr review -a " * 10000, 0, 1),
+        ("gh pr merge\n" * 10000, 10000, 0),
+        ("gh pr review -a\n" * 10000, 0, 10000),
+    ],
+)
+def test_hint_counters_alone_are_fast(text: str, merges: int, approves: int) -> None:
+    start = time.perf_counter()
+    got = (agent_gate._count_merge_hints(text), agent_gate._count_approve_hints(text))
+    assert time.perf_counter() - start < 0.5
+    assert got == (merges, approves)  # a no-op counter would fail here
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "gh pr merge 5",
+        "gh pr merge 5 merge",
+        "gh x pr y merge z gh pr merge",
+        "gh pr review 5 --approve",
+        "gh pr review 5 -ab body gh pr review 6 -a",
+        "gh pr review 5 -R o/r -a x",
+        "gh pr review 5\n--approve",
+        "gh pr\nreview -a\ngh pr review --approve -a",
+        "gh pr view merge",
+        "gh review pr merge",
+        "x pulls/5/merge y /merges mergePullRequest",
+        "gh pr merge pulls/5/merge gh pr merge",
+        "pulls/5/reviews addPullRequestReview gh pr review -a",
+        "ghpr merge gh_pr merge gh pr mergex",
+        "gh pr review --approve--approve -a-a",
+        "gh pr review 5\n-a",
+        "gh pr review 5\n-ab body\ngh pr review -a",
+        "gh pr review 5\n-b\n-a",
+        "gh pr\nreview\n-a",
+        "gh pr review mergePullRequest\n-a",
+    ],
+)
+def test_hint_counts_match_the_old_regexes(text: str) -> None:
+    import re
+
+    merge = re.compile(
+        r"\bgh\b[^\n]*\bpr\b[^\n]*\bmerge\b"
+        r"|\bpulls/[^/\s\"']+/merge\b|/merges\b"
+        r"|\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch)\b"
+    )
+    approve = re.compile(
+        r"\bgh\b[^\n]*\bpr\b[^\n]*\breview\b[^\n]*(?:--approve\b|\s-[A-Za-z]*a[A-Za-z]*\b)"
+        r"|\bpulls/[^/\s\"']+/reviews\b|\b(?:addPullRequestReview|submitPullRequestReview)\b"
+    )
+    for variant in (text, text.replace("\n", " ")):
+        assert agent_gate._count_merge_hints(variant) == len(merge.findall(variant)), variant
+        assert agent_gate._count_approve_hints(variant) == len(approve.findall(variant)), variant
