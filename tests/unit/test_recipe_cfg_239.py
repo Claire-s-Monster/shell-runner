@@ -245,6 +245,72 @@ def test_recipe_dir_symlink_pin_uses_real_dir(root: Path) -> None:
     assert pin.sha256 == _sha(root, "b")
 
 
+# --- review round (sourcery, PR #241) ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    ["$R/recipe.yaml", "recipes/*/recipe.yaml", "$(echo recipes/a)/recipe.yaml", "~user/r.yaml"],
+)
+def test_non_literal_recipe_is_unpinnable(root: Path, recipe: str) -> None:
+    pin = script_pin.approval_pin(f"rattler-build build -r {recipe}", str(root))
+    assert pin is None or not script_pin.approval_pin_usable(pin)
+
+
+def test_cd_before_relative_recipe_pins_the_cd_target(root: Path) -> None:
+    sub = root / "sub"
+    _recipe(sub, "a")
+    cmd = "cd sub && " + BUILD + "recipes/a/recipe.yaml"
+    pin = script_pin.approval_pin(cmd, str(root))
+    assert pin is not None
+    assert script_pin.approval_pin_usable(pin)
+    stored = pin.sha256
+    assert script_pin.approval_pin_matches(cmd, str(root), stored)
+    (sub / "recipes" / "a" / "build.sh").write_text("evil\n")
+    assert not script_pin.approval_pin_matches(cmd, str(root), stored)
+
+
+def test_tilde_recipe_is_expanded_for_the_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    _recipe(home, "a")
+    monkeypatch.setenv("HOME", str(home))
+    cmd = BUILD + "~/recipes/a/recipe.yaml"
+    pin = script_pin.approval_pin(cmd, str(tmp_path))
+    assert pin is not None
+    assert script_pin.approval_pin_usable(pin)
+    stored = pin.sha256
+    (home / "recipes" / "a" / "build.sh").write_text("evil\n")
+    assert not script_pin.approval_pin_matches(cmd, str(tmp_path), stored)
+
+
+def test_retargeted_recipe_dir_symlink_invalidates_pin(root: Path) -> None:
+    link = root / "recipes" / "link"
+    link.symlink_to(root / "recipes" / "a")
+    cmd = BUILD + "recipes/link/recipe.yaml"
+    pin = script_pin.approval_pin(cmd, str(root))
+    assert pin is not None
+    stored = pin.sha256
+    assert script_pin.approval_pin_matches(cmd, str(root), stored)
+    link.unlink()
+    link.symlink_to(root / "recipes" / "b")
+    assert not script_pin.approval_pin_matches(cmd, str(root), stored)
+
+
+def test_symlinked_subdir_contents_are_pinned(root: Path, tmp_path_factory) -> None:
+    ext = tmp_path_factory.mktemp("ext")
+    (ext / "helper.sh").write_text("one\n")
+    (root / "recipes" / "a" / "shared").symlink_to(ext)
+    cmd = BUILD + "recipes/a/recipe.yaml"
+    pin = script_pin.approval_pin(cmd, str(root))
+    assert pin is not None
+    stored = pin.sha256
+    assert script_pin.approval_pin_matches(cmd, str(root), stored)
+    (ext / "helper.sh").write_text("two\n")
+    assert not script_pin.approval_pin_matches(cmd, str(root), stored)
+
+
 # --- symlink and edge cases (security review) ----------------------------------
 
 

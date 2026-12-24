@@ -4524,6 +4524,9 @@ class _Analyzer:
         """
         if not self.resolve_heads or "build" not in args:
             return
+        if self.base_unknown:
+            self.unpin("rattler-build recipe lookup depends on an unknown cd target")
+            return
         recipes: list[str] = []
         for i, arg in enumerate(args):
             if arg in ("-r", "--recipe") and i + 1 < len(args):
@@ -4532,10 +4535,14 @@ class _Analyzer:
                 recipes.append(arg.partition("=")[2])
         for recipe in recipes:
             if not _literal(recipe):
-                continue
+                # fail closed: a variable/glob/substitution picks the recipe at run time
+                self.unpin("rattler-build recipe path is not a literal")
+                return
             is_file = recipe.endswith((".yaml", ".yml"))
+            # Keep the operand as written (not a realpath): _folder_dirs expands `~`, applies
+            # every cd base and resolves symlinks on each verification, so a retargeted link
+            # or a different cd target changes the pinned file set.
             directory = (posixpath.dirname(recipe) or ".") if is_file else recipe
-            directory = os.path.realpath(os.path.join(self.cwd, directory))
             ref = ScriptRef(
                 directory,
                 tuple(self.bases),
