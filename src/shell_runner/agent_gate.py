@@ -417,7 +417,7 @@ class _Ctx:
     gh_config_dirs: frozenset[str] = frozenset()  # GH_CONFIG_DIR values (env, command text)
     # gh calls parsed + judged, per (argv, target) key: occurrence counts (round 4, H7)
     gh_parsed: Counter[tuple[Any, ...]] = field(default_factory=Counter)
-    # gh calls recovered from text, per (argv, target) key: [argv, dirs, occurrences]
+    # gh calls recovered from text, per (argv, target) key: [argv, dirs, occurrences, session]
     gh_recovered: dict[tuple[Any, ...], list[Any]] = field(default_factory=dict)
     gh_walk_total: int = 0  # recovered occurrences seen, repeats included
     gh_walk_overflow: bool = False  # more distinct recovered calls than are remembered
@@ -2562,8 +2562,11 @@ _GH_INTERPRETER_RE = re.compile(
 )
 _GH_PRINT_CALL_RE = re.compile(
     r"\b(?:print|printf|println|puts|say|echo|warn|console\.(?:log|error|warn|info)"
-    r"|std(?:out|err)\.write)\s*(?:\(\s*)?[rRbBfFuU]{0,2}(['\"])"
+    r"|std(?:out|err)\.write)\s*(?:\(\s*)?([rRbBfFuU]{0,2})(['\"])"
 )
+# a printed literal that may interpolate or run code: `{..}` (Python f-string, Ruby `#{..}`,
+# JS `${..}`, Perl `@{[ .. ]}`), `$var` / `@var` (Perl, PHP), a backtick (round 5, R4)
+_GH_LITERAL_MARKERS = frozenset("{$@`")
 # feeder options that take the next word as their value (xargs; parallel / rush)
 _XARGS_VALUE_OPTS = frozenset(
     {
@@ -2612,13 +2615,18 @@ def _gh_base(word: str) -> str:
 def _ansi_c(text: str, i: int) -> tuple[int, str]:
     """(index of the closing quote, or -1; the decoded text) for the bash ANSI-C quote body
     `$'...'` starting at text[i]: \\xHH, \\NNN, \\uHHHH, \\UHHHHHHHH, \\cX and the standard
-    escapes (round 4, H4). One pass: linear."""
+    escapes. Bash truncates the word at the first NUL (`\\0`, `\\x00`, `\\u0000`, `\\400`,
+    `\\c@` ...): the NUL and the rest of the quoted segment are dropped, the closing quote is
+    still found (round 5, H4). One pass: linear."""
     out: list[str] = []
+    cut: int | None = None  # index in `out` of the first NUL piece
     n = len(text)
     while i < n:
+        if cut is None and out and out[-1] == "\0":
+            cut = len(out) - 1
         c = text[i]
         if c == "'":
-            return i, "".join(out)
+            break
         if c != "\\" or i + 1 >= n:
             out.append(c)
             i += 1
@@ -2645,12 +2653,16 @@ def _ansi_c(text: str, i: int) -> tuple[int, str]:
                 out.append(chr(value) if value <= 0x10FFFF else "�")
             i = max(j, i + 2)
         elif e == "c" and i + 2 < n:
-            out.append(chr(ord(text[i + 2]) & 0x1F))
+            ctl = text[i + 2].upper() if text[i + 2].isascii() else text[i + 2]
+            out.append("\x7f" if ctl == "?" else chr(ord(ctl) & 0x1F))
             i += 3
         else:
             out.append("\\" + e)
             i += 2
-    return -1, "".join(out)
+    if cut is None and out and out[-1] == "\0":
+        cut = len(out) - 1
+    kept = out if cut is None else out[:cut]
+    return (i if i < n else -1), "".join(kept)
 
 
 def _ansi_c_decoded(text: str) -> str:
@@ -2815,7 +2827,8 @@ def _gh_spans(text: str) -> list[_GhSpan]:
                 end_span(complete=False)
                 return spans
             i = j + 1
-        elif c == "#" and not started:
+        elif c == "#" and not started and not text.startswith("{", i + 1):
+            # a comment; `#{` (Ruby interpolation) is kept as code: fail closed (round 5, R4)
             j = text.find("\n", i)
             i = n if j < 0 else j
         elif (c == "$" and text.startswith("(", i + 1)) or (c == "`" and not in_tick):
@@ -3171,8 +3184,12 @@ def _gh_key(argv: list[str]) -> tuple[str, ...]:
 
 def _gh_feeder_index(words: list[str]) -> int | None:
     """The index of a feeder in command position (after assignments and launchers): `xargs`,
-    `parallel`, `rush`, or the -exec / -x flag of `find` / `fd`; None when there is none."""
+    `parallel`, `rush`, or the -exec / -x flag of `find` / `fd`; None when there is none.
+    A launcher option whose value the gate does not know (`sudo -u root`, `timeout -s KILL`,
+    `stdbuf -o L`) hides the command position: the first feeder word after it counts
+    (round 5, H3)."""
     i, n = 0, len(words)
+    launched = False
     while i < n:
         w = words[i]
         base = _gh_base(w)
@@ -3181,11 +3198,16 @@ def _gh_feeder_index(words: list[str]) -> int | None:
         elif base in _GH_ARG_FEEDERS:
             return i
         elif base in _GH_LAUNCHERS:
+            launched = True
             i += 1
             while i < n and (words[i].startswith("-") or words[i][:1].isdigit()):
                 i += 2 if base == "env" and words[i] in _GH_ENV_VALUE_OPTS else 1
         else:
             break
+    if launched and i < n:
+        for k in range(i, n):
+            if _gh_base(words[k]) in _GH_ARG_FEEDERS or words[k] in _GH_EXEC_FLAGS:
+                return k
     if i < n and _gh_base(words[i]) in ("find", "fd", "fdfind"):
         fd = _gh_base(words[i]) != "find"
         for k in range(i + 1, n):
@@ -3194,60 +3216,148 @@ def _gh_feeder_index(words: list[str]) -> int | None:
     return None
 
 
-def _gh_feeder_problem(words: list[str], k: int, ctx: _Ctx) -> str | None:
-    """Why the command the feeder at `k` runs is not statically resolvable (round 4, H3):
-    `parallel` / `rush` with no command (they run their input as commands), a command name
-    with `{}` or an expansion, a shell / eval / launcher that runs input as code (`{}` in
-    its words) or may run gh (the line names gh), or an unknown option that may hide the
-    command while the line names gh. None: a static command (or plain `xargs`: echo)."""
-    feeder = words[k]
-    base = _gh_base(feeder)
+_FEEDER_FLAG_LETTERS = frozenset(f[1] for f in _FEEDER_FLAGS if len(f) == 2)
+
+
+def _feeder_known_flag(w: str, opts: frozenset[str]) -> bool:
+    """`w` (an option of a feeder) is one the gate knows: a flag, a value option with an
+    attached value (`-n1`, `-I{}`, `--max-args=1`) or a cluster of flags (`-0r`)."""
+    if w in _FEEDER_FLAGS or (w.startswith("--") and "=" in w):
+        return True
+    if w.startswith("--"):
+        return False
+    return w[:2] in opts or all(c in _FEEDER_FLAG_LETTERS for c in w[1:])
+
+
+def _feeder_child(words: list[str], k: int) -> tuple[int | None, bool]:
+    """(the index of the command the feeder at `k` runs, None when its input is the command;
+    an option the gate does not know may hide the command)."""
+    base = _gh_base(words[k])
+    if base not in _GH_ARG_FEEDERS:  # `find -exec`, `fd -x`
+        return (k + 1 if k + 1 < len(words) else None), False
+    opts = _XARGS_VALUE_OPTS if base == "xargs" else _PARALLEL_VALUE_OPTS
     unknown_opt = False
-    ci: int | None = None
-    if base in _GH_ARG_FEEDERS:
-        opts = _XARGS_VALUE_OPTS if base == "xargs" else _PARALLEL_VALUE_OPTS
-        i = k + 1
-        while i < len(words):
-            w = words[i]
-            if w.startswith(":::"):
-                break
-            if w == "--":
-                ci = i + 1 if i + 1 < len(words) else None
-                break
-            if w.startswith("-") and w != "-":
-                if w in opts:
-                    i += 2
-                    continue
-                known = (
-                    w in _FEEDER_FLAGS
-                    or (w.startswith("--") and "=" in w)
-                    or (not w.startswith("--") and w[:2] in opts)  # `-n1`, `-I{}`
-                )
-                unknown_opt = unknown_opt or not known
-                i += 1
-                continue
-            ci = i
+    i = k + 1
+    while i < len(words):
+        w = words[i]
+        if w.startswith(":::"):
             break
-        if ci is None and base == "xargs":
-            return None  # xargs with no command runs echo
-    elif k + 1 < len(words):
-        ci = k + 1
-    if ci is None or ci >= len(words):
-        return f"{base} takes its commands from input"
-    cmd = words[ci]
-    if "{" in cmd or _SHELL_DYN_RE.search(cmd) or _GH_SUBST in cmd:
-        return f"the command {base} runs ({cmd!r}) is not statically known"
-    cbase = _gh_base(cmd)
-    if cbase in _SHELLS or cbase in ("eval", "env") or cbase in _GH_LAUNCHERS:
-        if any("{" in w for w in words[ci + 1 :]):
-            return f"{base} runs its input as {cbase} code"
-        if ctx.gh_named:
-            return f"{base} runs {cbase}, which may run gh"
-    if cbase in _GH_ARG_FEEDERS and ctx.gh_named:
-        return f"{base} runs {cbase}, which may run gh"
-    if unknown_opt and ctx.gh_named:
-        return f"an unknown {base} option may hide the command it runs"
+        if w == "--":
+            return (i + 1 if i + 1 < len(words) else None), unknown_opt
+        if w.startswith("-") and w != "-":
+            if w in opts:
+                i += 2
+                continue
+            unknown_opt = unknown_opt or not _feeder_known_flag(w, opts)
+            i += 1
+            continue
+        return i, unknown_opt
+    return None, unknown_opt
+
+
+def _feeder_behind_launcher(words: list[str], ci: int) -> int | None:
+    """The index of a feeder the launcher chain at `ci` runs (`nice -n 5 xargs`), scanning
+    only up to it (so nested feeders cost a linear total); None: the chain ends in a plain
+    command or has no command."""
+    i, n = ci, len(words)
+    while i < n:
+        w = words[i]
+        base = _gh_base(w)
+        if i > ci and base in _GH_ARG_FEEDERS:
+            return i
+        if _ASSIGN_RE.match(w):
+            i += 1
+        elif base in _GH_LAUNCHERS:
+            i += 1
+            while i < n and (words[i].startswith("-") or words[i][:1].isdigit()):
+                i += 2 if base == "env" and words[i] in _GH_ENV_VALUE_OPTS else 1
+        else:
+            return None
     return None
+
+
+def _hides_split_string(words: list[str]) -> bool:
+    """An `env -S` / `--split-string` option among `words` (its text is not split here)."""
+    return any(
+        w.startswith("--split-string") or (w.startswith("-") and w[1:2] != "-" and "S" in w)
+        for w in words
+    )
+
+
+def _gh_feeder_problem(words: list[str], k: int, ctx: _Ctx) -> str | None:
+    """Why the command the feeder at `k` runs is not statically resolvable (round 4, H3;
+    round 5, H3): `parallel` / `rush` with no command (they run their input as commands), a
+    command name with `{}` or an expansion, a shell / eval whose words hold `{}` or an
+    expansion, a launcher (`env`, `nice`, `timeout` ...) with no command of its own (its
+    input is the command) or one that runs a shell, a feeder whose command comes from the
+    outer feeder's input (`xargs xargs`, `parallel xargs`), an unknown option that may hide
+    the command; with a `gh` in the line, any shell / launcher / feeder child. A gh marker is
+    not needed for the others. None: a static command (or plain `xargs`: echo). Iterative
+    over nested feeders: linear."""
+    nested = False
+    for _ in range(len(words)):  # every round moves `k` to the right
+        base = _gh_base(words[k])
+        ci, unknown_opt = _feeder_child(words, k)
+        if unknown_opt:
+            return f"an unknown {base} option may hide the command it runs"
+        if ci is None and base == "xargs" and not nested:
+            return None  # xargs with no command runs echo
+        if ci is None or ci >= len(words):
+            return f"{base} takes its commands from input"
+        cmd = words[ci]
+        if "{" in cmd or _SHELL_DYN_RE.search(cmd) or _GH_SUBST in cmd:
+            return f"the command {base} runs ({cmd!r}) is not statically known"
+        cbase = _gh_base(cmd)
+        if cbase in _GH_ARG_FEEDERS:
+            if ctx.gh_named:
+                return f"{base} runs {cbase}, which may run gh"
+            # find -exec passes no input to the nested feeder (`{}` is judged above)
+            k, nested = ci, base not in ("-exec", "-execdir", "-ok", "-okdir")
+            continue
+        if cbase in _GH_LAUNCHERS:
+            inner = _feeder_behind_launcher(words, ci)
+            if inner is not None:  # `parallel nice xargs`: a feeder behind the launcher
+                if ctx.gh_named:
+                    return f"{base} runs {cbase} {words[inner]}, which may run gh"
+                k, nested = inner, True
+                continue
+        if cbase in _SHELLS or cbase == "eval" or cbase in _GH_LAUNCHERS:
+            return _feeder_wrapper_problem(words, base, ci, ctx)
+        return None
+    return None
+
+
+def _feeder_wrapper_problem(words: list[str], base: str, ci: int, ctx: _Ctx) -> str | None:
+    """`base` runs the shell / eval / launcher at `ci`: why what it runs is unresolved."""
+    cbase = _gh_base(words[ci])
+    rest = words[ci + 1 :]
+    if any("{" in w for w in rest):
+        return f"{base} runs its input as {cbase} code"
+    if cbase in _SHELLS or cbase == "eval":
+        if any(_SHELL_DYN_RE.search(w) or _GH_SUBST in w for w in rest):
+            return f"{base} runs {cbase} with text that is not statically known"
+    else:
+        if _hides_split_string(rest):
+            return f"{base} runs {cbase} with an -S text that is not split here"
+        real = _gh_lead(words[ci:])
+        if real is None:
+            return f"{base} runs {cbase}, whose command comes from input"
+        inner = words[ci + real]
+        if "{" in inner or _SHELL_DYN_RE.search(inner) or _GH_SUBST in inner:
+            return f"the command {cbase} runs ({inner!r}) is not statically known"
+        ibase = _gh_base(inner)
+        if ibase in _SHELLS or ibase == "eval" or ibase in _GH_ARG_FEEDERS:
+            return f"{base} runs {cbase} {ibase}, which may run any command"
+    if ctx.gh_named:
+        return f"{base} runs {cbase}, which may run gh"
+    return None
+
+
+def _hit_feeder_problem(words: list[str], ctx: _Ctx, where: str) -> None:
+    k = _gh_feeder_index(words)
+    problem = _gh_feeder_problem(words, k, ctx) if k is not None else None
+    if problem:
+        ctx.hit(CATEGORY_GH_ALIAS, f"{problem}{where}, {_GH_GATED}{_ALIAS_HINT}")
 
 
 def _note_gh_calls(
@@ -3258,12 +3368,14 @@ def _note_gh_calls(
     recovered: bool,
     targets: list[frozenset[str] | None],
     dirs: list[str] | None,
+    session: dict[str, str],
 ) -> None:
     """Remember each gh call (prefix assignments + the argv from gh on) keyed on (argv,
     target): a parsed one was judged by the full policy with its real directory; each
     recovered occurrence (heredoc, stdin, quoted code, the text walk) beyond the parsed ones
-    with the same key is judged by it at the end (_judge_recovered) in its own context, so a
-    parsed call cannot vouch for a recovered one aimed elsewhere (round 4, H7)."""
+    with the same key is judged by it at the end (_judge_recovered) in its own context (its
+    directories and the shell variables known there, GH_REPO included), so a parsed call
+    cannot vouch for a recovered one aimed elsewhere (round 4, H7; round 5, H7)."""
     prefix = [w for w in words[:lead] if _ASSIGN_RE.match(w)]
     for gi, target in zip(gis, targets, strict=True):
         argv = [*prefix, *words[gi:]]
@@ -3276,7 +3388,7 @@ def _note_gh_calls(
         if entry is not None:
             entry[2] += 1
         elif len(ctx.gh_recovered) < _GH_MAX_WALKED:
-            ctx.gh_recovered[key] = [argv, dirs, 1]
+            ctx.gh_recovered[key] = [argv, dirs, 1, dict(session)]
         else:
             ctx.gh_walk_overflow = True
 
@@ -3303,6 +3415,8 @@ def _judge_gh_span(
     session = session or {}
     same = raw is None or raw is words
     raw = words if raw is None else raw
+    if _runs_in_match_dir(raw):
+        dirs = None  # `find -execdir`: the child's directory is not known (round 5, R1)
     split, unsplit = _gh_env_split(raw)
     lead = _gh_lead(raw if unsplit is not None else split)
     prefix = {
@@ -3313,27 +3427,39 @@ def _judge_gh_span(
     rest = (raw if unsplit is not None else split)[(lead or 0) + 1 :]
     span_target = _gh_target(rest, prefix, dirs, session, ctx)
     gated = _gh_gated(ctx, span_target)
-    if unsplit is not None and _gh_named_in(unsplit):
+    if unsplit is not None:
+        named = _gh_named_in(unsplit)
         # an alias READ (`gh alias list`) is never an alias write (round 4, R2)
-        if "alias" in unsplit and _GH_ALIAS_WRITE_TEXT_RE.search(unsplit):
+        if named and "alias" in unsplit and _GH_ALIAS_WRITE_TEXT_RE.search(unsplit):
             _hit_alias_write("(in env -S text that is not static)", where, ctx)
-        if gated:
+        if gated and named:
             ctx.hit(
                 CATEGORY_GH_ALIAS,
                 f"env -S text {unsplit!r}{where} is not statically known and names gh, "
                 f"{_GH_GATED}{_ALIAS_HINT}",
             )
+        elif gated and not ctx.gh_guessing and (code or ctx.gh_named):
+            # dynamic dispatch like `eval` / `sh -c` with expansions: no gh marker needed
+            # (round 5, H5)
+            ctx.hit(
+                CATEGORY_GH_ALIAS,
+                f"env -S text {unsplit!r}{where} is not statically known, {_GH_GATED}{_ALIAS_HINT}",
+            )
     elif split is not raw:
         raw = split
         words = raw if same else [_clean(w) for w in raw]
     if lead is None:
+        if gated:  # only launchers (`xargs env`): the command comes from input (round 5, H3)
+            _hit_feeder_problem(words, ctx, where)
         return
     if gated and not ctx.gh_guessing and (code or ctx.gh_named):
         why = _gh_dispatch(raw, lead)
         if why:
-            named = " and the command line names gh" if ctx.gh_named else ""
-            ctx.hit(CATEGORY_GH_ALIAS, f"{why}{where}{named}, {_GH_GATED}{_ALIAS_HINT}")
+            names_gh = " and the command line names gh" if ctx.gh_named else ""
+            ctx.hit(CATEGORY_GH_ALIAS, f"{why}{where}{names_gh}, {_GH_GATED}{_ALIAS_HINT}")
     if _gh_never_runs(words, lead):
+        if gated:  # `xargs --frob ls`: an unknown option may hide the command (round 5, H3)
+            _hit_feeder_problem(words, ctx, where)
         return
     if _gh_base(words[lead]) == "gh":
         calls = [lead]
@@ -3361,12 +3487,9 @@ def _judge_gh_span(
                 )
         _judge_gh_args(words[gi + 1 :], ctx, where, target)
     if gated:
-        k = _gh_feeder_index(words)
-        problem = _gh_feeder_problem(words, k, ctx) if k is not None else None
-        if problem:
-            ctx.hit(CATEGORY_GH_ALIAS, f"{problem}{where}, {_GH_GATED}{_ALIAS_HINT}")
+        _hit_feeder_problem(words, ctx, where)
     if calls:
-        _note_gh_calls(words, lead, calls, ctx, recovered, targets, dirs)
+        _note_gh_calls(words, lead, calls, ctx, recovered, targets, dirs, session)
 
 
 # a digit run right before `<` / `>`, not after a word character, `$`, `-`, a backslash or a
@@ -3435,21 +3558,32 @@ def _judge_recovered(ctx: _Ctx) -> None:
     occurrence beyond the parsed calls with the same (argv, target) key, in its own context
     (its directory is UNKNOWN unless the request never changes directory; round 4, H7).
     Every such occurrence counts toward the cap, repeats included."""
-    pending: list[tuple[list[str], list[str] | None]] = []
+    pending: list[tuple[list[str], list[str] | None, dict[str, str]]] = []
     total = 0
-    for key, (argv, dirs, count) in ctx.gh_recovered.items():
+    for key, (argv, dirs, count, session) in ctx.gh_recovered.items():
         extra = count - ctx.gh_parsed.get(key, 0)
         if extra > 0:
             total += extra
-            pending.append((argv, dirs))
+            pending.append((argv, dirs, session))
     if (total > _GH_MAX_RECOVERED or ctx.gh_walk_overflow) and ctx.merge_gated:
         ctx.hit(CATEGORY_GH_ALIAS, f"too many gh calls in text to judge, {_GH_GATED}")
     roots = [ctx.cwd]
-    for argv, dirs in pending[:_GH_MAX_RECOVERED]:
+    for argv, dirs, session in pending[:_GH_MAX_RECOVERED]:
         _check_gh(argv, ctx)
-        _check_gh_merge(argv, dirs, {}, ctx)
-        _check_gh_approve(argv, dirs, {}, ctx)
+        # the variables known where the call was recovered (GH_REPO) and, as before, none:
+        # a refusal under either context stands (round 5, H7)
+        for known in ({}, session) if session else ({},):
+            _check_gh_merge(argv, dirs, known, ctx)
+            _check_gh_approve(argv, dirs, known, ctx)
         _check_api(argv, roots, ctx)
+
+
+def _runs_in_match_dir(words: list[str]) -> bool:
+    """`find -execdir` / `-okdir`: the child runs in the directory of each match, which is not
+    known statically (round 5, R1)."""
+    return any(_gh_base(w) == "find" for w in words) and any(
+        w in ("-execdir", "-okdir") for w in words
+    )
 
 
 def _walk_dirs(ctx: _Ctx) -> list[str] | None:
@@ -3536,25 +3670,41 @@ def _check_gh_config_write(cp: CommandPaths, ctx: _Ctx) -> None:
             return
 
 
+def _gh_literal_inert(prefix: str, quote: str, body: str) -> bool:
+    """The printed literal is syntax-verified inert (round 5, R4): no backtick, and either a
+    plain single-quoted literal (never interpolated, not an f-string) or a double-quoted /
+    f-string literal with no interpolation or expression marker (`{ $ @`)."""
+    if "`" in body:
+        return False
+    if quote == "'" and "f" not in prefix.lower():
+        return True
+    return not any(c in _GH_LITERAL_MARKERS for c in body)
+
+
 def _gh_strip_printed(text: str) -> str:
     """`text` (code of a non-shell interpreter) without the string literals it only prints
     (`print("gh alias set")`, `puts 'gh ap'`, `console.log("...")`): data, not code (round
-    4, R4). Any other literal (`os.system('gh ...')`, a variable later run) stays. Linear:
-    each literal is scanned once."""
+    4, R4). A literal that may interpolate (an f-string `{..}`, Ruby `#{..}`, Perl / PHP
+    `$x` / `@{[..]}`, a backtick) stays shell-relevant text, and so does any other literal
+    (`os.system('gh ...')`, a variable later run; round 5, R4). Linear: each literal is
+    scanned once."""
     out: list[str] = []
     pos = 0
     while True:
         m = _GH_PRINT_CALL_RE.search(text, pos)
         if m is None:
             break
-        quote = m.group(1)
+        quote = m.group(2)
         j = m.end()
         while j < len(text) and text[j] != quote:
             j += 2 if text[j] == "\\" else 1
         if j >= len(text):
             break  # unterminated: keep the rest as it is
-        out.append(text[pos : m.start(1)])
-        out.append(quote * 2)
+        out.append(text[pos : m.start(2)])
+        if _gh_literal_inert(m.group(1), quote, text[m.end() : j]):
+            out.append(quote * 2)
+        else:
+            out.append(text[m.start(2) : j + 1])
         pos = j + 1
     out.append(text[pos:])
     return "".join(out)
@@ -3584,11 +3734,19 @@ def _check_gh_calls(
     if verb == "gh" or (verb == "git" and "foreach" not in words):
         return
     interpreter = bool(_GH_INTERPRETER_RE.match(verb))
-    where_dirs = None if verb in _GH_REMOTE_VERBS else _walk_dirs(ctx)
+    unknown_dir = verb in _GH_REMOTE_VERBS or dirs is None
+    where_dirs = None if unknown_dir else _walk_dirs(ctx)
     for w in raw_words[lead + 1 :]:
         if any(c in _GH_CODE_CHARS for c in w):
             text = _gh_strip_printed(w) if interpreter else w
-            _judge_gh_text(text, ctx, f" (in an argument of {verb})", deep=True, dirs=where_dirs)
+            _judge_gh_text(
+                text,
+                ctx,
+                f" (in an argument of {verb})",
+                deep=True,
+                dirs=where_dirs,
+                session=session,
+            )
 
 
 # --- walk -------------------------------------------------------------------
@@ -3836,19 +3994,21 @@ def _scan_command(
             _check_write(cp, raw_words, roots, dirs is None, ctx)  # known variables substituted
         _note_config_write(cp, ctx)
         _check_git(words, dirs, session, ctx)
+        # `find -execdir CMD`: CMD runs in the directory of each match (UNKNOWN; round 5, R1)
+        run_dirs = None if _runs_in_match_dir(gh_raw) else dirs
         _check_gh(words, ctx)
-        _check_gh_merge(words, dirs, session, ctx)
-        _check_gh_approve(words, dirs, session, ctx)
-        _check_gh_calls(cp, gh_raw, [_clean(w) for w in gh_raw], ctx, dirs, session)
+        _check_gh_merge(words, run_dirs, session, ctx)
+        _check_gh_approve(words, run_dirs, session, ctx)
+        _check_gh_calls(cp, gh_raw, [_clean(w) for w in gh_raw], ctx, run_dirs, session)
         _check_api(words, roots, ctx)
         child_env = {**session, **_prefix_env(raw_words)}
         code, guessed = _nested_texts(cp, raw_words, ctx)
         for text in code:
-            _scan_command(text, dirs, ctx, depth + 1, child_env)
+            _scan_command(text, run_dirs, ctx, depth + 1, child_env)
         ctx.gh_guessing += 1  # not known to be code: no dynamic-dispatch verdict from it
         try:
             for text in guessed:
-                _scan_command(text, dirs, ctx, depth + 1, child_env)
+                _scan_command(text, run_dirs, ctx, depth + 1, child_env)
         finally:
             ctx.gh_guessing -= 1
         _track_env(cp, raw_words, session)
