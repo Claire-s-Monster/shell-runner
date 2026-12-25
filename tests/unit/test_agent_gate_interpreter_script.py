@@ -148,6 +148,14 @@ def test_untrusted_interpreter_words_are_denied(repo: Path, command: str) -> Non
         ". /tmp/x; python3 hooks/x.py",
         "eval 'python3() { tee; }'; python3 hooks/x.py",
         "echo ok; PATH=/tmp:$PATH true; python3 hooks/x.py",
+        "read PATH; python3 hooks/x.py",
+        "printf -v PATH %s /tmp; python3 hooks/x.py",
+        "unset PATH; python3 hooks/x.py",
+        "echo ${PATH:=/tmp}; python3 hooks/x.py",
+        "LUA_INIT=@/tmp/x lua hooks/x.lua",
+        "PHPRC=/tmp php hooks/x.php",
+        "NODE_V8_COVERAGE=/tmp node hooks/x.js",
+        "PYTHONPYCACHEPREFIX=/tmp python3 hooks/x.py",
     ],
 )
 def test_poisoned_command_disables_exemption(repo: Path, command: str) -> None:

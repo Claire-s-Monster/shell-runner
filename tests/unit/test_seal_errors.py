@@ -5,6 +5,7 @@ tampered or unavailable: the rule is kept). Issues #158 / #160."""
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import os
 from pathlib import Path
@@ -177,6 +178,7 @@ def test_an_entry_rewritten_between_the_check_and_the_copy_is_tampered(
         entry.write_text("echo rewritten\n")
 
     monkeypatch.setattr(executor, "prepare_store_entry", verified_then_rewritten)
+    gc.collect()  # fds leaked by earlier tests must not be reclaimed inside the window
     fds_before = _open_fds()
     with pytest.raises(executor.SealTamperedError):
         executor._prepare_spawn("bash ./x.sh", plan)
@@ -243,6 +245,7 @@ def test_a_sealing_failure_is_unavailable_and_closes_the_memfd(
 
     monkeypatch.setattr(executor, "_memfd_create", recording_create)
     monkeypatch.setattr(executor.fcntl, "fcntl", failing_fcntl)
+    gc.collect()  # fds leaked by earlier tests must not be reclaimed inside the window
     fds_before = _open_fds()
     with pytest.raises(executor.SealUnavailableError):
         executor._prepare_spawn("bash ./x.sh", plan)
@@ -260,6 +263,7 @@ def test_the_inline_run_closes_the_memfd_when_the_spawn_fails(
         raise OSError(errno.EAGAIN, "fork failed")
 
     monkeypatch.setattr(executor.subprocess, "Popen", failing_popen)
+    gc.collect()  # fds leaked by earlier tests must not be reclaimed inside the window
     fds_before = _open_fds()
     result = executor.execute(
         command="bash ./x.sh", cwd=str(tmp_path), seal=plan, pin_guard=lambda: True

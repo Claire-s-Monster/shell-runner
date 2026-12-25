@@ -1089,7 +1089,24 @@ _INJECTION_NAMES = [
     *("PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONINSPECT", "PYTHONUSERBASE"),
     *("PYTHONSAFEPATH", "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "RUBYOPT", "RUBYLIB"),
     *("NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"),
+    *("PYTHONPYCACHEPREFIX", "NODE_V8_COVERAGE", "PHPRC", "PHP_INI_SCAN_DIR", "LUA_INIT"),
+    *("LUA_INIT_5_[0-9]", "LUA_PATH", "LUA_CPATH"),
 ]
+# variables that make an interpreter run code at startup; one present in the request env
+# poisons the exemption (PATH-like search variables are not checked there: always set)
+_ENV_INJECTION_NAMES = frozenset(
+    {
+        *("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND"),
+        *("PYTHONSTARTUP", "PYTHONHOME", "PYTHONINSPECT", "PERL5OPT", "PERL5DB", "RUBYOPT"),
+        *("NODE_OPTIONS", "LD_PRELOAD", "LD_AUDIT", "PHPRC", "PHP_INI_SCAN_DIR", "LUA_INIT"),
+    }
+)
+# indirect assignment: `read PATH`, `printf -v PATH`, `mapfile PATH`, `unset PATH`, `${PATH:=x}`
+_INDIRECT_ASSIGN_RE = re.compile(
+    r"(?<![\w$./-])(?:read|printf|mapfile|readarray|getopts|unset)(?![\w./-])[^;|&\n]*"
+    r"(?<![\w$])(?:" + "|".join(_INJECTION_NAMES) + r")(?!\w)"
+    r"|\$\{(?:" + "|".join(_INJECTION_NAMES) + r")(?::?[=])"
+)
 # any assignment (prefix, export, declare, env VAR=, nested in quotes) of an injection name, or
 # of a name built by expansion (`$N=x`)
 _INJECTION_ASSIGN_RE = re.compile(
@@ -1116,10 +1133,15 @@ def _env_resets(words: list[str]) -> bool:
     return False
 
 
-def _exemption_poisoned(command: str) -> str | None:
+def _exemption_poisoned(command: str, env: dict[str, str] | None = None) -> str | None:
     """Why the script-operand exemption must be off for the whole command: something in it
-    can rebind command lookup or inject code into an interpreter (functions, aliases, PATH or
-    loader / interpreter variables). Unparseable text counts as poisoned."""
+    (or in the request env) can rebind command lookup or inject code into an interpreter
+    (functions, aliases, PATH or loader / interpreter variables). Unparseable text counts as
+    poisoned."""
+    if env:
+        for name in sorted(_ENV_INJECTION_NAMES.intersection(env)):
+            if env[name]:
+                return f"the environment sets {name}"
     tokens = _tokenize(command)
     if tokens is None:
         return "the command could not be parsed"
@@ -1129,6 +1151,8 @@ def _exemption_poisoned(command: str) -> str | None:
         return "it can rebind command lookup (alias, hash, source, eval, ...)"
     if _INJECTION_ASSIGN_RE.search(command):
         return "it assigns PATH or an interpreter / loader variable"
+    if _INDIRECT_ASSIGN_RE.search(command):
+        return "it can assign PATH or an interpreter / loader variable indirectly"
     for words, _ in _split(tokens):
         if _env_resets(words):
             return "it resets the environment (env -i / -u)"
@@ -4364,6 +4388,9 @@ def _scan_command(
     if depth > _MAX_DEPTH:
         _raw_scan(command, ctx, "is nested too deeply to analyse")
         return
+    if depth and ctx.deny_globs and not ctx.exemption_poisoned:
+        # nested / expanded code is judged on its own text too; poison stays sticky
+        ctx.exemption_poisoned = _exemption_poisoned(command)
     tokens = _tokenize(command)
     cps = analyze(command, cwd=ctx.cwd)
     simple = _split(tokens) if tokens is not None else []
@@ -4520,7 +4547,7 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> tuple[GateVerdict 
     except GateStateError as exc:
         ctx.gate_error = str(exc)
     if ctx.deny_globs:
-        ctx.exemption_poisoned = _exemption_poisoned(command)
+        ctx.exemption_poisoned = _exemption_poisoned(command, env)
     _scan_command(command, [ctx.cwd], ctx, 0)
     _judge_recovered(ctx)
     for category in _VERDICT_ORDER:

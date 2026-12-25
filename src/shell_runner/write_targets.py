@@ -33,7 +33,6 @@ class CommandPaths:
     """Raw (unresolved) path strings for one simple command."""
 
     verb: str = ""
-    verb_word: str = ""  # the command word as written (before basename reduction)
     writes: list[str] = field(default_factory=list)
     redirects: list[str] = field(default_factory=list)  # output redirect targets only
     options: list[str] = field(default_factory=list)  # option words (before `--`)
@@ -46,6 +45,8 @@ class CommandPaths:
     # relative paths may resolve against: earlier cd/pushd targets and git -C.
     bases: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # appended last so positional construction with the older field order keeps its meaning
+    verb_word: str = ""  # the command word as written (before basename reduction)
 
 
 def _tokenize(command: str) -> list[str] | None:
