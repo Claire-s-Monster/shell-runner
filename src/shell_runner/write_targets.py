@@ -33,6 +33,7 @@ class CommandPaths:
     """Raw (unresolved) path strings for one simple command."""
 
     verb: str = ""
+    verb_word: str = ""  # the command word as written (before basename reduction)
     writes: list[str] = field(default_factory=list)
     redirects: list[str] = field(default_factory=list)  # output redirect targets only
     options: list[str] = field(default_factory=list)  # option words (before `--`)
@@ -403,6 +404,7 @@ def analyze(command: str, *, cwd: str | None = None) -> list[CommandPaths]:
             verb = words[0].rsplit("/", 1)[-1]
             args = words[1:]
             cp.verb = verb
+            cp.verb_word = words[0]
             cp.words = list(args)
             if verb in ("cd", "pushd"):
                 cd_bases = _track_cd(verb, args, cd_bases, cp, cwd)
