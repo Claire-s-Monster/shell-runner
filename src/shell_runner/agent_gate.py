@@ -81,6 +81,7 @@ from .write_targets import (
     _is_punct,
     _positional,
     _split,
+    _strip_prefix,
     _target_dir,
     _tokenize,
     analyze,
@@ -430,6 +431,7 @@ class _Ctx:
     gh_walk_total: int = 0  # recovered occurrences seen, repeats included
     gh_walk_overflow: bool = False  # more distinct recovered calls than are remembered
     cwd_stable: bool = True  # the request never changes directory (_CWD_CHANGE_RE)
+    exemption_poisoned: str | None = None  # why interpreter scripts are not exempt (#242)
 
     @property
     def commit_gated(self) -> bool:
@@ -977,6 +979,194 @@ def _note_flagged(
                         return
 
 
+@dataclass(frozen=True)
+class _InterpreterOpts:
+    """The options an interpreter accepts before its script operand. Anything not listed
+    (-c, -e, -m, -r, -i, -p, -n, ... and every unknown option) means no script is identified."""
+
+    zero: frozenset[str]  # single-letter flags without a value (may be bundled)
+    value: frozenset[str]  # single-letter options taking a value (attached or next word)
+    long_zero: frozenset[str] = frozenset()
+    long_value: frozenset[str] = frozenset()
+
+
+def _opts(
+    zero: str, value: str = "", long_zero: str = "", long_value: str = ""
+) -> _InterpreterOpts:
+    return _InterpreterOpts(
+        frozenset(zero),
+        frozenset(value),
+        frozenset(long_zero.split()),
+        frozenset(long_value.split()),
+    )
+
+
+_PYTHON_OPTS = _opts("BdEIOPqRsSuvxb", "WX")
+_SHELL_OPTS = _opts(
+    "euxvfBCnhl", "oO", "--norc --noprofile --posix --login --noediting", "--rcfile --init-file"
+)
+_INTERPRETER_OPTS: dict[str, _InterpreterOpts] = {
+    "node": _opts(
+        "",
+        "r",
+        "--no-warnings --trace-warnings --enable-source-maps --use-strict",
+        "--require --import --loader",
+    ),
+    "perl": _opts("wWXTt", "I"),
+    "ruby": _opts("wWdv0123", "Ir"),
+    "php": _opts("nqC", "dc"),
+    "lua": _opts("EW"),
+    **dict.fromkeys(("bash", "sh", "zsh", "dash"), _SHELL_OPTS),
+}
+_PYTHON_VERB_RE = re.compile(r"python(?:3(?:\.\d+)?)?$")
+
+
+def _option_step(opts: _InterpreterOpts, word: str) -> int | None:
+    """Words consumed by the option `word` (1, or 2 when its value is the next word); None
+    when it is not a known option."""
+    if word.startswith("--"):
+        name = word.split("=", 1)[0]
+        if word in opts.long_zero:
+            return 1
+        if name in opts.long_value:
+            return 1 if "=" in word else 2
+        return None
+    for j, letter in enumerate(word[1:], start=1):
+        if letter in opts.value:
+            return 1 if j + 1 < len(word) else 2
+        if letter not in opts.zero:
+            return None
+    return 1
+
+
+_SCRIPT_TRUSTED_DIRS = frozenset({"/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin"})
+_BARE_WORD_RE = re.compile(r"[A-Za-z0-9_.+-]+")
+
+
+def _trusted_interpreter_word(word: str) -> bool:
+    """The command word as written names a PATH-resolved bare interpreter or one literally in
+    a system bin dir. Symlinks are not followed; relative, `..`, expansion and other-dir
+    forms are not trusted (a basename alone proves nothing: `/tmp/python3` may be tee)."""
+    if "/" not in word:
+        return _BARE_WORD_RE.fullmatch(word) is not None
+    if not word.startswith("/") or ".." in word.split("/"):
+        return False
+    directory, _, name = word.rpartition("/")
+    directory = re.sub(r"/{2,}", "/", directory).rstrip("/") or "/"
+    return (
+        bool(name)
+        and _BARE_WORD_RE.fullmatch(name) is not None
+        and (directory in _SCRIPT_TRUSTED_DIRS)
+    )
+
+
+def _script_operand_index(verb: str, words: list[str], verb_word: str = "") -> int | None:
+    """Index in `words` of the script an interpreter runs (its first non-option operand), or
+    None when `verb` is no known interpreter, `verb_word` (the command word as written) is
+    not a trusted interpreter path, the script comes from stdin / -c / -e / -m, or an option
+    is unknown (fail closed: nothing is exempted)."""
+    if not _trusted_interpreter_word(verb_word):
+        return None
+    opts = _PYTHON_OPTS if _PYTHON_VERB_RE.match(verb) else _INTERPRETER_OPTS.get(verb)
+    if opts is None:
+        return None
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "-":
+            return None
+        if not word.startswith("-"):
+            return i
+        step = _option_step(opts, word)
+        if step is None:
+            return None
+        i += step
+    return None
+
+
+_INJECTION_NAMES = [
+    *("PATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "IFS"),
+    *("PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONINSPECT", "PYTHONUSERBASE"),
+    *("PYTHONSAFEPATH", "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "RUBYOPT", "RUBYLIB"),
+    *("NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"),
+    *("PYTHONPYCACHEPREFIX", "NODE_V8_COVERAGE", "PHPRC", "PHP_INI_SCAN_DIR", "LUA_INIT"),
+    *("LUA_INIT_5_[0-9]", "LUA_PATH", "LUA_CPATH"),
+]
+# variables that make an interpreter run code at startup; one present in the request env
+# poisons the exemption (PATH-like search variables are not checked there: always set)
+_ENV_INJECTION_NAMES = frozenset(
+    {
+        *("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND"),
+        *("PYTHONSTARTUP", "PYTHONHOME", "PYTHONINSPECT", "PERL5OPT", "PERL5DB", "RUBYOPT"),
+        *("NODE_OPTIONS", "LD_PRELOAD", "LD_AUDIT", "PHPRC", "PHP_INI_SCAN_DIR", "LUA_INIT"),
+    }
+)
+# indirect assignment: `read PATH`, `printf -v PATH`, `mapfile PATH`, `unset PATH`, `${PATH:=x}`
+_INDIRECT_ASSIGN_RE = re.compile(
+    r"(?<![\w$./-])(?:read|printf|mapfile|readarray|getopts|unset)(?![\w./-])[^;|&\n]*"
+    r"(?<![\w$])(?:" + "|".join(_INJECTION_NAMES) + r")(?!\w)"
+    r"|\$\{(?:" + "|".join(_INJECTION_NAMES) + r")(?::?[=])"
+)
+# any assignment (prefix, export, declare, env VAR=, nested in quotes) of an injection name, or
+# of a name built by expansion (`$N=x`)
+_INJECTION_ASSIGN_RE = re.compile(
+    r"(?<![\w$])(?:" + "|".join(_INJECTION_NAMES) + r"|BASH_FUNC_\w*)\+?=|[$`][^\s=;|&]*="
+)
+_FUNC_DEF_RE = re.compile(r"[\w.:@+-]+\s*\(\s*\)|(?<![\w./-])function\s")
+_REBIND_RE = re.compile(
+    r"(?<![\w./$-])(?:alias|unalias|hash|enable|builtin|source|eval)(?![\w./-])"
+)
+_REBIND_VERBS = frozenset({".", "set"})
+_DECLARE_VERBS = frozenset({"declare", "typeset", "local", "readonly"})
+
+
+def _env_resets(words: list[str]) -> bool:
+    """`env -i` / `env -u` / `env --unset` (before the command it runs)."""
+    for k, word in enumerate(words):
+        if word.rsplit("/", 1)[-1] != "env":
+            continue
+        for opt in words[k + 1 :]:
+            if not opt.startswith("-") and "=" not in opt:
+                break
+            if re.match(r"-[A-Za-z]*[iu]|--(?:ignore-environment|unset)", opt):
+                return True
+    return False
+
+
+def _exemption_poisoned(command: str, env: dict[str, str] | None = None) -> str | None:
+    """Why the script-operand exemption must be off for the whole command: something in it
+    (or in the request env) can rebind command lookup or inject code into an interpreter
+    (functions, aliases, PATH or loader / interpreter variables). Unparseable text counts as
+    poisoned."""
+    if env:
+        for name in sorted(_ENV_INJECTION_NAMES.intersection(env)):
+            if env[name]:
+                return f"the environment sets {name}"
+    tokens = _tokenize(command)
+    if tokens is None:
+        return "the command could not be parsed"
+    if _FUNC_DEF_RE.search(command):
+        return "it defines a shell function"
+    if _REBIND_RE.search(command):
+        return "it can rebind command lookup (alias, hash, source, eval, ...)"
+    if _INJECTION_ASSIGN_RE.search(command):
+        return "it assigns PATH or an interpreter / loader variable"
+    if _INDIRECT_ASSIGN_RE.search(command):
+        return "it can assign PATH or an interpreter / loader variable indirectly"
+    for words, _ in _split(tokens):
+        if _env_resets(words):
+            return "it resets the environment (env -i / -u)"
+        stripped = _strip_prefix(words)
+        verb = stripped[0].rsplit("/", 1)[-1] if stripped else ""
+        if verb in _REBIND_VERBS:
+            return f"it runs `{verb}`"
+        if verb in _DECLARE_VERBS and any(
+            w.startswith("-") and not w.startswith("--") and "f" in w for w in stripped[1:]
+        ):
+            return f"it runs `{verb} -f`"
+    return None
+
+
 def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> None:
     """A write target in a deny repo's protected path or .git dir (an unknown repo too), or a
     non-read-only verb naming such a path (python -c, editors, rsync, patch, ...). Write
@@ -1001,7 +1191,12 @@ def _check_protected_write(cp: CommandPaths, roots: list[str], ctx: _Ctx) -> Non
         return
     if cp.verb in _READ_ONLY_VERBS or cp.verb == "git":  # git: PR3 verbs and analyze() targets
         return
-    for word in cp.words:
+    script_at = (
+        None if ctx.exemption_poisoned else _script_operand_index(cp.verb, cp.words, cp.verb_word)
+    )
+    for index, word in enumerate(cp.words):
+        if index == script_at:  # running a script is not a write to it
+            continue
         for candidate in _word_paths(word):
             why = _protected_target(
                 candidate, roots, ctx, probe=False, strict=cp.verb in _EDITOR_VERBS
@@ -4193,6 +4388,9 @@ def _scan_command(
     if depth > _MAX_DEPTH:
         _raw_scan(command, ctx, "is nested too deeply to analyse")
         return
+    if depth and ctx.deny_globs and not ctx.exemption_poisoned:
+        # nested / expanded code is judged on its own text too; poison stays sticky
+        ctx.exemption_poisoned = _exemption_poisoned(command)
     tokens = _tokenize(command)
     cps = analyze(command, cwd=ctx.cwd)
     simple = _split(tokens) if tokens is not None else []
@@ -4348,6 +4546,8 @@ def _evaluate(command: str, cwd: str, env: dict[str, str]) -> tuple[GateVerdict 
         ctx.gated = gated_repos()
     except GateStateError as exc:
         ctx.gate_error = str(exc)
+    if ctx.deny_globs:
+        ctx.exemption_poisoned = _exemption_poisoned(command, env)
     _scan_command(command, [ctx.cwd], ctx, 0)
     _judge_recovered(ctx)
     for category in _VERDICT_ORDER:

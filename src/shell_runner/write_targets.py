@@ -45,6 +45,8 @@ class CommandPaths:
     # relative paths may resolve against: earlier cd/pushd targets and git -C.
     bases: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # appended last so positional construction with the older field order keeps its meaning
+    verb_word: str = ""  # the command word as written (before basename reduction)
 
 
 def _tokenize(command: str) -> list[str] | None:
@@ -403,6 +405,7 @@ def analyze(command: str, *, cwd: str | None = None) -> list[CommandPaths]:
             verb = words[0].rsplit("/", 1)[-1]
             args = words[1:]
             cp.verb = verb
+            cp.verb_word = words[0]
             cp.words = list(args)
             if verb in ("cd", "pushd"):
                 cd_bases = _track_cd(verb, args, cd_bases, cp, cwd)
