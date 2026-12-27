@@ -295,6 +295,17 @@ def test_quoted_cred_path_reuse_blocked() -> None:
         assert reuse_block_reason(template) is not None
 
 
+def test_quoted_sensitive_prefix_with_variable_tail() -> None:
+    r = normalize('cat "$HOME/.ssh/$key"', CWD, env=ENV)
+    assert r.template == "cat <cred_path>"
+
+
+def test_quoted_traversal_warning() -> None:
+    r = normalize("cat '../../etc/passwd'", CWD, env=ENV)
+    assert "<arg>" not in r.template
+    assert "path_traversal_resolved" in r.parse_warnings
+
+
 def test_variant_cfg_only_for_rattler_build() -> None:
     template = normalize("conda-build recipe -m .ci_support/a.yaml", CWD, env=ENV).template
     assert "<variant_cfg>" not in template

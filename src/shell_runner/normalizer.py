@@ -559,13 +559,25 @@ def _classify_quoted_path(inner: str, cwd: str, env: dict[str, str], state: _Nor
         path = "$HOME/" + path[len("${HOME}/") :]
     if any(c.isspace() or c in _QUOTED_PATH_FORBIDDEN for c in path):
         return "<arg>"
-    if "$" in path.removeprefix("$HOME"):
-        return "<arg>"
+    rest = path.removeprefix("$HOME")
+    if "$" in rest:
+        # The tail is unknown, but a sensitive fixed prefix (e.g. "$HOME/.ssh/$key")
+        # still pins the placeholder; anything else stays <arg>.
+        prefix = path[: len(path) - len(rest) + rest.index("$")]
+        fixed = classify_path(prefix, cwd, env)
+        if fixed not in ("<cred_path>", "<etc_path>", "<system_path>"):
+            return "<arg>"
+        if "../" in path or path.startswith(".."):
+            state.warn("path_traversal_resolved")
+        state.record(fixed, inner)
+        return fixed
     placeholder = classify_path(path, cwd, env)
     if path.startswith("$HOME/") and placeholder in ("<home_path>", "<abs_path>"):
         placeholder = "<var_path>"
     if placeholder not in _QUOTED_PATH_UPGRADES:
         return "<arg>"
+    if "../" in path or path.startswith(".."):
+        state.warn("path_traversal_resolved")
     state.record(placeholder, inner)
     return placeholder
 
@@ -583,8 +595,9 @@ def _classify_token(
     if tok.startswith("<") and tok.endswith(">"):
         return tok
 
-    # 2. Quoted string → <arg>, but quoted URLs are still classified as URLs.
-    # A quoted URL ('https://...') should produce <safe_url>/<unsafe_url>.
+    # 2. Quoted string → <arg>, except: quoted URLs ('https://...') are classified as
+    # <safe_url>/<unsafe_url>, and quoted path-shaped tokens that resolve to a credential,
+    # /etc, system or $HOME-variable path keep that placeholder (see _classify_quoted_path).
     if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
         inner = tok[1:-1]
         if _has_url_scheme(inner):
