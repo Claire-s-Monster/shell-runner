@@ -279,6 +279,13 @@ def test_codex_reason_placeholder(codex_bin, tmp_path):
         'othertool --mark-failed "quota: x"',
     ):
         assert "<codex_reason>" not in normalize(cmd, cwd).template, cmd
+    # An invalid value must be preserved as <arg>, never dropped from the template.
+    for cmd in (
+        f'{codex_bin} --mark-failed "foo: x"',
+        f'{codex_bin} --mark-failed "quota:"',
+        f"{codex_bin} --mark-failed 'auth:'",
+    ):
+        assert normalize(cmd, cwd).template == "codex-available --mark-failed <arg>", cmd
     assert normalize(f'{codex_bin} --note "quota: x"', cwd).template.endswith("--note <arg>")
     assert normalize('othertool --mark-failed "quota: x"', cwd).template.endswith("<arg>")
 

@@ -402,7 +402,7 @@ included.
    sandbox, test and other flags, and any other subcommand, still prompt.
 7. **`codex-available`** (AUTO_CAPPED, `codex-gate`, [#250](https://github.com/Claire-s-Monster/shell-runner/issues/250)):
    exactly `--for review`, `--for implement` and `--mark-failed "<reason>"` with ONE quoted
-   reason matching `^(auth|quota|rate):[A-Za-z0-9 _.,:/=+-]{0,200}$`. Matched by the trusted
+   reason matching `^(auth|quota|rate):[A-Za-z0-9 _.,:/=+-]{1,200}$`. Matched by the trusted
    basename (so `/home/<user>/.local/bin/codex-available` and bare `codex-available` share
    it; the `~/.local/bin/...` form and untrusted dirs still prompt); not sha-pinned. An
    unquoted reason, extra arguments, pipes and redirects still prompt.
@@ -962,7 +962,7 @@ its key match:
   recipe-dir pin does NOT cover local `source: path:` trees outside the recipe directory, or
   `-m <variant_cfg>` files under `.ci_support/` (accepted trust, same as #236).
   For `codex-available`, the token right after `--mark-failed` becomes `<codex_reason>` only
-  when it is quoted and its whole value matches `^(auth|quota|rate):[A-Za-z0-9 _.,:/=+-]{0,200}$`;
+  when it is quoted and its whole value matches `^(auth|quota|rate):[A-Za-z0-9 _.,:/=+-]{1,200}$`;
   any other token stays `<arg>`. The T2 rule is keyed on the trusted basename (an absolute path
   in a trusted bin dir collapses to it; a `~/` form does not) and is not pinned to a sha (the
   catalog has no sha pinning).
