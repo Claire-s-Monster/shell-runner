@@ -259,6 +259,7 @@ class NormalizedCommand:
 class _NormState:
     warnings: list[str] = field(default_factory=list)
     placeholders: dict[str, list[str]] = field(default_factory=dict)
+    ansi_c: bool = False  # preprocessing rewrote a `$'..'` to a plain `'..'` (the `$` is lost)
 
     def warn(self, w: str) -> None:
         if w not in self.warnings:
@@ -524,6 +525,20 @@ def is_recipe_cfg(value: str, cwd: str = "") -> bool:
         if recipe_dir != root / Path(value).parent:
             return False
     return True
+
+
+# codex-available --mark-failed "<reason>" (#250): a QUOTED reason of the form
+# auth|quota|rate:<safe text> is emitted as <codex_reason>; every other quoted token stays <arg>.
+# NOT in PATH_PLACEHOLDERS: the placeholder only ever stands for text that passed this regex.
+CODEX_REASON_PLACEHOLDER = "<codex_reason>"
+_CODEX_REASON_RE = re.compile(r"(?:auth|quota|rate):[A-Za-z0-9 _.,:/=+-]{1,200}")
+
+
+def _is_codex_reason(tok: str) -> bool:
+    """True for a single- or double-quoted token whose whole value is a safe codex reason."""
+    if len(tok) < 2 or tok[0] != tok[-1] or tok[0] not in "'\"":
+        return False
+    return _CODEX_REASON_RE.fullmatch(tok[1:-1]) is not None
 
 
 def _classify_token(
@@ -975,6 +990,18 @@ def _normalize_segment(
                 i += 1
                 continue
 
+        # codex-available --mark-failed "<reason>" (#250)
+        if (
+            verb == "codex-available"
+            and normalized
+            and normalized[-1] == "--mark-failed"
+            and not state.ansi_c  # `$'..'` was rewritten to '..': the `$` prefix is lost
+            and _is_codex_reason(tok)
+        ):
+            normalized.append(CODEX_REASON_PLACEHOLDER)
+            i += 1
+            continue
+
         # Classify remaining tokens
         classified = _classify_token(tok, cwd, env, safe_domains, state, depth)
         classified = _refine_operand(
@@ -1303,6 +1330,7 @@ def _normalize_internal(
         )
     for warning in prepared.warnings:
         state.warn(warning)
+    state.ansi_c = prepared.ansi_c
     cmd = prepared.text
 
     # Detect bash function definition syntax (e.g. forkbomb :(){ :|:& };:).

@@ -12,6 +12,7 @@ from shell_runner.catalog import (
     compiled_for,
 )
 from shell_runner.classifier import classify
+from shell_runner.normalizer import normalize
 
 
 def test_all_rules_compile():
@@ -186,6 +187,102 @@ def test_rattler_build_render_only(raw, expected_tier, tmp_path):
         assert result.command_tier == expected_tier, result.decision_path
 
 
+@pytest.fixture
+def codex_bin(tmp_path, monkeypatch):
+    """A HOME with an existing ~/.local/bin (a trusted bin dir); returns its absolute path."""
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("SHELL_RUNNER_EXTRA_PATH", raising=False)
+    return f"{home}/.local/bin/codex-available"
+
+
+_CA_OK = [
+    "{ca} --for review",
+    "{ca} --for implement",
+    '{ca} --mark-failed "quota: weekly limit hit"',
+    "{ca} --mark-failed 'auth: token expired'",
+    '{ca} --mark-failed "rate: 429 retry-after=60"',
+    "codex-available --for review",
+    '{ca} --mark-failed "quota:' + "a" * 200 + '"',
+]
+_CA_BAD = [
+    "{ca} --for other",
+    "{ca} --for review --extra",
+    "{ca} --for",
+    "{ca}",
+    '{ca} --mark-failed "foo: x"',
+    '{ca} --mark-failed "quota: x; rm -rf ~"',
+    '{ca} --mark-failed "quota: $(id)"',
+    '{ca} --mark-failed "quota: `id`"',
+    "{ca} --mark-failed quota:x",
+    '{ca} --mark-failed "quota: x" --for review',
+    '{ca} --mark-failed "quota: x\'y"',
+    "{ca} --for review; rm -rf x",
+    "{ca} --for review | sh",
+    "{ca} --for review > /tmp/x",
+    "~/.local/bin/codex-available --for review",
+    "/tmp/evil/codex-available --for review",
+    "PATH=/tmp/x {ca} --for review",
+    "env PATH=/tmp/x {ca} --for review",
+    "command {ca} --for review",
+    "exec {ca} --for review",
+    "PATH=/tmp/x; codex-available --for review",
+    "./codex-available --for review",
+    "bin/codex-available --for review",
+    "{bd}/../bin/codex-available --for review",
+    "{bd}//codex-available --for review",
+    "{ca} --mark-failed=quota:x",
+    '{ca} --mark-failed "quota: x" --mark-failed "quota: y"',
+    '{ca} --mark-failed "quota: x\nid"',
+    "{ca} --mark-failed \"quota: x\"'; id'",
+    "{ca} --mark-failed $'quota: x'",
+    '{ca} --mark-failed $"quota: x"',
+    '{ca} --mark-failed "quota:' + "a" * 201 + '"',
+    '{ca} --mark-failed "quota:"',
+    "{ca} --mark-failed <codex_reason>",
+    '{ca} --mark-failed "<codex_reason>"',
+    "{ca} --mark-failed '<codex_reason>'",
+]
+
+
+@pytest.mark.parametrize("form", _CA_OK)
+def test_codex_available_t2(form, codex_bin, tmp_path):
+    """#250: exactly --for review|implement and a vetted quoted --mark-failed reason are T2."""
+    result = classify(form.format(ca=codex_bin), str(tmp_path), "focused-code-modifier")
+    assert result.command_tier == Tier.AUTO_CAPPED, result.decision_path
+    assert result.matched_rule is not None
+    assert result.matched_rule.category == "codex-gate"
+
+
+@pytest.mark.parametrize("form", _CA_BAD)
+def test_codex_available_not_t2(form, codex_bin, tmp_path):
+    cmd = form.format(ca=codex_bin, bd=codex_bin.rsplit("/", 1)[0])
+    result = classify(cmd, str(tmp_path), "focused-code-modifier")
+    # T3 or stricter (T0 DENY, e.g. a pipe into sh, is stricter than T3)
+    assert result.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+
+
+def test_codex_reason_placeholder(codex_bin, tmp_path):
+    cwd = str(tmp_path)
+    ok = normalize(f'{codex_bin} --mark-failed "quota: x"', cwd)
+    assert ok.template == "codex-available --mark-failed <codex_reason>"
+    assert normalize(f"{codex_bin} --mark-failed 'rate: y'", cwd).template == ok.template
+    assert normalize("codex-available --for review", cwd).template == (
+        normalize(f"{codex_bin} --for review", cwd).template
+    )
+    for cmd in (
+        f'{codex_bin} --mark-failed "foo: x"',
+        f'{codex_bin} --mark-failed "quota: $(id)"',
+        f"{codex_bin} --mark-failed quota:x",
+        f'{codex_bin} --note "quota: x"',
+        'othertool --mark-failed "quota: x"',
+    ):
+        assert "<codex_reason>" not in normalize(cmd, cwd).template, cmd
+    assert normalize(f'{codex_bin} --note "quota: x"', cwd).template.endswith("--note <arg>")
+    assert normalize('othertool --mark-failed "quota: x"', cwd).template.endswith("<arg>")
+
+
 def test_no_template_rule_matches_raw_t0_canonical():
     """Sanity: a template rule must not accidentally match a raw T0 string."""
     raw_t0_examples = ["sudo apt update", "rm -rf /", "kill -9 1"]
@@ -218,6 +315,7 @@ def test_categories_are_known_set():
         "system-info",
         "human-only",  # #183: the human decision surfaces
         "rattler-build-render-only",  # #236
+        "codex-gate",  # #250
     }
     for rule in all_rules():
         assert rule.category in known, f"Unknown category {rule.category!r} in {rule}"

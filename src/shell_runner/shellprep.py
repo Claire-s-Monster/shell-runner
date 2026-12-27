@@ -86,6 +86,9 @@ class Prepared:
     sentinels: dict[str, str]  # heredoc sentinel -> "<heredoc>"
     warnings: tuple[str, ...]
     ok: bool  # False: a quote was left open
+    #: A `$'..'` was rewritten to a plain `'..'`: the `$` is gone from the text, so a token
+    #: that looks plain-quoted may have been ANSI-C quoted (#250).
+    ansi_c: bool = False
 
 
 def decode_ansi_c(raw: str) -> str:
@@ -293,6 +296,7 @@ class _Scanner:
         self.sentinel_next = sentinel_start
         self.warnings: list[str] = []
         self.ok = True
+        self.ansi_c = False
         self.extras: list[str] = []  # command texts hidden in substitutions (classified too)
         self.arith: list[int] = []  # open $(( .. )): paren depth inside; `<<` is a shift there
         self.brace = 0  # open ${ .. }: `#` is never a comment there
@@ -335,6 +339,7 @@ class _Scanner:
             self.sentinel_next += len(sub.sentinels)
             self.warnings += sub.warnings
             self.ok = self.ok and sub.ok
+            self.ansi_c = self.ansi_c or sub.ansi_c
             if sub.text:
                 self.sep_pending = True
                 self._emit(sub.text, ws=False)
@@ -500,6 +505,7 @@ class _Scanner:
 
     def _ansi_quote(self) -> None:
         s = self.s
+        self.ansi_c = True
         j = self.i + 2
         while j < self.n and s[j] != "'":
             j += 2 if s[j] == "\\" else 1
@@ -646,4 +652,5 @@ def prepare(command: str, *, sentinel_start: int = 0, _depth: int = 0) -> Prepar
         scanner.warnings.append("unterminated_heredoc")
         scanner.ok = False
     warnings = tuple(dict.fromkeys(scanner.warnings))
-    return Prepared("".join(scanner.out).strip(), scanner.sentinels, warnings, scanner.ok)
+    text = "".join(scanner.out).strip()
+    return Prepared(text, scanner.sentinels, warnings, scanner.ok, scanner.ansi_c)

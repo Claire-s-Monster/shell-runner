@@ -694,6 +694,15 @@ T2_AUTO_CAPPED: list[Rule] = [
         "rattler-build-render-only",
         reason="rattler-build build --render-only only renders the recipe (flag whitelist)",
     ),
+    # codex-available availability gate (#250): exactly three forms. Keyed on the trusted
+    # basename (an absolute path in a trusted bin dir collapses to it); not sha-pinned.
+    # <codex_reason> is emitted by the normalizer only for a quoted auth|quota|rate: reason.
+    Rule(
+        r"^codex-available (?:--for (?:review|implement)|--mark-failed <codex_reason>)$",
+        Tier.AUTO_CAPPED,
+        "codex-gate",
+        reason="codex-available --for review|implement or --mark-failed with a vetted reason",
+    ),
     # Safe gh CLI read-ops
     Rule(
         r"^gh\s+(pr|issue|run|workflow|repo)\s+(view|list|status)(\s+\S+)*$",
