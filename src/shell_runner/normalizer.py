@@ -541,6 +541,35 @@ def _is_codex_reason(tok: str) -> bool:
     return _CODEX_REASON_RE.fullmatch(tok[1:-1]) is not None
 
 
+_QUOTED_PATH_PREFIXES = ("/", "~", "./", "../", "$HOME/", "${HOME}/")
+_QUOTED_PATH_FORBIDDEN = frozenset("{}|;&<>()`*?[")
+_QUOTED_PATH_UPGRADES = frozenset({"<cred_path>", "<etc_path>", "<system_path>", "<var_path>"})
+
+
+def _classify_quoted_path(inner: str, cwd: str, env: dict[str, str], state: _NormState) -> str:
+    """A quoted, plainly path-shaped token keeps a sensitive path placeholder (#251).
+
+    Only <cred_path>/<etc_path>/<system_path>/<var_path> are returned; everything else
+    stays <arg>, so quoting never hides a credential/system path from template reuse checks.
+    """
+    if not inner.startswith(_QUOTED_PATH_PREFIXES):
+        return "<arg>"
+    path = inner
+    if path.startswith("${HOME}/"):
+        path = "$HOME/" + path[len("${HOME}/") :]
+    if any(c.isspace() or c in _QUOTED_PATH_FORBIDDEN for c in path):
+        return "<arg>"
+    if "$" in path.removeprefix("$HOME"):
+        return "<arg>"
+    placeholder = classify_path(path, cwd, env)
+    if path.startswith("$HOME/") and placeholder in ("<home_path>", "<abs_path>"):
+        placeholder = "<var_path>"
+    if placeholder not in _QUOTED_PATH_UPGRADES:
+        return "<arg>"
+    state.record(placeholder, inner)
+    return placeholder
+
+
 def _classify_token(
     tok: str,
     cwd: str,
@@ -560,7 +589,7 @@ def _classify_token(
         inner = tok[1:-1]
         if _has_url_scheme(inner):
             return classify_url(inner, safe_domains)
-        return "<arg>"
+        return _classify_quoted_path(inner, cwd, env, state)
 
     # 2b. Printf/date format string (+%s, +%Y-%m-%d, %s, etc.) → +<arg> or <arg>
     # With + and % in shlex wordchars, `date +%s` yields `+%s` as one token.
