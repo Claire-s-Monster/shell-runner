@@ -234,11 +234,46 @@ def test_variant_cfg_negatives(flag: str, value: str) -> None:
         ("cat '/etc/hosts'", "cat /etc/hosts"),
         ("cat '/proc/1/environ'", "cat /proc/1/environ"),
         ('cat "$HOME/notes.txt"', "cat $HOME/notes.txt"),
+        ("cat ${HOME}/.ssh/id_rsa", "cat $HOME/.ssh/id_rsa"),
+        ("ls ${HOME}/notes", "ls $HOME/notes"),
+        ("cat ${HOME}/.ssh/$k", "cat $HOME/.ssh/$k"),
     ],
 )
 def test_quoted_path_matches_unquoted_template(quoted: str, unquoted: str) -> None:
     """#251: quoting a sensitive path must not hide its placeholder."""
     assert normalize(quoted, CWD, env=ENV).template == normalize(unquoted, CWD, env=ENV).template
+
+
+def test_unquoted_brace_home_placeholders() -> None:
+    """#254: unquoted ${HOME}/... behaves exactly like $HOME/..."""
+    assert "<cred_path>" in normalize("cat ${HOME}/.ssh/id_rsa", CWD, env=ENV).template
+    assert "<cred_path>" in normalize("cat ${HOME}/.ssh/$k", CWD, env=ENV).template
+    brace = normalize("ls ${HOME}/notes", CWD, env=ENV).template
+    assert brace == normalize("ls $HOME/notes", CWD, env=ENV).template == "ls <var_path>"
+
+
+def test_unquoted_brace_home_credential_glob() -> None:
+    """#254 review: ${HOME}/.ssh/* must not degrade to <glob>."""
+    brace = normalize("ls ${HOME}/.ssh/*", CWD, env=ENV).template
+    assert brace == normalize("ls $HOME/.ssh/*", CWD, env=ENV).template
+    assert "<cred_path>" in brace
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("cat ${HOME:-/x}/.ssh/id_rsa", "cat $ { HOME : -/x } <cred_path>"),
+        ("cat ${USER}/x", "cat ${USER}/x"),
+        ("cat ${X}/.ssh/id_rsa", "cat ${X}/.ssh/id_rsa"),
+        ("cat $HOMEFOO/x", "cat $HOMEFOO/x"),
+        ("cat ${HOME}x/y", "cat ${HOME}x/y"),
+    ],
+)
+def test_brace_home_lookalikes_not_home(raw: str, expected: str) -> None:
+    template = normalize(raw, CWD, env=ENV).template
+    assert template == expected
+    assert "<home_path>" not in template
+    assert "<var_path>" not in template
 
 
 def test_quoted_path_placeholders() -> None:
