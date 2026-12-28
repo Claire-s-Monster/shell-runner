@@ -263,6 +263,19 @@ def test_codex_available_not_t2(form, codex_bin, tmp_path):
     assert result.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
 
 
+@pytest.mark.parametrize("sub", [".ssh/id_rsa", ".aws/credentials"])
+def test_quoted_cred_path_same_tier_as_unquoted(sub, tmp_path, monkeypatch):
+    """#251: quoting a credential path must not change its tier."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cwd = str(tmp_path / "work")
+    (tmp_path / "work").mkdir()
+    path = f"{tmp_path}/{sub}"
+    bare = classify(f"cat {path}", cwd, "focused-code-modifier")
+    quoted = classify(f"cat '{path}'", cwd, "focused-code-modifier")
+    assert quoted.command_tier == bare.command_tier, quoted.decision_path
+    assert quoted.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED)
+
+
 def test_codex_reason_placeholder(codex_bin, tmp_path):
     cwd = str(tmp_path)
     ok = normalize(f'{codex_bin} --mark-failed "quota: x"', cwd)

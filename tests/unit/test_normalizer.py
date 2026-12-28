@@ -221,6 +221,91 @@ def test_variant_cfg_negatives(flag: str, value: str) -> None:
     assert "<variant_cfg>" not in normalize(raw, CWD, env=ENV).template
 
 
+@pytest.mark.parametrize(
+    ("quoted", "unquoted"),
+    [
+        ("cat '/home/test/.ssh/id_rsa'", "cat /home/test/.ssh/id_rsa"),
+        ('cat "/home/test/.ssh/id_rsa"', "cat /home/test/.ssh/id_rsa"),
+        ("cat $'\\x2fhome\\x2ftest\\x2f.ssh\\x2fid_rsa'", "cat /home/test/.ssh/id_rsa"),
+        ('cat "$HOME/.ssh/id_rsa"', "cat $HOME/.ssh/id_rsa"),
+        ('cat "${HOME}/.ssh/id_rsa"', "cat $HOME/.ssh/id_rsa"),
+        ("cat '~/.ssh/id_rsa'", "cat ~/.ssh/id_rsa"),
+        ("ls '/etc'", "ls /etc"),
+        ("cat '/etc/hosts'", "cat /etc/hosts"),
+        ("cat '/proc/1/environ'", "cat /proc/1/environ"),
+        ('cat "$HOME/notes.txt"', "cat $HOME/notes.txt"),
+    ],
+)
+def test_quoted_path_matches_unquoted_template(quoted: str, unquoted: str) -> None:
+    """#251: quoting a sensitive path must not hide its placeholder."""
+    assert normalize(quoted, CWD, env=ENV).template == normalize(unquoted, CWD, env=ENV).template
+
+
+def test_quoted_path_placeholders() -> None:
+    assert "<cred_path>" in normalize("cat '/home/test/.ssh/id_rsa'", CWD, env=ENV).template
+    assert normalize("ls '/etc'", CWD, env=ENV).template == "ls <etc_path>"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "cat 'notes.txt'",
+        "cat '/tmp/x'",
+        "cat './a'",
+        "cat '/home/test/notes.txt'",
+        "cat '/opt/x'",
+        "sed 's/a/b/' f",
+        "awk '/x/{print}' f",
+        "grep '/x/' f",
+        "grep '/etc/passwd x'",
+        "jq '.a/b'",
+        "echo '/a b'",
+        "cat '/etc/*.conf'",
+        "cat '$X/y'",
+        'cat "/a;b"',
+    ],
+)
+def test_quoted_non_sensitive_stays_arg(raw: str) -> None:
+    template = normalize(raw, CWD, env=ENV).template
+    assert not any(p in template for p in ("<cred_path>", "<etc_path>", "<system_path>"))
+    assert "<arg>" in template or "<file_arg>" in template or "<glob>" in template
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "cat 'notes.txt'",
+        "cat '/tmp/x'",
+        "cat './a'",
+        "cat '/home/test/notes.txt'",
+        "cat '/etc/*.conf'",
+        "cat '$X/y'",
+        'cat "/a;b"',
+    ],
+)
+def test_quoted_non_sensitive_exact_arg(raw: str) -> None:
+    assert normalize(raw, CWD, env=ENV).template == "cat <arg>"
+
+
+def test_quoted_cred_path_reuse_blocked() -> None:
+    from shell_runner.normalizer import reuse_block_reason
+
+    for raw in ("cat '/home/test/.ssh/id_rsa'", 'cat "$HOME/.ssh/id_rsa"'):
+        template = normalize(raw, CWD, env=ENV).template
+        assert reuse_block_reason(template) is not None
+
+
+def test_quoted_sensitive_prefix_with_variable_tail() -> None:
+    r = normalize('cat "$HOME/.ssh/$key"', CWD, env=ENV)
+    assert r.template == "cat <cred_path>"
+
+
+def test_quoted_traversal_warning() -> None:
+    r = normalize("cat '../../etc/passwd'", CWD, env=ENV)
+    assert "<arg>" not in r.template
+    assert "path_traversal_resolved" in r.parse_warnings
+
+
 def test_variant_cfg_only_for_rattler_build() -> None:
     template = normalize("conda-build recipe -m .ci_support/a.yaml", CWD, env=ENV).template
     assert "<variant_cfg>" not in template

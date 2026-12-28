@@ -541,6 +541,47 @@ def _is_codex_reason(tok: str) -> bool:
     return _CODEX_REASON_RE.fullmatch(tok[1:-1]) is not None
 
 
+_QUOTED_PATH_PREFIXES = ("/", "~", "./", "../", "$HOME/", "${HOME}/")
+_QUOTED_PATH_FORBIDDEN = frozenset("{}|;&<>()`*?[")
+_QUOTED_PATH_UPGRADES = frozenset({"<cred_path>", "<etc_path>", "<system_path>", "<var_path>"})
+
+
+def _classify_quoted_path(inner: str, cwd: str, env: dict[str, str], state: _NormState) -> str:
+    """A quoted, plainly path-shaped token keeps a sensitive path placeholder (#251).
+
+    Only <cred_path>/<etc_path>/<system_path>/<var_path> are returned; everything else
+    stays <arg>, so quoting never hides a credential/system path from template reuse checks.
+    """
+    if not inner.startswith(_QUOTED_PATH_PREFIXES):
+        return "<arg>"
+    path = inner
+    if path.startswith("${HOME}/"):
+        path = "$HOME/" + path[len("${HOME}/") :]
+    if any(c.isspace() or c in _QUOTED_PATH_FORBIDDEN for c in path):
+        return "<arg>"
+    rest = path.removeprefix("$HOME")
+    if "$" in rest:
+        # The tail is unknown, but a sensitive fixed prefix (e.g. "$HOME/.ssh/$key")
+        # still pins the placeholder; anything else stays <arg>.
+        prefix = path[: len(path) - len(rest) + rest.index("$")]
+        fixed = classify_path(prefix, cwd, env)
+        if fixed not in ("<cred_path>", "<etc_path>", "<system_path>"):
+            return "<arg>"
+        if "../" in path or path.startswith(".."):
+            state.warn("path_traversal_resolved")
+        state.record(fixed, inner)
+        return fixed
+    placeholder = classify_path(path, cwd, env)
+    if path.startswith("$HOME/") and placeholder in ("<home_path>", "<abs_path>"):
+        placeholder = "<var_path>"
+    if placeholder not in _QUOTED_PATH_UPGRADES:
+        return "<arg>"
+    if "../" in path or path.startswith(".."):
+        state.warn("path_traversal_resolved")
+    state.record(placeholder, inner)
+    return placeholder
+
+
 def _classify_token(
     tok: str,
     cwd: str,
@@ -554,13 +595,14 @@ def _classify_token(
     if tok.startswith("<") and tok.endswith(">"):
         return tok
 
-    # 2. Quoted string → <arg>, but quoted URLs are still classified as URLs.
-    # A quoted URL ('https://...') should produce <safe_url>/<unsafe_url>.
+    # 2. Quoted string → <arg>, except: quoted URLs ('https://...') are classified as
+    # <safe_url>/<unsafe_url>, and quoted path-shaped tokens that resolve to a credential,
+    # /etc, system or $HOME-variable path keep that placeholder (see _classify_quoted_path).
     if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
         inner = tok[1:-1]
         if _has_url_scheme(inner):
             return classify_url(inner, safe_domains)
-        return "<arg>"
+        return _classify_quoted_path(inner, cwd, env, state)
 
     # 2b. Printf/date format string (+%s, +%Y-%m-%d, %s, etc.) → +<arg> or <arg>
     # With + and % in shlex wordchars, `date +%s` yields `+%s` as one token.
