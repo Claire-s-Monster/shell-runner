@@ -3538,8 +3538,8 @@ def _folder_suffixes(spec: _Interp) -> tuple[str, ...] | None:
     return _FOLDER_SUFFIXES.get(spec.lang)  # csh, tcsh, tclsh, wish, osascript: None
 
 
-def _shell_source_refs(text: str) -> tuple[list[str], bool]:
-    """(files a literal `source` / `.` names, ok); not ok: a `source` whose file is not literal."""
+def _scan_shell_source(text: str) -> tuple[list[str], str]:
+    """(literal files, status): status is "ok", "nonliteral" or "stray" (why it failed)."""
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
     refs: list[str] = []
     sources = 0
@@ -3550,13 +3550,19 @@ def _shell_source_refs(text: str) -> tuple[list[str], bool]:
         if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "'\"":
             arg = arg[1:-1]
         if not _literal(arg) or any(c in arg for c in "'\"\\ \t"):
-            return [], False
+            return [], "nonliteral"
         refs.append(arg)
     # `--opt=source,x` is an option value (e.g. `df --output=source`), never a command word
     words = _SHELL_OPTION_VALUE_RE.sub(" ", body)
     if len(_SHELL_SOURCE_WORD_RE.findall(words)) != sources:
-        return [], False  # a `source` word the scan did not see as a command
-    return refs, True
+        return [], "stray"  # a `source` word the scan did not see as a command
+    return refs, "ok"
+
+
+def _shell_source_refs(text: str) -> tuple[list[str], bool]:
+    """(files a literal `source` / `.` names, ok); not ok: a `source` whose file is not literal."""
+    refs, status = _scan_shell_source(text)
+    return refs, status == "ok"
 
 
 def _stray_source_line(text: str) -> int | None:
@@ -3567,7 +3573,12 @@ def _stray_source_line(text: str) -> int | None:
     for number, line in enumerate(text.splitlines(), 1):
         if line.lstrip().startswith("#"):
             continue
-        sources = sum(1 for m in _SHELL_SOURCE_RE.finditer(line) if m.group("kw") == "source")
+        sources = 0
+        for m in _SHELL_SOURCE_RE.finditer(line):
+            if m.group("kw") == "source":
+                sources += 1  # the command word
+                if m.group("arg").strip("'\"") == "source":
+                    sources += 1  # `source source`: the operand is a file named source
         words = _SHELL_SOURCE_WORD_RE.findall(_SHELL_OPTION_VALUE_RE.sub(" ", line))
         if len(words) != sources:
             return number
@@ -4584,16 +4595,22 @@ class _Analyzer:
                     self.unpin("the script sources too many or too large files to pin")
                     return
                 text = data.decode("utf-8", "replace")
-                refs, ok = _shell_source_refs(text)
-                if not ok:
+                refs, status = _scan_shell_source(text)
+                if status == "nonliteral":
+                    self.unpin("the script sources a file whose path is not a literal")
+                    return
+                if status == "stray":
                     line = _stray_source_line(text)
-                    if line is None:
-                        self.unpin("the script sources a file whose path is not a literal")
-                    else:
-                        self.unpin(
-                            f"a `source` word appears outside a recognized source/. command "
-                            f"(line {line}); the script cannot be pinned, approve once instead"
-                        )
+                    where_ = "in " + (
+                        f"`{posixpath.basename(real)[:60]}`"
+                        if len(seen) > 1  # the first file scanned is the top-level script
+                        else "the script"
+                    )
+                    at = f" (line {line})" if line is not None else ""
+                    self.unpin(
+                        f"a `source` word appears outside a recognized source/. command "
+                        f"{where_}{at}; the script cannot be pinned, approve once instead"
+                    )
                     return
                 for name in refs:
                     where = [name]

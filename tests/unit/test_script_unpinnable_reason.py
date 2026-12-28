@@ -96,6 +96,28 @@ def test_nonliteral_source_keeps_the_old_reason(home: Path, project: Path) -> No
     )
 
 
+def test_nonliteral_source_before_stray_word_keeps_the_nonliteral_reason(
+    home: Path, project: Path
+) -> None:
+    script = _write(home / "scripts" / "both.sh", 'source $X\necho "source of truth"\n')
+    assert script_pin.unpin_reason(f"bash {script}", str(project)) == (
+        "the script sources a file whose path is not a literal"
+    )
+
+
+def test_nested_stray_word_names_the_sourced_file(home: Path, project: Path) -> None:
+    _write(home / "scripts" / "lib.sh", STRAY)
+    script = _write(home / "scripts" / "main.sh", f"source {home}/scripts/lib.sh\n")
+    reason = script_pin.unpin_reason(f"bash {script}", str(project))
+    assert "in `lib.sh`" in reason
+    assert "line 3" in reason
+
+
+def test_source_of_file_named_source_is_not_a_stray_line() -> None:
+    assert script_pin._stray_source_line("source source\n") is None
+    assert script_pin._shell_source_refs("source source\n") == ([], False)  # decision unchanged
+
+
 def test_stray_source_line_ignores_comments_and_real_sources() -> None:
     assert script_pin._stray_source_line("# source x\nsource ./a.sh\ndf --o=source\n") is None
     assert script_pin._stray_source_line("true\n# c\nprintf 'source'\n") == 3

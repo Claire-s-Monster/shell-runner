@@ -964,10 +964,13 @@ class _Banner:
         slot.command.set_text(row.display_command or row.command)
         slot.events.set_tooltip_text(row.command)
         text, is_error = self.notes.get(row.id, ("", False))
-        if not text and row.untrusted_path_dirs:
-            text = banner.TRUST_PATH_NOTE
-        elif not text and not row.script_pinned and row.script_unpinnable_reason:
-            text = f"Approve script unavailable: {row.script_unpinnable_reason}"
+        if not text:
+            parts = []
+            if row.untrusted_path_dirs:
+                parts.append(banner.TRUST_PATH_NOTE)
+            if not row.script_pinned and row.script_unpinnable_reason:
+                parts.append(f"Approve script unavailable: {row.script_unpinnable_reason}")
+            text = banner.LABEL_SEPARATOR.join(parts)
         tooltip = text if len(text) > NOTE_MAX_CHARS else None
         if row.script_change:
             short, full = banner.describe_script_change(row.script_change)

@@ -3047,7 +3047,7 @@ async def _routine_outcome(prompt: dict) -> RoutineOutcome:
 def _load_unpin_reasons(rows: list[dict]) -> dict[Any, str]:
     """{prompt id: why approve_script is withheld} for rows stored UNPINNABLE. Blocking.
 
-    Display only: a failed analysis just leaves the prompt without a reason.
+    Display only: a failed analysis falls back to a generic reason.
     """
     out: dict[Any, str] = {}
     for row in rows:
@@ -3057,6 +3057,7 @@ def _load_unpin_reasons(rows: list[dict]) -> dict[Any, str]:
             out[row["id"]] = script_pin.unpin_reason(row["raw_cmd"], row["cwd"])
         except Exception:  # noqa: BLE001 - a diagnostic must never break /pending
             logger.warning("unpin reason unavailable for prompt %s", row.get("id"))
+            out[row["id"]] = "its script files cannot be bound"
     return out
 
 
