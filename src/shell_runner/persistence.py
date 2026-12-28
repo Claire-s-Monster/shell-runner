@@ -555,6 +555,9 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("pending_prompts", "script_approval_sha256", "TEXT"),
     # #231: the {realpath: sha256} map that pin covers (display only; never a decision input)
     ("pending_prompts", "script_approval_paths", "TEXT"),
+    # #248: why approve_script is withheld (display only; computed once, when the prompt is
+    # created, from the analysis that decided it; never a decision input)
+    ("pending_prompts", "script_unpinnable_reason", "TEXT"),
     # issue #157: JSON list of the spawn PATH dirs that made approve_script unavailable
     ("pending_prompts", "untrusted_path_dirs", "TEXT"),
     # #183: sha256 of the per-prompt capability only the creating shell_execute call receives
@@ -1290,6 +1293,7 @@ class Persistence:
         untrusted_path_dirs: list[str] | None = None,
         wait_secret_sha: str | None = None,
         script_approval_paths: str | None = None,
+        script_unpinnable_reason: str | None = None,
     ) -> str:
         """Insert a pending prompt; script_sha256/script_paths hold the #95 content pin,
         script_approval_sha256 the pin an approve_script would bind (#153) and
@@ -1306,8 +1310,8 @@ class Persistence:
                     normalized_template, command_tier, matched_rule_category,
                     decision_path_json, detach, script_sha256, script_paths,
                     script_approval_sha256, untrusted_path_dirs, wait_secret_sha,
-                    script_approval_paths
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    script_approval_paths, script_unpinnable_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
@@ -1327,6 +1331,7 @@ class Persistence:
                     json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None,
                     wait_secret_sha,
                     script_approval_paths,
+                    script_unpinnable_reason,
                 ),
             )
         return prompt_id
@@ -1363,6 +1368,7 @@ class Persistence:
         untrusted_path_dirs: list[str] | None = None,
         wait_secret_sha: str | None = None,
         script_approval_paths: str | None = None,
+        script_unpinnable_reason: str | None = None,
     ) -> tuple[dict, bool]:
         """Reuse an identical open prompt, else insert one (issue #119).
 
@@ -1412,6 +1418,7 @@ class Persistence:
                     untrusted_path_dirs=untrusted_path_dirs,
                     wait_secret_sha=wait_secret_sha,
                     script_approval_paths=script_approval_paths,
+                    script_unpinnable_reason=script_unpinnable_reason,
                 )
             )
             row = conn.execute(
@@ -2150,6 +2157,7 @@ class Persistence:
         script_approval_sha256: str | None,
         expected: tuple[str | None, str | None] | None = None,
         script_approval_paths: str | None = None,
+        script_unpinnable_reason: str | None = None,
     ) -> bool:
         """Record the untrusted spawn PATH dirs of a prompt (None/[] clears them) and its
         approve_script pin. Only an undecided, unconsumed prompt is touched. Returns
@@ -2161,13 +2169,14 @@ class Persistence:
         dirs_json = json.dumps(untrusted_path_dirs) if untrusted_path_dirs else None
         sql = (
             "UPDATE pending_prompts SET untrusted_path_dirs = ?, script_approval_sha256 = ?, "
-            "script_approval_paths = ? "
+            "script_approval_paths = ?, script_unpinnable_reason = ? "
             "WHERE id = ? AND approve_decision IS NULL AND consumed_at IS NULL"
         )
         params: list[str | None] = [
             dirs_json,
             script_approval_sha256,
             script_approval_paths,
+            script_unpinnable_reason,
             prompt_id,
         ]
         if expected is not None:
@@ -2396,7 +2405,7 @@ class Persistence:
                        approve_token, approve_decision, approved_at, consumed_at,
                        created_at, detach, script_sha256, script_approval_sha256,
                        untrusted_path_dirs, script_paths, routine_suggestion,
-                       script_approval_paths
+                       script_approval_paths, script_unpinnable_reason
                 FROM pending_prompts WHERE id = ?
                 """,
                 (prompt_id,),
@@ -2426,7 +2435,7 @@ class Persistence:
                    command_tier, matched_rule_category, expires_at,
                    approve_token, approve_decision, approved_at, consumed_at,
                    created_at, detach, script_approval_sha256, untrusted_path_dirs,
-                   script_paths, script_approval_paths
+                   script_paths, script_approval_paths, script_unpinnable_reason
             FROM pending_prompts
             {where}
             ORDER BY created_at DESC, id

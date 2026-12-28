@@ -6244,6 +6244,8 @@ class ScriptPin:
     # per candidate realpath: the _stat_key of the descriptor it was hashed from (None: it was
     # absent). Re-checked after spawn (pin_stats_unchanged); not part of the pin's identity.
     stats: StatMap = field(default_factory=dict, compare=False)
+    # display only (#248): why the command is UNPINNABLE, from the analysis that decided it
+    reason: str = field(default="", compare=False)
 
     @property
     def paths_json(self) -> str:
@@ -6340,7 +6342,9 @@ def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> Scrip
     """
     plan = analyze(command, cwd, resolve_heads=resolve_heads)
     if plan.unpinnable or not plan.refs:
-        return ScriptPin(UNPINNABLE, {}, ok=False) if plan.unpinnable else None
+        if plan.unpinnable:
+            return ScriptPin(UNPINNABLE, {}, ok=False, reason=safe_unpin_reason(plan.reasons))
+        return None
     stats: StatMap = {}
     hashed = _hash_refs(plan.refs, cwd, stats)
     if hashed is None:
@@ -6479,18 +6483,30 @@ def approval_pin(command: str, cwd: str) -> ScriptPin | None:
 
 
 UNPIN_REASON_MAX = 200
+UNPIN_REASON_GENERIC = "the script cannot be pinned; approve once instead"
+# Only these analyzer reasons are shown: each is fixed text (plus, at most, a line number and a
+# file's base name), never a config value or file content.
+_SHOWN_UNPIN_PREFIXES = (
+    "a `source` word appears outside a recognized source/. command",
+    "the script sources a file whose path is not a literal",
+    "the script sources too many or too large files to pin",
+)
 
 
-def unpin_reason(command: str, cwd: str) -> str:
-    """Why `command` cannot key an approve_script rule, for display (bounded, no script text).
+def display_text(text: str) -> str:
+    """`text` as valid, printable str (undecodable bytes and control characters replaced)."""
+    valid = text.encode("utf-8", "replace").decode("utf-8")
+    return "".join(c if c.isprintable() else "?" for c in valid)
 
-    Blocking: re-runs the analysis; call it off the event loop. Informational only.
-    """
-    plan = analyze(command, cwd, resolve_heads=True)
-    reason = "its script files cannot be bound"
-    if plan.unpinnable and plan.reasons:
-        reason = plan.reasons[0]
-    return reason[:UNPIN_REASON_MAX]
+
+def safe_unpin_reason(reasons: list[str]) -> str:
+    """The display reason for an unpinnable plan: the first analyzer reason when it is on the
+    fixed whitelist, else a generic text. Bounded, valid str, no file content or config value.
+    Pure: never runs or reads anything."""
+    first = reasons[0] if reasons else ""
+    if first.startswith(_SHOWN_UNPIN_PREFIXES):
+        return display_text(first)[:UNPIN_REASON_MAX]
+    return UNPIN_REASON_GENERIC
 
 
 def approval_pin_usable(pin: ScriptPin | None) -> bool:

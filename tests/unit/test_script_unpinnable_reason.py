@@ -89,9 +89,14 @@ def test_pinnable_script_has_no_reason(client: TestClient, home: Path, project: 
     assert detail["script_unpinnable_reason"] is None
 
 
+def _reason(cmd: str, cwd: Path) -> str:
+    """The reason recorded on the pin when a prompt is created."""
+    return srv._approval_pin_full(cmd, str(cwd), False)[2] or ""
+
+
 def test_nonliteral_source_keeps_the_old_reason(home: Path, project: Path) -> None:
     script = _write(home / "scripts" / "dyn.sh", "source $X\n")
-    assert script_pin.unpin_reason(f"bash {script}", str(project)) == (
+    assert _reason(f"bash {script}", project) == (
         "the script sources a file whose path is not a literal"
     )
 
@@ -100,7 +105,7 @@ def test_nonliteral_source_before_stray_word_keeps_the_nonliteral_reason(
     home: Path, project: Path
 ) -> None:
     script = _write(home / "scripts" / "both.sh", 'source $X\necho "source of truth"\n')
-    assert script_pin.unpin_reason(f"bash {script}", str(project)) == (
+    assert _reason(f"bash {script}", project) == (
         "the script sources a file whose path is not a literal"
     )
 
@@ -108,9 +113,64 @@ def test_nonliteral_source_before_stray_word_keeps_the_nonliteral_reason(
 def test_nested_stray_word_names_the_sourced_file(home: Path, project: Path) -> None:
     _write(home / "scripts" / "lib.sh", STRAY)
     script = _write(home / "scripts" / "main.sh", f"source {home}/scripts/lib.sh\n")
-    reason = script_pin.unpin_reason(f"bash {script}", str(project))
+    reason = _reason(f"bash {script}", project)
     assert "in `lib.sh`" in reason
     assert "line 3" in reason
+
+
+def test_pending_never_analyzes_or_runs_anything(
+    client: TestClient, home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = _write(home / "scripts" / "msg.sh", STRAY)
+    cmd = f"bash {script}"
+    body = {"command": cmd, "cwd": str(project), "agent_id": AGENT, "detach": False}
+    pid = client.post("/execute", json=body).json()["prompt"]["id"]
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("/pending must not analyze, probe or spawn anything")
+
+    real_analyze = script_pin.analyze
+
+    def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> object:
+        if resolve_heads:
+            boom()  # the head-resolving analysis is the one that can run the module probe
+        return real_analyze(command, cwd, resolve_heads=resolve_heads)
+
+    monkeypatch.setattr(script_pin, "analyze", analyze)
+    for name in ("compute_pin", "approval_pin", "_installed_module_files"):
+        monkeypatch.setattr(script_pin, name, boom)
+    monkeypatch.setattr(script_pin.subprocess, "run", boom)
+    monkeypatch.setattr(script_pin.subprocess, "Popen", boom)
+    listed = client.post("/pending", json={}).json()["prompts"]
+    one = client.post("/pending", json={"prompt_id": pid}).json()["prompts"][0]
+    assert one["script_unpinnable_reason"].startswith("a `source` word appears")
+    assert [p["script_unpinnable_reason"] for p in listed if p["id"] == pid] == [
+        one["script_unpinnable_reason"]
+    ]
+
+
+def test_classifier_unpinnable_prompt_gets_a_generic_stored_reason(
+    client: TestClient, project: Path
+) -> None:
+    detail = _detail(client, 'eval "$X"', project)
+    assert detail["script_pinned"] is False
+    assert detail["script_unpinnable_reason"] == script_pin.UNPIN_REASON_GENERIC
+
+
+def test_only_whitelisted_reasons_are_shown() -> None:
+    secret = "node-options=--require /home/u/.secret-token"
+    assert script_pin.safe_unpin_reason([f"config {secret}"]) == script_pin.UNPIN_REASON_GENERIC
+    assert script_pin.safe_unpin_reason([]) == script_pin.UNPIN_REASON_GENERIC
+    ok = "the script sources a file whose path is not a literal"
+    assert script_pin.safe_unpin_reason([ok, "x"]) == ok
+
+
+def test_reason_is_valid_printable_text_even_for_undecodable_names() -> None:
+    raw = "a `source` word appears outside a recognized source/. command in `b\udcff\x1b[31m.sh`"
+    shown = script_pin.safe_unpin_reason([raw])
+    shown.encode("utf-8")  # raises on a lone surrogate
+    assert "\x1b" not in shown
+    assert len(shown) <= script_pin.UNPIN_REASON_MAX
 
 
 def test_source_of_file_named_source_is_not_a_stray_line() -> None:

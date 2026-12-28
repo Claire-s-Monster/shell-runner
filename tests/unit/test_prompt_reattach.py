@@ -245,6 +245,7 @@ _DEFAULTED_COLUMNS = (
     "wait_secret_sha",
     "routine_suggestion",
     "script_approval_paths",
+    "script_unpinnable_reason",
 )
 
 
