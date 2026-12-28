@@ -252,6 +252,13 @@ def test_unquoted_brace_home_placeholders() -> None:
     assert brace == normalize("ls $HOME/notes", CWD, env=ENV).template == "ls <var_path>"
 
 
+def test_unquoted_brace_home_credential_glob() -> None:
+    """#254 review: ${HOME}/.ssh/* must not degrade to <glob>."""
+    brace = normalize("ls ${HOME}/.ssh/*", CWD, env=ENV).template
+    assert brace == normalize("ls $HOME/.ssh/*", CWD, env=ENV).template
+    assert "<cred_path>" in brace
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [

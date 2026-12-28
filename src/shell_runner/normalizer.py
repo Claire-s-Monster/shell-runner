@@ -674,6 +674,10 @@ def _classify_token(
     if re.fullmatch(r"-?\d+(\.\d+)?[kKmMgG]?", tok):
         return "<n>"
 
+    # 7b. `${HOME}` / `${HOME}/rest` -> `$HOME` / `$HOME/rest` before glob and path
+    # classification, so `${HOME}/.ssh/*` is rooted like `$HOME/.ssh/*` (#254).
+    tok = _canon_brace_home(tok)
+
     # 8. Glob (contains *, ?, or unescaped [)
     if any(c in tok for c in "*?") or re.search(r"(?<!\\)\[", tok):
         # A glob rooted in a credential or system tree keeps that placeholder, so no rule
@@ -687,7 +691,6 @@ def _classify_token(
         return "<glob>"
 
     # 9. Path (starts with /, ./, ../, ~/, ~, ., .., or $HOME / ${HOME})
-    tok = _canon_brace_home(tok)
     if tok.startswith(("/", "./", "../", "~/")) or tok in (".", "..", "~") or _is_home_ref(tok):
         original = tok
         placeholder = classify_path(tok, cwd, env)
