@@ -313,13 +313,30 @@ def _has_url_scheme(s: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _canon_brace_home(tok: str) -> str:
+    """Rewrite exactly `${HOME}` / `${HOME}/rest` to `$HOME` / `$HOME/rest`.
+
+    Other brace forms (`${HOME:-x}`, `${HOME}x`, `${USER}`) are left untouched.
+    """
+    if tok == "${HOME}":
+        return "$HOME"
+    if tok.startswith("${HOME}/"):
+        return "$HOME" + tok[len("${HOME}") :]
+    return tok
+
+
+def _is_home_ref(p: str) -> bool:
+    """True for `$HOME` or `$HOME/...` (not `$HOMEFOO`)."""
+    return p == "$HOME" or p.startswith("$HOME/")
+
+
 def _resolve_abs(p: str, cwd: str, home_dir: str) -> str:
     """Expand ~ / $HOME, anchor at cwd and resolve symlinks and `..` (realpath)."""
     if p == "~":
         expanded = home_dir
     elif p.startswith("~/"):
         expanded = home_dir + p[1:]
-    elif p.startswith("$HOME"):
+    elif _is_home_ref(p):
         expanded = home_dir + p[5:]
     else:
         expanded = p
@@ -363,7 +380,7 @@ def classify_path(p: str, cwd: str, env: dict[str, str] | None) -> str:
     home_dir = env.get("HOME", os.path.expanduser("~"))
 
     # Determine whether original token was relative
-    is_relative = not p.startswith("/") and not p.startswith("~") and not p.startswith("$HOME")
+    is_relative = not p.startswith("/") and not p.startswith("~") and not _is_home_ref(p)
 
     # Expand ~ using env HOME (not the real system HOME) and resolve from cwd
     abs_p = _resolve_abs(p, cwd, home_dir)
@@ -555,8 +572,7 @@ def _classify_quoted_path(inner: str, cwd: str, env: dict[str, str], state: _Nor
     if not inner.startswith(_QUOTED_PATH_PREFIXES):
         return "<arg>"
     path = inner
-    if path.startswith("${HOME}/"):
-        path = "$HOME/" + path[len("${HOME}/") :]
+    path = _canon_brace_home(path)
     if any(c.isspace() or c in _QUOTED_PATH_FORBIDDEN for c in path):
         return "<arg>"
     rest = path.removeprefix("$HOME")
@@ -670,12 +686,9 @@ def _classify_token(
                 return rooted
         return "<glob>"
 
-    # 9. Path (starts with /, ./, ../, ~/, ~, ., .., or $HOME)
-    if (
-        tok.startswith(("/", "./", "../", "~/"))
-        or tok in (".", "..", "~")
-        or tok.startswith("$HOME")
-    ):
+    # 9. Path (starts with /, ./, ../, ~/, ~, ., .., or $HOME / ${HOME})
+    tok = _canon_brace_home(tok)
+    if tok.startswith(("/", "./", "../", "~/")) or tok in (".", "..", "~") or _is_home_ref(tok):
         original = tok
         placeholder = classify_path(tok, cwd, env)
         # A $VAR / $(cmd) inside the path (already swapped for a sentinel) means the
