@@ -3559,6 +3559,21 @@ def _shell_source_refs(text: str) -> tuple[list[str], bool]:
     return refs, True
 
 
+def _stray_source_line(text: str) -> int | None:
+    """1-based line of the first `source` word the scan did not see as a command, else None.
+
+    Diagnostic only: it never feeds a pinning decision (see _shell_source_refs).
+    """
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        sources = sum(1 for m in _SHELL_SOURCE_RE.finditer(line) if m.group("kw") == "source")
+        words = _SHELL_SOURCE_WORD_RE.findall(_SHELL_OPTION_VALUE_RE.sub(" ", line))
+        if len(words) != sources:
+            return number
+    return None
+
+
 # Resolves `python -m NAME` the way the target interpreter would (issue #153). Run as
 # `INTERP -I -c SNIPPET NAME` in `/`: no cwd, user site or PYTHON* variables. Parents are walked
 # with PathFinder, which finds a spec without importing the parent package.
@@ -4568,9 +4583,17 @@ class _Analyzer:
                 if data is None:
                     self.unpin("the script sources too many or too large files to pin")
                     return
-                refs, ok = _shell_source_refs(data.decode("utf-8", "replace"))
+                text = data.decode("utf-8", "replace")
+                refs, ok = _shell_source_refs(text)
                 if not ok:
-                    self.unpin("the script sources a file whose path is not a literal")
+                    line = _stray_source_line(text)
+                    if line is None:
+                        self.unpin("the script sources a file whose path is not a literal")
+                    else:
+                        self.unpin(
+                            f"a `source` word appears outside a recognized source/. command "
+                            f"(line {line}); the script cannot be pinned, approve once instead"
+                        )
                     return
                 for name in refs:
                     where = [name]
@@ -6436,6 +6459,21 @@ def approval_pin(command: str, cwd: str) -> ScriptPin | None:
     """The pin an approve_script rule is keyed on (issue #153): compute_pin plus the file a
     bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin."""
     return compute_pin(command, cwd, resolve_heads=True)
+
+
+UNPIN_REASON_MAX = 200
+
+
+def unpin_reason(command: str, cwd: str) -> str:
+    """Why `command` cannot key an approve_script rule, for display (bounded, no script text).
+
+    Blocking: re-runs the analysis; call it off the event loop. Informational only.
+    """
+    plan = analyze(command, cwd, resolve_heads=True)
+    reason = "its script files cannot be bound"
+    if plan.unpinnable and plan.reasons:
+        reason = plan.reasons[0]
+    return reason[:UNPIN_REASON_MAX]
 
 
 def approval_pin_usable(pin: ScriptPin | None) -> bool:

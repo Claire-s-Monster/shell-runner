@@ -3044,10 +3044,27 @@ async def _routine_outcome(prompt: dict) -> RoutineOutcome:
     return RoutineOutcome(True, suggestion.canonical(), suggestion.to_json())
 
 
+def _load_unpin_reasons(rows: list[dict]) -> dict[Any, str]:
+    """{prompt id: why approve_script is withheld} for rows stored UNPINNABLE. Blocking.
+
+    Display only: a failed analysis just leaves the prompt without a reason.
+    """
+    out: dict[Any, str] = {}
+    for row in rows:
+        if row.get("detach") or row.get("script_approval_sha256") != script_pin.UNPINNABLE:
+            continue
+        try:
+            out[row["id"]] = script_pin.unpin_reason(row["raw_cmd"], row["cwd"])
+        except Exception:  # noqa: BLE001 - a diagnostic must never break /pending
+            logger.warning("unpin reason unavailable for prompt %s", row.get("id"))
+    return out
+
+
 def _prompt_detail(
     row: dict,
     script_rules: dict[str, list[dict] | None] | None = None,
     routine_eligible: bool = False,
+    unpin_reasons: dict[Any, str] | None = None,
 ) -> PendingPromptDetail:
     """Build a PendingPromptDetail from a pending_prompts row dict, so an
     approver can see what they are deciding on before and after approving
@@ -3092,6 +3109,7 @@ def _prompt_detail(
             not row.get("detach")
             and row.get("script_approval_sha256") not in (None, script_pin.UNPINNABLE)
         ),
+        script_unpinnable_reason=(unpin_reasons or {}).get(row["id"]),
         untrusted_path_dirs=_stored_dirs(row.get("untrusted_path_dirs")),
         script_pins=pins,
         script_pins_omitted=max(0, total_pins - MAX_PENDING_PINS),
@@ -3506,14 +3524,18 @@ async def get_pending_route(body: GetPendingRequest) -> GetPendingResponse:
         if row is None:
             raise HTTPException(status_code=404, detail=f"prompt {body.prompt_id} not found")
         rules = await asyncio.to_thread(_load_script_rules, [row])
+        reasons = await asyncio.to_thread(_load_unpin_reasons, [row])
         return GetPendingResponse(
-            prompts=[_prompt_detail(row, rules, await _routine_eligible(row))]
+            prompts=[_prompt_detail(row, rules, await _routine_eligible(row), reasons)]
         )
     rows, total, total_t4 = db.list_pending_with_totals(include_resolved=body.include_resolved)
     rules = await asyncio.to_thread(_load_script_rules, rows)
+    reasons = await asyncio.to_thread(_load_unpin_reasons, rows)
     eligible = await _routine_eligible_many(rows)
     return GetPendingResponse(
-        prompts=[_prompt_detail(r, rules, ok) for r, ok in zip(rows, eligible, strict=True)],
+        prompts=[
+            _prompt_detail(r, rules, ok, reasons) for r, ok in zip(rows, eligible, strict=True)
+        ],
         total=total,
         total_t4=total_t4,
     )

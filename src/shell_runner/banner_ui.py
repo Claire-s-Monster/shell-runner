@@ -966,6 +966,8 @@ class _Banner:
         text, is_error = self.notes.get(row.id, ("", False))
         if not text and row.untrusted_path_dirs:
             text = banner.TRUST_PATH_NOTE
+        elif not text and not row.script_pinned and row.script_unpinnable_reason:
+            text = f"Approve script unavailable: {row.script_unpinnable_reason}"
         tooltip = text if len(text) > NOTE_MAX_CHARS else None
         if row.script_change:
             short, full = banner.describe_script_change(row.script_change)
