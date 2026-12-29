@@ -3538,8 +3538,8 @@ def _folder_suffixes(spec: _Interp) -> tuple[str, ...] | None:
     return _FOLDER_SUFFIXES.get(spec.lang)  # csh, tcsh, tclsh, wish, osascript: None
 
 
-def _shell_source_refs(text: str) -> tuple[list[str], bool]:
-    """(files a literal `source` / `.` names, ok); not ok: a `source` whose file is not literal."""
+def _scan_shell_source(text: str) -> tuple[list[str], str]:
+    """(literal files, status): status is "ok", "nonliteral" or "stray" (why it failed)."""
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
     refs: list[str] = []
     sources = 0
@@ -3550,13 +3550,39 @@ def _shell_source_refs(text: str) -> tuple[list[str], bool]:
         if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "'\"":
             arg = arg[1:-1]
         if not _literal(arg) or any(c in arg for c in "'\"\\ \t"):
-            return [], False
+            return [], "nonliteral"
         refs.append(arg)
     # `--opt=source,x` is an option value (e.g. `df --output=source`), never a command word
     words = _SHELL_OPTION_VALUE_RE.sub(" ", body)
     if len(_SHELL_SOURCE_WORD_RE.findall(words)) != sources:
-        return [], False  # a `source` word the scan did not see as a command
-    return refs, True
+        return [], "stray"  # a `source` word the scan did not see as a command
+    return refs, "ok"
+
+
+def _shell_source_refs(text: str) -> tuple[list[str], bool]:
+    """(files a literal `source` / `.` names, ok); not ok: a `source` whose file is not literal."""
+    refs, status = _scan_shell_source(text)
+    return refs, status == "ok"
+
+
+def _stray_source_line(text: str) -> int | None:
+    """1-based line of the first `source` word the scan did not see as a command, else None.
+
+    Diagnostic only: it never feeds a pinning decision (see _shell_source_refs).
+    """
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        sources = 0
+        for m in _SHELL_SOURCE_RE.finditer(line):
+            if m.group("kw") == "source":
+                sources += 1  # the command word
+                if m.group("arg").strip("'\"") == "source":
+                    sources += 1  # `source source`: the operand is a file named source
+        words = _SHELL_SOURCE_WORD_RE.findall(_SHELL_OPTION_VALUE_RE.sub(" ", line))
+        if len(words) != sources:
+            return number
+    return None
 
 
 # Resolves `python -m NAME` the way the target interpreter would (issue #153). Run as
@@ -4575,9 +4601,25 @@ class _Analyzer:
                 if data is None:
                     self.unpin("the script sources too many or too large files to pin")
                     return
-                refs, ok = _shell_source_refs(data.decode("utf-8", "replace"))
-                if not ok:
+                text = data.decode("utf-8", "replace")
+                refs, status = _scan_shell_source(text)
+                if status == "nonliteral":
                     self.unpin("the script sources a file whose path is not a literal")
+                    return
+                if status == "stray":
+                    line = _stray_source_line(text)
+                    if line is None:  # e.g. `source source`: no stray word can be located
+                        self.unpin("the script sources a file whose path is not a literal")
+                        return
+                    where_ = "in " + (
+                        f"`{posixpath.basename(real)[:60]}`"
+                        if len(seen) > 1  # the first file scanned is the top-level script
+                        else "the script"
+                    )
+                    self.unpin(
+                        f"a `source` word appears outside a recognized source/. command "
+                        f"{where_} (line {line}); the script cannot be pinned, approve once instead"
+                    )
                     return
                 for name in refs:
                     where = [name]
@@ -6217,6 +6259,8 @@ class ScriptPin:
     # per candidate realpath: the _stat_key of the descriptor it was hashed from (None: it was
     # absent). Re-checked after spawn (pin_stats_unchanged); not part of the pin's identity.
     stats: StatMap = field(default_factory=dict, compare=False)
+    # display only (#248): why the command is UNPINNABLE, from the analysis that decided it
+    reason: str = field(default="", compare=False)
 
     @property
     def paths_json(self) -> str:
@@ -6315,7 +6359,9 @@ def compute_pin(
     """
     plan = analyze(command, cwd, resolve_heads=resolve_heads, probe_modules=probe_modules)
     if plan.unpinnable or not plan.refs:
-        return ScriptPin(UNPINNABLE, {}, ok=False) if plan.unpinnable else None
+        if plan.unpinnable:
+            return ScriptPin(UNPINNABLE, {}, ok=False, reason=safe_unpin_reason(plan.reasons))
+        return None
     stats: StatMap = {}
     hashed = _hash_refs(plan.refs, cwd, stats)
     if hashed is None:
@@ -6452,6 +6498,33 @@ def approval_pin(command: str, cwd: str, *, probe_modules: bool = True) -> Scrip
     bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin.
     probe_modules=False: see analyze (raises ModuleProbeSkippedError rather than run anything)."""
     return compute_pin(command, cwd, resolve_heads=True, probe_modules=probe_modules)
+
+
+UNPIN_REASON_MAX = 200
+UNPIN_REASON_GENERIC = "the script cannot be pinned; approve once instead"
+# Only these analyzer reasons are shown: each is fixed text (plus, at most, a line number and a
+# file's base name), never a config value or file content.
+_SHOWN_UNPIN_PREFIXES = (
+    "a `source` word appears outside a recognized source/. command",
+    "the script sources a file whose path is not a literal",
+    "the script sources too many or too large files to pin",
+)
+
+
+def display_text(text: str) -> str:
+    """`text` as valid, printable str (undecodable bytes and control characters replaced)."""
+    valid = text.encode("utf-8", "replace").decode("utf-8")
+    return "".join(c if c.isprintable() else "?" for c in valid)
+
+
+def safe_unpin_reason(reasons: list[str]) -> str:
+    """The display reason for an unpinnable plan: the first analyzer reason when it is on the
+    fixed whitelist, else a generic text. Bounded, valid str, no file content or config value.
+    Pure: never runs or reads anything."""
+    first = reasons[0] if reasons else ""
+    if first.startswith(_SHOWN_UNPIN_PREFIXES):
+        return display_text(first)[:UNPIN_REASON_MAX]
+    return UNPIN_REASON_GENERIC
 
 
 def approval_pin_usable(pin: ScriptPin | None) -> bool:
