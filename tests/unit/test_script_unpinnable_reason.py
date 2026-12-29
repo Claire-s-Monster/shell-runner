@@ -118,6 +118,36 @@ def test_nested_stray_word_names_the_sourced_file(home: Path, project: Path) -> 
     assert "line 3" in reason
 
 
+def test_source_of_file_named_source_gets_non_stray_wording(home: Path, project: Path) -> None:
+    script = _write(home / "scripts" / "src.sh", "source source\n")
+    reason = _reason(f"bash {script}", project)
+    assert "outside a recognized" not in reason
+    assert reason == "the script sources a file whose path is not a literal"
+    assert srv._approval_pin_sha(f"bash {script}", str(project), False) == script_pin.UNPINNABLE
+
+
+def test_reattach_refreshes_the_stored_reason() -> None:
+    args = {
+        "agent_id": AGENT,
+        "cwd": "/tmp",
+        "raw_cmd": "bash x.sh",
+        "normalized_template": "bash x.sh",
+        "command_tier": 3,
+        "matched_rule_category": None,
+        "decision_path": ["fallthrough"],
+        "script_approval_sha256": script_pin.UNPINNABLE,
+    }
+    first, again = srv.db.create_or_reattach_prompt(**args, script_unpinnable_reason="old")
+    assert not again
+    assert first["script_unpinnable_reason"] == "old"
+    row, again = srv.db.create_or_reattach_prompt(**args, script_unpinnable_reason="new")
+    assert again
+    assert row["id"] == first["id"]
+    assert row["script_unpinnable_reason"] == "new"
+    assert row["script_approval_sha256"] == script_pin.UNPINNABLE
+    assert row["approve_decision"] is None
+
+
 def test_pending_never_analyzes_or_runs_anything(
     client: TestClient, home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

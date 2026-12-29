@@ -4601,15 +4601,17 @@ class _Analyzer:
                     return
                 if status == "stray":
                     line = _stray_source_line(text)
+                    if line is None:  # e.g. `source source`: no stray word can be located
+                        self.unpin("the script sources a file whose path is not a literal")
+                        return
                     where_ = "in " + (
                         f"`{posixpath.basename(real)[:60]}`"
                         if len(seen) > 1  # the first file scanned is the top-level script
                         else "the script"
                     )
-                    at = f" (line {line})" if line is not None else ""
                     self.unpin(
                         f"a `source` word appears outside a recognized source/. command "
-                        f"{where_}{at}; the script cannot be pinned, approve once instead"
+                        f"{where_} (line {line}); the script cannot be pinned, approve once instead"
                     )
                     return
                 for name in refs:

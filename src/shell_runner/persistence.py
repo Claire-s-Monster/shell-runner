@@ -1400,6 +1400,13 @@ class Persistence:
                 ),
             ).fetchone()
             reattached = found is not None
+            if found is not None:
+                # display only: a sourced file may have changed the diagnosis since
+                conn.execute(
+                    "UPDATE pending_prompts SET script_unpinnable_reason = ? "
+                    "WHERE id = ? AND script_unpinnable_reason IS NOT ?",
+                    (script_unpinnable_reason, found["id"], script_unpinnable_reason),
+                )
             prompt_id = (
                 found["id"]
                 if found is not None
