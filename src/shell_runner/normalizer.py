@@ -713,8 +713,14 @@ def _classify_token(
     canon = _canon_brace_home(tok)
     if canon != tok:
         if expanded:
-            canon_placeholder = _classify_token(canon, cwd, env, safe_domains, state, depth)
+            # Probe with isolated state: a discarded probe leaves no records or warnings,
+            # and a kept one is recorded under the supplied spelling, not the canonical one.
+            probe = _NormState(ansi_c=state.ansi_c)
+            canon_placeholder = _classify_token(canon, cwd, env, safe_domains, probe, depth)
             if canon_placeholder in _SENSITIVE_PLACEHOLDERS:
+                for w in probe.warnings:
+                    state.warn(w)
+                state.record(canon_placeholder, orig_tok)
                 return canon_placeholder
         else:
             tok = canon
@@ -1112,10 +1118,13 @@ def _normalize_segment(
 
         # Warn if glob appears as arg to a destructive verb
         # (a glob upgraded to a sensitive placeholder is still a glob: #258)
+        # A bare `$VAR` whose env value is a glob counts too (the value is what expands).
+        var_m = re.fullmatch(r"\$\{?(\w+)\}?", tok)
+        glob_src = env[var_m.group(1)] if var_m and env and var_m.group(1) in env else tok
         upgraded_glob = (
             classified in _SENSITIVE_PLACEHOLDERS
             and not tok.startswith(("'", '"'))
-            and _has_glob(tok)
+            and _has_glob(glob_src)
         )
         if (classified == "<glob>" or upgraded_glob) and verb in _DESTRUCTIVE_VERBS:
             state.warn("glob_in_destructive_position")

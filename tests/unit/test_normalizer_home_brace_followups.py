@@ -41,11 +41,12 @@ def test_env_value_brace_home_credential_keeps_sensitive_tier(verb: str) -> None
     assert _tier(f"{verb} $FOO", env) == _tier(f"{verb} $BAR", env)
 
 
-def test_env_assignment_prefix_brace_home_credential_tier() -> None:
-    brace = _tier("FOO=${HOME}/.ssh/id_rsa cmd", _env())
-    assert brace == _tier("FOO=$HOME/.ssh/id_rsa cmd", _env())
-    assert brace not in AUTO
+def test_env_assignment_argument_brace_home_credential_tier() -> None:
+    # (a leading `FOO=... cmd` assignment value is replaced by <arg> before path
+    # classification, so it cannot exercise ${HOME} canonicalization; only the
+    # argument form depends on the assigned path.)
     arg = "cmd FOO=${HOME}/.ssh/id_rsa"
+    assert _tier(arg, _env()) == _tier("cmd FOO=$HOME/.ssh/id_rsa", _env())
     assert normalize(arg, CWD, env=_env()).template == "cmd FOO=<cred_path>"
     assert _tier(arg, _env()) not in AUTO
 
@@ -93,9 +94,7 @@ def test_brace_home_same_template_and_tier_as_plain_home(verb: str, tail: str) -
 @pytest.mark.parametrize("raw", ["cat $HOMEFOO/x", "cat ${HOME}x/y", "cat ${X}/x", "cat ${USER}/x"])
 def test_lookalikes_stay_literal_and_not_auto(raw: str) -> None:
     template = normalize(raw, CWD, env=_env()).template
-    assert "<file_arg>" not in template
-    assert "<cwd_path>" not in template
-    assert "<home_path>" not in template
+    assert template == raw  # the operand is preserved verbatim, not rewritten
     assert _tier(raw, _env()) not in AUTO
 
 
@@ -123,6 +122,27 @@ def test_destructive_glob_warning_kept_on_credential_upgrade(root: str) -> None:
 def test_destructive_glob_warning_on_etc_glob() -> None:
     n = normalize("rm /etc/*", CWD, env=_env())
     assert "glob_in_destructive_position" in n.parse_warnings
+
+
+@pytest.mark.parametrize("value", ["$HOME/.ssh/*", "${HOME}/.ssh/*"])
+def test_destructive_glob_warning_kept_when_glob_comes_from_env(value: str) -> None:
+    env = _env(FOO=value)
+    n = normalize("rm $FOO", CWD, env=env)
+    assert n.template == "rm <cred_path>"
+    assert "glob_in_destructive_position" in n.parse_warnings
+    assert _tier("rm $FOO", env) not in AUTO
+
+
+def test_env_value_probe_leaves_no_metadata_when_discarded() -> None:
+    n = normalize("cat $FOO", CWD, env=_env(FOO="${HOME}/../notes"))
+    assert n.template == "cat ${HOME}/../notes"
+    assert n.placeholders == {}
+    assert "path_traversal_resolved" not in n.parse_warnings
+
+
+def test_env_value_sensitive_record_keeps_supplied_spelling() -> None:
+    n = normalize("cat $FOO", CWD, env=_env(FOO="${HOME}/.ssh/id_rsa"))
+    assert n.placeholders["<cred_path>"] == ["${HOME}/.ssh/id_rsa"]
 
 
 def test_non_destructive_verb_has_no_glob_warning() -> None:
