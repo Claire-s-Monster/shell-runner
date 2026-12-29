@@ -215,6 +215,9 @@ class PendingPromptDetail(BaseModel):
     # issue #153: the command has a usable approve_script pin (a script file whose content
     # can be bound); the banner offers "Approve script" only then.
     script_pinned: bool = False
+    # why approve_script is withheld when the command runs a script that cannot be pinned
+    # (bounded, no script content); null otherwise
+    script_unpinnable_reason: str | None = None
     # issue #157: spawn PATH dirs outside the trusted set that make approve_script unavailable
     # (null when none, and when the command is not otherwise script-approvable); the banner
     # trusts them via POST /extra_path_dirs

@@ -132,6 +132,24 @@ def script_pinned(prompt: Mapping[str, Any]) -> bool:
     )
 
 
+def script_unpinnable_note(prompt: Mapping[str, Any]) -> str | None:
+    """Caption for a prompt whose script cannot be pinned (Approve script withheld), else None.
+
+    The reason is stored with the prompt when it is created (script_unpinnable_reason); an
+    older row carries only the UNPINNABLE marker, so its caption is generic.
+    """
+    reason = prompt.get("script_unpinnable_reason")
+    if prompt.get("detach") or not (
+        prompt.get("script_approval_sha256") == _UNPINNABLE or (isinstance(reason, str) and reason)
+    ):
+        return None
+    if script_pinned(prompt):
+        return None
+    if isinstance(reason, str) and reason:
+        return f"Approve script unavailable: {reason[:200]}"
+    return "Approve script unavailable: the script cannot be pinned; approve once instead"
+
+
 MAX_PIN_LINES = 10  # per-file pin lines shown before "+K more"
 FOLDER_PIN_NOTE = (
     "re-prompts when the script, its same-type sibling files or the files it loads are "

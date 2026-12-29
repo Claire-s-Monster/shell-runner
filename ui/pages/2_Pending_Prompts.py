@@ -18,6 +18,7 @@ from ui.data import (
     routine_eligible_ids,
     script_pin_lines,
     script_pinned,
+    script_unpinnable_note,
 )
 from ui.refinement import (
     AnalysisError,
@@ -178,6 +179,9 @@ for p in prompts:
             if blocked:
                 st.caption(f"Template/global approval unavailable: {blocked}")
             pinned = script_pinned(p)
+            unpin_note = script_unpinnable_note(p)
+            if unpin_note:
+                st.caption(literal(unpin_note))
             if pinned:
                 # the approve_script pin snapshot (what Approve script binds), else the #95 pin
                 pin_lines, pin_hover = script_pin_lines(
