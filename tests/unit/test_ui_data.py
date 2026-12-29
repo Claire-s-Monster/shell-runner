@@ -258,7 +258,8 @@ def test_the_pending_page_offers_the_routine_button_behind_the_server_gate() -> 
     assert "pid in routine_ids and b6.button(" in page
     assert page.count("routine_eligible_ids(") == 1  # one bulk request, not one per prompt
     assert '_act(pid, "routine", reason)' in page
-    assert "Ask the agent to use the standard form, or log as a rule candidate" in page
+    assert "Approves this one run and records a routine vote" in page
+    assert "Creates no reusable rule" in page
 
 
 def _fake_http_response(payload: dict) -> MagicMock:

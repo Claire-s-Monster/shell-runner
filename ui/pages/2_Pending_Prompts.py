@@ -212,7 +212,10 @@ for p in prompts:
             if pid in routine_ids and b6.button(
                 "Routine",
                 key=f"routine_{pid}",
-                help="Ask the agent to use the standard form, or log as a rule candidate",
+                help=(
+                    "Approves this one run and records a routine vote (or asks the agent to "
+                    "use the standard form). Creates no reusable rule"
+                ),
             ):
                 _act(pid, "routine", reason)
             if b5.button("Deny", key=f"deny_{pid}"):

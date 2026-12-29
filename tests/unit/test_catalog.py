@@ -1,3 +1,4 @@
+import os
 import re
 
 import pytest
@@ -261,6 +262,99 @@ def test_codex_available_not_t2(form, codex_bin, tmp_path):
     result = classify(cmd, str(tmp_path), "focused-code-modifier")
     # T3 or stricter (T0 DENY, e.g. a pipe into sh, is stricter than T3)
     assert result.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+
+
+_CR_S = f"/tmp/claude-{os.getuid()}/s/scratchpad"
+_CR_BASE = f"codex-review --prompt-file {_CR_S}/p.md --out {_CR_S}/o.md"
+_CR_OK = [
+    _CR_BASE + " --model gpt-6.2-sol --cd {cwd}",
+    _CR_BASE + " --effort high --cd {cwd}",
+    _CR_BASE + " --model gpt-6.2-sol --effort medium --cd {cwd}",
+    _CR_BASE + " --effort low --cd {home}/proj",
+    _CR_BASE + " --cd {cwd}",
+]
+_CR_BAD = [
+    _CR_BASE,  # --cd is required (the wrapper refuses a call without it)
+    _CR_BASE + " --model gpt-6.2-sol",
+    _CR_BASE + " --effort high",
+    _CR_BASE + " --effort xhigh --cd {cwd}",
+    _CR_BASE + " --sandbox workspace-write",
+    _CR_BASE + " --extra",
+    _CR_BASE + " --effort extreme",
+    _CR_BASE + " --effort high --model gpt-6.2-sol",  # non-canonical order
+    _CR_BASE + " --model gpt-6.2",
+    _CR_BASE + " --model gpt-x-sol",
+    _CR_BASE + " --model '$(id)'",
+    _CR_BASE + " --model gpt-6.2-sol; id",
+    _CR_BASE + " --cd {home}/.ssh",
+    _CR_BASE + " --cd /etc",
+    _CR_BASE + " --cd /dev/shm",
+    _CR_BASE + " --cd /opt/x",
+    _CR_BASE + " --cd {cwd} --cd {cwd}",
+    _CR_BASE + " > {home}/x",
+    _CR_BASE + " | sh",
+    _CR_BASE + " && id",
+    _CR_BASE + " $(id)",
+    "codex-review --prompt-file /tmp/evil/p.md --out " + _CR_S + "/o.md",
+    "codex-review --prompt-file " + _CR_S + "/p.md --out /tmp/evil/o.md",
+    "codex-review --prompt-file /tmp/p.md --out /tmp/o.md",
+    "codex-review --prompt-file /tmp/claude-0/p.md --out /tmp/claude-0/o.md",
+    f"codex-review --prompt-file /tmp/claude-{os.getuid()} --out {_CR_S}/o.md",
+    f"codex-review --prompt-file /tmp/claude-{os.getuid()}/../evil/p --out {_CR_S}/o.md",
+    "codex-review --prompt-file {home}/p.md --out " + _CR_S + "/o.md",
+    "codex-review --prompt-file {cwd}/p.md --out {cwd}/o.md",
+    "codex-review --prompt-file {home}/.ssh/id_rsa --out " + _CR_S + "/o.md",
+    "codex-review --out " + _CR_S + "/o.md --prompt-file " + _CR_S + "/p.md",
+    "codex-review --prompt-file " + _CR_S + "/p.md",
+    "codex-review",
+    "codex-review --prompt-file '" + _CR_S + "/p.md; id' --out " + _CR_S + "/o.md",
+    "/tmp/evil/codex-review --prompt-file " + _CR_S + "/p.md --out " + _CR_S + "/o.md",
+    "./codex-review --prompt-file " + _CR_S + "/p.md --out " + _CR_S + "/o.md",
+    "other-tool --prompt-file " + _CR_S + "/p.md --out " + _CR_S + "/o.md",
+]
+
+
+def _cr_env(tmp_path, monkeypatch):
+    # HOME outside /tmp (a tmp_path home would classify as <tmp_path>); it need not exist
+    home = "/home/cr-test-user"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("HOME", home)
+    return home, str(work)
+
+
+@pytest.mark.parametrize("form", _CR_OK)
+def test_codex_review_t2(form, tmp_path, monkeypatch):
+    """#255: the canonical codex-review round shape is T2 (final tier)."""
+    home, work = _cr_env(tmp_path, monkeypatch)
+    result = classify(form.format(cwd=work, home=home), work, "focused-code-modifier")
+    assert result.command_tier == Tier.AUTO_CAPPED, result.decision_path
+    assert result.matched_rule is not None
+    assert result.matched_rule.category == "codex-gate"
+
+
+@pytest.mark.parametrize("form", _CR_BAD)
+def test_codex_review_not_t2(form, tmp_path, monkeypatch):
+    home, work = _cr_env(tmp_path, monkeypatch)
+    result = classify(form.format(cwd=work, home=home), work, "focused-code-modifier")
+    assert result.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+
+
+def test_codex_review_placeholders(tmp_path, monkeypatch):
+    home, work = _cr_env(tmp_path, monkeypatch)
+    n = normalize(_CR_BASE + " --model gpt-6.2-sol --effort high --cd " + work, work)
+    assert n.template == (
+        "codex-review --prompt-file <claude_scratch_path> --out <claude_scratch_path> "
+        "--model <codex_model> --effort high --cd <cwd_path>"
+    )
+    # the placeholders are verb- and flag-scoped
+    assert "<codex_model>" not in normalize("othertool --model gpt-6.2-sol", work).template
+    assert (
+        "<claude_scratch_path>"
+        not in normalize(f"othertool --prompt-file {_CR_S}/p", work).template
+    )
+    assert "<claude_scratch_path>" not in normalize(f"codex-review --cd {_CR_S}/p", work).template
+    assert "<codex_model>" not in normalize("codex-review --model gpt-6.2", work).template
 
 
 @pytest.mark.parametrize("sub", [".ssh/id_rsa", ".aws/credentials"])

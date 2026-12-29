@@ -100,7 +100,10 @@ ACTIONS = (
     (banner.TRUST_PATH, "Trust PATH dir"),  # only for rows with untrusted PATH dirs (#157)
 )
 BUTTON_LABELS = dict(ACTIONS)
-ROUTINE_TOOLTIP = "Ask the agent to use the standard form, or log as a rule candidate"
+ROUTINE_TOOLTIP = (
+    "Approves this one run and records a routine vote (or asks the agent to use the "
+    "standard form). Creates no reusable rule"
+)
 # Persistent grants: each asks for confirmation in a dialog first.
 CONFIRMED_DECISIONS = banner.TEMPLATE_DECISIONS | {banner.APPROVE_SCRIPT, banner.TRUST_PATH}
 PAN_STEP_PX = 3

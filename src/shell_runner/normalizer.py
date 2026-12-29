@@ -458,6 +458,7 @@ PATH_PLACEHOLDERS: tuple[str, ...] = (
     "<abs_path>",
     "<cred_path>",
     "<scratch_path>",
+    "<claude_scratch_path>",
     "<var_path>",
     "<glob>",
 )
@@ -556,6 +557,23 @@ def _is_codex_reason(tok: str) -> bool:
     if len(tok) < 2 or tok[0] != tok[-1] or tok[0] not in "'\"":
         return False
     return _CODEX_REASON_RE.fullmatch(tok[1:-1]) is not None
+
+
+# codex-review (#255): --model <allowlisted name> is emitted as <codex_model>; --prompt-file /
+# --out under the CURRENT user's Claude scratchpad (/tmp/claude-<uid>/<child>...) are emitted as
+# <claude_scratch_path>. Neither placeholder is produced for any other verb or text.
+CODEX_MODEL_PLACEHOLDER = "<codex_model>"
+CLAUDE_SCRATCH_PLACEHOLDER = "<claude_scratch_path>"
+_CODEX_MODEL_RE = re.compile(r"gpt-[0-9]+(?:\.[0-9]+)*-sol")
+
+
+def _is_claude_scratch(p: str, cwd: str, env: dict[str, str]) -> bool:
+    """True if p resolves (realpath) to a strict descendant of /tmp/claude-<current uid>/."""
+    if not is_scratch_path(p, cwd, env):
+        return False
+    abs_p = _resolve_abs(p, cwd, env.get("HOME", os.path.expanduser("~")))
+    parts = abs_p.split("/")  # ["", "tmp", "claude-<uid>", child, ...]
+    return len(parts) >= 4 and parts[2] == f"claude-{os.getuid()}"
 
 
 _QUOTED_PATH_PREFIXES = ("/", "~", "./", "../", "$HOME/", "${HOME}/")
@@ -1060,11 +1078,31 @@ def _normalize_segment(
             i += 1
             continue
 
+        # codex-review --model <allowlisted> (#255)
+        if (
+            verb == "codex-review"
+            and normalized
+            and normalized[-1] == "--model"
+            and _CODEX_MODEL_RE.fullmatch(tok)
+        ):
+            normalized.append(CODEX_MODEL_PLACEHOLDER)
+            i += 1
+            continue
+
         # Classify remaining tokens
         classified = _classify_token(tok, cwd, env, safe_domains, state, depth)
         classified = _refine_operand(
             verb, tok, classified, cwd, env, state, syntax_check=i >= operands_from
         )
+        if (
+            verb == "codex-review"
+            and classified == "<tmp_path>"
+            and normalized
+            and normalized[-1] in ("--prompt-file", "--out")
+            and _is_claude_scratch(tok, cwd, env)
+        ):
+            classified = CLAUDE_SCRATCH_PLACEHOLDER
+            state.record(classified, tok)
 
         # Warn if glob appears as arg to a destructive verb
         if classified == "<glob>" and verb in _DESTRUCTIVE_VERBS:
