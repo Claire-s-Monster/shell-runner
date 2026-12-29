@@ -3687,9 +3687,16 @@ def _installed_module_files(interp: str, name: str) -> tuple[list[str] | None, s
     return list(dict.fromkeys(os.path.realpath(f) for f in files)), ""
 
 
+class ModuleProbeSkippedError(Exception):
+    """Raised instead of running the `python -m` module probe when probing is disallowed."""
+
+
 class _Analyzer:
-    def __init__(self, cwd: str, *, resolve_heads: bool = False) -> None:
+    def __init__(
+        self, cwd: str, *, resolve_heads: bool = False, probe_modules: bool = True
+    ) -> None:
         self.cwd = cwd
+        self.probe_modules = probe_modules
         # issue #153 (approve_script only): also pin the file a bare / trusted-dir head runs
         self.resolve_heads = resolve_heads
         self.plan = Plan()
@@ -4618,6 +4625,8 @@ class _Analyzer:
 
         Resolved by the interpreter that will run it; only the entry point is pinned.
         """
+        if not self.probe_modules:
+            raise ModuleProbeSkippedError(name)  # running the interpreter is never read-only
         interp = _interpreter_path(self.cur_head, self.cwd, bool(self.bases))
         if interp is None:
             self.unpin(f"python -m {name!r}: the interpreter that runs it cannot be located")
@@ -5983,13 +5992,17 @@ class _Analyzer:
         return [*args[:pos], *rest] if sub == "run" else args
 
 
-def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> Plan:
+def analyze(
+    command: str, cwd: str, *, resolve_heads: bool = False, probe_modules: bool = True
+) -> Plan:
     """Which script files `command` runs (and whether that can be pinned).
 
     resolve_heads (approve_script only, issue #153): also count the file a bare or
     trusted-bin-dir head resolves to in a user tool dir (see resolve_head).
+    probe_modules=False: never run the interpreter to locate a `python -m` module; raise
+    ModuleProbeSkippedError instead (the read-only classify preview, issue #247).
     """
-    analyzer = _Analyzer(cwd, resolve_heads=resolve_heads)
+    analyzer = _Analyzer(cwd, resolve_heads=resolve_heads, probe_modules=probe_modules)
     outer: dict[str, str] | None = getattr(_SCANNED, "log", None)
     scanned: dict[str, str] = {}
     _SCANNED.log = scanned
@@ -6290,7 +6303,9 @@ def manifest_pins(command: str, cwd: str) -> dict[str, str] | None | str:
     return hashed[0] or None
 
 
-def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> ScriptPin | None:
+def compute_pin(
+    command: str, cwd: str, *, resolve_heads: bool = False, probe_modules: bool = True
+) -> ScriptPin | None:
     """Pin the script(s) `command` runs; None if it runs none.
 
     An unpinnable command gets the UNPINNABLE sentinel (it never matches). One script
@@ -6298,7 +6313,7 @@ def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> Scrip
     sorted (realpath, sha256) pairs, so a missing path that is created later changes it.
     resolve_heads: see analyze (approve_script pins only).
     """
-    plan = analyze(command, cwd, resolve_heads=resolve_heads)
+    plan = analyze(command, cwd, resolve_heads=resolve_heads, probe_modules=probe_modules)
     if plan.unpinnable or not plan.refs:
         return ScriptPin(UNPINNABLE, {}, ok=False) if plan.unpinnable else None
     stats: StatMap = {}
@@ -6432,10 +6447,11 @@ def pin_matches(command: str, cwd: str, expected_sha256: str) -> bool:
     return pin is not None and not pin.unpinnable and pin.ok and pin.sha256 == expected_sha256
 
 
-def approval_pin(command: str, cwd: str) -> ScriptPin | None:
+def approval_pin(command: str, cwd: str, *, probe_modules: bool = True) -> ScriptPin | None:
     """The pin an approve_script rule is keyed on (issue #153): compute_pin plus the file a
-    bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin."""
-    return compute_pin(command, cwd, resolve_heads=True)
+    bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin.
+    probe_modules=False: see analyze (raises ModuleProbeSkippedError rather than run anything)."""
+    return compute_pin(command, cwd, resolve_heads=True, probe_modules=probe_modules)
 
 
 def approval_pin_usable(pin: ScriptPin | None) -> bool:

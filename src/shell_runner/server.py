@@ -746,6 +746,38 @@ async def _apply_script_approval(
         return dataclasses.replace(cls, decision_path=(*cls.decision_path, RULE_REVOKED))
 
 
+def _script_approval_preview(
+    cls: ClassificationResult, command: str, cwd: str
+) -> tuple[ClassificationResult, str | None, int | None]:
+    """Read-only /classify preview of _apply_script_approval (issue #247). Blocking.
+
+    Same refusal gates and the same rule match as /execute, but nothing is executed: the pin
+    is computed without the `python -m` module probe, and a command that needs it reports
+    "unknown". Returns (cls, state, rule id); cls is promoted to AUTO_CAPPED only on a match,
+    as /execute would run it. Commands that do not prompt, or have no rule rows, are untouched
+    (nothing is hashed without rows).
+    """
+    if cls.tier not in (Tier.APPROVE_ONCE, Tier.ALWAYS_APPROVE):
+        return cls, None, None
+    if _script_approval_refusal(cls) is not None or script_pin.env_altering_reason(command):
+        return cls, None, None
+    if PERMISSIVENESS[Tier.AUTO_CAPPED] > _cap_permissiveness(cls.agent_cap):
+        return cls, None, None
+    rows = db.active_script_approvals(cls.template)
+    if not rows:
+        return cls, None, None
+    try:
+        pin = script_pin.approval_pin(command, cwd, probe_modules=False)
+    except script_pin.ModuleProbeSkippedError:
+        return cls, "unknown", int(rows[0]["id"])
+    if pin is not None and script_pin.approval_pin_usable(pin):
+        for row in rows:
+            if row["pin_sha256"] == pin.sha256 and _stored_paths(row["script_paths"]) == pin.paths:
+                promoted = dataclasses.replace(cls, tier=Tier.AUTO_CAPPED)
+                return promoted, "would_auto_run", int(row["id"])
+    return cls, "script_changed", int(rows[0]["id"])
+
+
 def _unpinnable_once(prompt: dict) -> bool:
     """Whether a consumed approval is an approve_once of a prompt stored as unpinnable
     (issue #177): the approver allowed one run knowing its content is not bound."""
@@ -2779,6 +2811,9 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
     cls = await offload.run_bounded(
         _apply_template_approval, cls, req.agent_id, req.cwd, command=req.command
     )
+    cls, script_state, script_id = await offload.run_bounded(
+        _script_approval_preview, cls, req.command, req.cwd
+    )
     _preview_map: dict[Tier, str] = {
         Tier.DENY: "would_deny",
         Tier.AUTO_LOG: "would_execute",
@@ -2818,6 +2853,10 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
             for s in cls.segments
         ],
         flag_notes=list(cls.flag_notes),
+        script_approval=cast(
+            Literal["would_auto_run", "script_changed", "unknown"] | None, script_state
+        ),
+        script_approval_id=script_id,
     )
 
 

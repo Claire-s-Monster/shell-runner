@@ -166,6 +166,13 @@ class ClassifyResponse(BaseModel):
     # issue #244: advisory notes for writes to policy.toml mode=flag protected paths;
     # never changes the decision or tier
     flag_notes: list[str] = []
+    # issue #247: read-only approve_script preview for a command that would otherwise prompt.
+    # "would_auto_run": a rule matches the current script pin (effective_tier is then
+    # AUTO_CAPPED, as for a template approval); "script_changed": the template has rules but
+    # none for the current script; "unknown": the match cannot be decided without running
+    # anything. None (the default): no script rule applies; nothing is hashed.
+    script_approval: Literal["would_auto_run", "script_changed", "unknown"] | None = None
+    script_approval_id: int | None = None
 
 
 class ScriptChange(BaseModel):
