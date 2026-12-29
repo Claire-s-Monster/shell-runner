@@ -101,8 +101,8 @@ ACTIONS = (
 )
 BUTTON_LABELS = dict(ACTIONS)
 ROUTINE_TOOLTIP = (
-    "Approves this one run and records a routine vote (or asks the agent to use the "
-    "standard form). Creates no reusable rule"
+    "Records a routine vote. If a standard form exists, asks the agent to use it and "
+    "nothing runs now; otherwise approves this one run. Creates no reusable rule"
 )
 # Persistent grants: each asks for confirmation in a dialog first.
 CONFIRMED_DECISIONS = banner.TEMPLATE_DECISIONS | {banner.APPROVE_SCRIPT, banner.TRUST_PATH}

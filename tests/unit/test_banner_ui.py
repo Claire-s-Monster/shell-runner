@@ -2066,7 +2066,9 @@ def test_the_routine_action_shows_only_for_eligible_prompts(
     assert eligible[banner.ROUTINE].sensitive
     assert eligible[banner.ROUTINE].label == "Routine"
     assert eligible[banner.ROUTINE].tooltip == banner_ui.ROUTINE_TOOLTIP
-    assert "Approves this one run and records a routine vote" in banner_ui.ROUTINE_TOOLTIP
+    assert "Records a routine vote" in banner_ui.ROUTINE_TOOLTIP
+    assert "nothing runs now" in banner_ui.ROUTINE_TOOLTIP
+    assert "otherwise approves this one run" in banner_ui.ROUTINE_TOOLTIP
     assert "Creates no reusable rule" in banner_ui.ROUTINE_TOOLTIP
     assert not plain[banner.ROUTINE].visible
     # the other actions and their layout are unchanged

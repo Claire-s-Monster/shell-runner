@@ -213,8 +213,9 @@ for p in prompts:
                 "Routine",
                 key=f"routine_{pid}",
                 help=(
-                    "Approves this one run and records a routine vote (or asks the agent to "
-                    "use the standard form). Creates no reusable rule"
+                    "Records a routine vote. If a standard form exists, asks the agent to use "
+                    "it and nothing runs now; otherwise approves this one run. "
+                    "Creates no reusable rule"
                 ),
             ):
                 _act(pid, "routine", reason)
