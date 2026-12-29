@@ -138,6 +138,7 @@ def test_env_value_probe_leaves_no_metadata_when_discarded() -> None:
     assert n.template == "cat ${HOME}/../notes"
     assert n.placeholders == {}
     assert "path_traversal_resolved" not in n.parse_warnings
+    assert _tier("cat $FOO", _env(FOO="${HOME}/../notes")) not in AUTO
 
 
 def test_env_value_sensitive_record_keeps_supplied_spelling() -> None:
@@ -162,3 +163,7 @@ def test_traversal_warning_on_sensitive_glob_root(cmd: str, placeholder: str) ->
     n = normalize(cmd, CWD, env=_env())
     assert n.template == f"ls {placeholder}"
     assert "path_traversal_resolved" in n.parse_warnings
+    # final approval tier: a sensitive glob root is never auto-run
+    assert _tier(cmd, _env()) not in AUTO
+    if "HOME" in cmd and "{" in cmd:
+        assert _tier(cmd, _env()) == _tier(cmd.replace("${HOME}", "$HOME"), _env())
