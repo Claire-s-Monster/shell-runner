@@ -88,7 +88,7 @@ def _add_rule(db: Persistence, command: str, cwd: Path, *, pin_of: str | None = 
             (template, pin.sha256, pin.paths_json),
         )
         conn.execute(
-            "INSERT INTO prompt_decisions (prompt_id, decided_at, requested_decision, "
+            "INSERT OR IGNORE INTO prompt_decisions (prompt_id, decided_at, requested_decision, "
             "effective_decision, prompt_state, prompt_updated, revoked_rules) "
             "VALUES ('raw-src', 'now', 'approve_script', 'approve_script', 'live', 1, 0)"
         )
@@ -120,10 +120,15 @@ def test_no_rows_hashes_nothing(
     client: TestClient, script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def _boom(*_a: Any, **_k: Any) -> None:
-        raise AssertionError("pin computed without rows")
+        raise AssertionError("script hashed or pinned without rows")
 
+    # instrument the hashing itself, not only approval_pin: nothing under /classify may hash
     monkeypatch.setattr(script_pin, "approval_pin", _boom)
+    monkeypatch.setattr(script_pin, "compute_pin", _boom)
+    monkeypatch.setattr(script_pin, "_file_sha256", _boom)
     assert _classify(client, CMD, tmp_path)["script_approval"] is None
+    cls = classify(CMD, str(tmp_path), AGENT)  # the helper in isolation
+    assert srv._script_approval_preview(cls, CMD, str(tmp_path)) == (cls, None, None)
 
 
 def test_matching_rule_is_reported_and_would_execute(
@@ -218,6 +223,137 @@ def test_preview_never_runs_anything_for_a_module_probe(
     body = _classify(client, cmd, tmp_path)
     assert body["script_approval"] == "unknown"
     assert body["decision_preview"] == "would_prompt"
+
+
+def _no_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("a refused request was hashed")
+
+    monkeypatch.setattr(script_pin, "approval_pin", _boom)
+    monkeypatch.setattr(script_pin, "_file_sha256", _boom)
+
+
+def test_banned_command_is_denied_and_never_previewed(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_rule(db, CMD, tmp_path)
+    monkeypatch.setattr(db, "get_deny_ban", lambda _cmd: {"command_key": "x"})
+    _no_hashing(monkeypatch)
+    body = _classify(client, CMD, tmp_path)
+    assert body["decision_preview"] == "would_deny"
+    assert body["banned"] is True
+    assert body["script_approval"] is None
+    assert body["effective_tier"] != 2
+
+
+def test_invalid_cwd_is_denied_and_never_previewed(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_rule(db, CMD, tmp_path)
+    _no_hashing(monkeypatch)
+    body = _classify(client, CMD, tmp_path / "missing")
+    assert body["cwd_error"]
+    assert body["decision_preview"] == "would_deny"
+    assert body["script_approval"] is None
+    assert body["effective_tier"] != 2
+
+
+def test_too_many_rows_is_unknown_without_hashing(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_rule(db, CMD, tmp_path)
+    template = classify(CMD, str(tmp_path), AGENT).template
+    with sqlite3.connect(db.db_path) as conn:
+        for i in range(srv.PREVIEW_MAX_ROWS):  # distinct pins: one more than the cap in all
+            conn.execute(
+                "INSERT INTO script_approvals (template, pin_sha256, script_paths, created_at, "
+                "source_prompt_id) VALUES (?, ?, '{}', 'now', 'raw-src')",
+                (template, f"pin-{i}"),
+            )
+    _no_hashing(monkeypatch)
+    body = _classify(client, CMD, tmp_path)
+    assert body["script_approval"] == "unknown"
+    assert body["decision_preview"] == "would_prompt"
+
+
+@pytest.mark.parametrize("bound", ["PREVIEW_MAX_BYTES", "PREVIEW_DEADLINE_S"])
+def test_exhausted_byte_or_time_bound_is_unknown(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bound: str,
+) -> None:
+    _add_rule(db, CMD, tmp_path)
+    monkeypatch.setattr(srv, bound, 0 if bound == "PREVIEW_MAX_BYTES" else -1.0)
+    body = _classify(client, CMD, tmp_path)
+    assert body["script_approval"] == "unknown"
+    assert body["decision_preview"] == "would_prompt"
+    assert body["effective_tier"] != 2
+
+
+def test_preview_bound_stops_a_long_hash_on_its_own_deadline(tmp_path: Path) -> None:
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * (1 << 20))
+    budget = [1 << 30]
+    with script_pin.preview_bound(60.0, 1 << 30):
+        assert script_pin._file_sha256(str(big), budget) not in script_pin._UNHASHED
+    with script_pin.preview_bound(60.0, 1 << 10), pytest.raises(script_pin.PreviewBoundError):
+        script_pin._file_sha256(str(big), budget)
+    with script_pin.preview_bound(-1.0, 1 << 30), pytest.raises(script_pin.PreviewBoundError):
+        script_pin._file_sha256(str(big), budget)
+    # outside the context nothing is bounded
+    assert script_pin._file_sha256(str(big), budget) not in script_pin._UNHASHED
+
+
+def test_shed_or_timed_out_preview_fails_closed_and_still_answers(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_rule(db, CMD, tmp_path)
+    real = srv.offload.run_bounded
+
+    async def _shed(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn is srv._script_approval_preview:
+            raise srv.offload.OffloadTimeout("shed")
+        return await real(fn, *args, **kwargs)
+
+    monkeypatch.setattr(srv.offload, "run_bounded", _shed)
+    body = _classify(client, CMD, tmp_path)
+    assert body["script_approval"] == "unknown"
+    assert body["decision_preview"] == "would_prompt"
+    assert body["effective_tier"] != 2
+
+
+def test_rule_revoked_after_the_rows_were_read_is_not_promoted(
+    client: TestClient,
+    db: Persistence,
+    script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_rule(db, CMD, tmp_path)
+    monkeypatch.setattr(db, "rule_still_active", lambda _kind, _id: False)
+    body = _classify(client, CMD, tmp_path)
+    assert body["script_approval"] == "unknown"
+    assert body["script_approval_id"] is None
+    assert body["effective_tier"] != 2
 
 
 def test_execute_still_auto_runs_an_approved_script_and_prompts_on_change(
