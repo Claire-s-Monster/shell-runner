@@ -558,6 +558,34 @@ def _is_codex_reason(tok: str) -> bool:
     return _CODEX_REASON_RE.fullmatch(tok[1:-1]) is not None
 
 
+_SENSITIVE_PLACEHOLDERS = ("<cred_path>", "<etc_path>", "<system_path>")
+
+#: Bound on chained `$VAR` -> value expansions (a self-reference never terminates).
+_MAX_ENV_EXPANSION_DEPTH = 8
+
+
+def _has_glob(tok: str) -> bool:
+    """True when the token contains `*`, `?` or an unescaped `[`."""
+    return any(c in tok for c in "*?") or re.search(r"(?<!\\)\[", tok) is not None
+
+
+def _glob_root_placeholder(root: str, cwd: str, env: dict[str, str]) -> str | None:
+    """Sensitive placeholder for the fixed root of a glob token, else None.
+
+    Only `$HOME/...` (a real home reference) is rooted at home. A lookalike such as
+    `$HOMEFOO/.ssh/` is not, but it is still checked as home + tail, the way it was
+    resolved before #257, so it never ends up less sensitive than it was.
+    """
+    if root.startswith(("/", "~")) or _is_home_ref(root.rstrip("/") or root):
+        probe = root
+    elif root.startswith("$HOME") and not root.startswith("$HOME/"):
+        probe = env.get("HOME", os.path.expanduser("~")) + root[5:]
+    else:
+        return None
+    rooted = classify_path(probe, cwd, env)
+    return rooted if rooted in _SENSITIVE_PLACEHOLDERS else None
+
+
 _QUOTED_PATH_PREFIXES = ("/", "~", "./", "../", "$HOME/", "${HOME}/")
 _QUOTED_PATH_FORBIDDEN = frozenset("{}|;&<>()`*?[")
 _QUOTED_PATH_UPGRADES = frozenset({"<cred_path>", "<etc_path>", "<system_path>", "<var_path>"})
@@ -605,8 +633,16 @@ def _classify_token(
     safe_domains: frozenset[str],
     state: _NormState,
     depth: int = 0,
+    *,
+    expanded: bool = False,
+    expand_depth: int = 0,
 ) -> str:
-    """Classify a single token, returning its placeholder or literal form."""
+    """Classify a single token, returning its placeholder or literal form.
+
+    `expanded` marks a token that is an environment-variable VALUE (data, not shell
+    syntax): a `${HOME}` inside it is never rewritten to `$HOME`, so it can only gain a
+    sensitive placeholder, never a looser one (#258).
+    """
     # 1. Already-replaced placeholder (preserve)
     if tok.startswith("<") and tok.endswith(">"):
         return tok
@@ -661,8 +697,21 @@ def _classify_token(
     if var_match:
         name = var_match.group(1)
         if env and name in env:
-            # Expand and re-classify
-            return _classify_token(env[name], cwd, env, safe_domains, state, depth)
+            # Expand and re-classify. Self/mutual references ($P='$P') must terminate:
+            # past the bound the token is opaque and the command is floored at T3.
+            if expand_depth >= _MAX_ENV_EXPANSION_DEPTH:
+                state.warn(EMBEDDED_SUBSTITUTION)
+                return "<var>"
+            return _classify_token(
+                env[name],
+                cwd,
+                env,
+                safe_domains,
+                state,
+                depth,
+                expanded=True,
+                expand_depth=expand_depth + 1,
+            )
         state.warn("unknown_var")
         return "<var>"
 
@@ -676,28 +725,52 @@ def _classify_token(
 
     # 7b. `${HOME}` / `${HOME}/rest` -> `$HOME` / `$HOME/rest` before glob and path
     # classification, so `${HOME}/.ssh/*` is rooted like `$HOME/.ssh/*` (#254).
-    tok = _canon_brace_home(tok)
+    # An env VALUE is data: it keeps a sensitive placeholder but is never loosened (#258).
+    orig_tok = tok
+    canon = _canon_brace_home(tok)
+    if canon != tok:
+        if expanded:
+            # Probe with isolated state: a discarded probe leaves no records or warnings,
+            # and a kept one is recorded under the supplied spelling, not the canonical one.
+            probe = _NormState(ansi_c=state.ansi_c)
+            canon_placeholder = _classify_token(canon, cwd, env, safe_domains, probe, depth)
+            if canon_placeholder in _SENSITIVE_PLACEHOLDERS:
+                for w in probe.warnings:
+                    state.warn(w)
+                state.record(canon_placeholder, orig_tok)
+                # `$HOME` inside a larger word is floored at T3 when written directly
+                # (#117); the same value reached through `$VAR` must not be looser.
+                state.warn(EMBEDDED_SUBSTITUTION)
+                return canon_placeholder
+        else:
+            tok = canon
 
     # 8. Glob (contains *, ?, or unescaped [)
-    if any(c in tok for c in "*?") or re.search(r"(?<!\\)\[", tok):
+    if _has_glob(tok):
         # A glob rooted in a credential or system tree keeps that placeholder, so no rule
         # that accepts <glob> (ls, stat, du, find) can auto-run `ls ~/.ssh/*`.
-        root = re.split(r"[*?\[]", tok, maxsplit=1)[0]
-        if root.startswith(("/", "~", "$HOME")):
-            rooted = classify_path(root, cwd, env)
-            if rooted in ("<cred_path>", "<etc_path>", "<system_path>"):
-                state.record(rooted, tok)
+        # Every glob-char position is a candidate root (an escaped `\[` is literal, so
+        # the real root can lie past it); the first sensitive interpretation wins.
+        for m in re.finditer(r"[*?\[]", tok):
+            root = tok[: m.start()]
+            rooted = _glob_root_placeholder(root, cwd, env)
+            if rooted is not None:
+                if "../" in root:
+                    state.warn("path_traversal_resolved")
+                state.record(rooted, orig_tok)
                 return rooted
         return "<glob>"
 
     # 9. Path (starts with /, ./, ../, ~/, ~, ., .., or $HOME / ${HOME})
     if tok.startswith(("/", "./", "../", "~/")) or tok in (".", "..", "~") or _is_home_ref(tok):
-        original = tok
+        original = orig_tok
         placeholder = classify_path(tok, cwd, env)
         # A $VAR / $(cmd) inside the path (already swapped for a sentinel) means the
         # real path is unknown: outside cwd/tmp it must not look like a plain path.
         if _has_subst(tok) and placeholder in ("<home_path>", "<abs_path>"):
             placeholder = "<var_path>"
+        if expanded and "$" in tok and placeholder in _SENSITIVE_PLACEHOLDERS:
+            state.warn(EMBEDDED_SUBSTITUTION)  # same floor as the direct `$HOME/..` form
         # Warn if path traversal was present
         if "../" in tok or tok.startswith(".."):
             state.warn("path_traversal_resolved")
@@ -716,7 +789,18 @@ def _classify_token(
         key, _, value = tok.partition("=")
         if re.fullmatch(r"\w+", key):
             classified_value = (
-                _classify_token(value, cwd, env, safe_domains, state, depth) if value else "<arg>"
+                _classify_token(
+                    value,
+                    cwd,
+                    env,
+                    safe_domains,
+                    state,
+                    depth,
+                    expanded=expanded,
+                    expand_depth=expand_depth,
+                )
+                if value
+                else "<arg>"
             )
             return f"{key}={classified_value}"
 
@@ -926,6 +1010,9 @@ def _refine_operand(
         verb in _SCRATCH_WRITE_VERBS
         and classified == "<tmp_path>"
         and is_scratch_path(tok, cwd, env)
+        # `$HOME` and `${HOME}` must agree; the brace form is <tmp_path> (stricter), so a
+        # home-relative operand is never scratch (HOME is not forwarded to the child).
+        and not tok.startswith(("$HOME", "${HOME}"))
     ):
         classified = "<scratch_path>"
         state.record(classified, tok)
@@ -1067,7 +1154,16 @@ def _normalize_segment(
         )
 
         # Warn if glob appears as arg to a destructive verb
-        if classified == "<glob>" and verb in _DESTRUCTIVE_VERBS:
+        # (a glob upgraded to a sensitive placeholder is still a glob: #258)
+        # A bare `$VAR` whose env value is a glob counts too (the value is what expands).
+        var_m = re.fullmatch(r"\$\{?(\w+)\}?", tok)
+        glob_src = env[var_m.group(1)] if var_m and env and var_m.group(1) in env else tok
+        upgraded_glob = (
+            classified in _SENSITIVE_PLACEHOLDERS
+            and not tok.startswith(("'", '"'))
+            and _has_glob(glob_src)
+        )
+        if (classified == "<glob>" or upgraded_glob) and verb in _DESTRUCTIVE_VERBS:
             state.warn("glob_in_destructive_position")
 
         normalized.append(classified)
