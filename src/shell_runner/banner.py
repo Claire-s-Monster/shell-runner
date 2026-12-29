@@ -91,6 +91,8 @@ class BannerRow:
     label_args: tuple[object, object] = field(default=(None, None), compare=False, repr=False)
     # issue #153: the prompt has a usable script pin, so "Approve script" is offered
     script_pinned: bool = False
+    # why "Approve script" is withheld for an unpinnable script (server-supplied, cleaned)
+    script_unpinnable_reason: str | None = None
     # issue #157: spawn PATH dirs outside the trusted set; approve_script is unavailable until
     # they are trusted ("Trust PATH dir")
     untrusted_path_dirs: list[str] = field(default_factory=list)
@@ -358,6 +360,10 @@ def _script_links(raw: object) -> dict[str, str]:
 
 def _pin_digest(raw: object) -> str:
     return clean(raw) if isinstance(raw, str) else ""
+
+
+def _unpin_reason(raw: object) -> str | None:
+    return (clean(raw)[:200] or None) if isinstance(raw, str) else None
 
 
 def _omitted_count(raw: object) -> int:
@@ -650,6 +656,7 @@ def _row(raw: Mapping[str, Any], resolve: bool = True) -> BannerRow | None:
         source_full=_compose_label(None, agent_id, cwd, DETAIL_LIMIT),
         label_args=(agent_id, cwd),
         script_pinned=raw.get("script_pinned") is True and raw.get("detach") is not True,
+        script_unpinnable_reason=_unpin_reason(raw.get("script_unpinnable_reason")),
         untrusted_path_dirs=_untrusted_dirs(raw.get("untrusted_path_dirs")),
         script_pins=_script_pins(raw.get("script_pins")),
         script_change=_script_change(raw.get("script_change")),

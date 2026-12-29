@@ -579,27 +579,48 @@ def _script_changed_why(snap: _RuleSnapshot | None, pins: dict[str, str] | None)
     return f"; not approved: {detail}{_SCRIPT_CHANGED_TAIL}" if detail else _SCRIPT_CHANGED_WHY
 
 
-def _approval_pin_state(command: str, cwd: str, detach: bool) -> tuple[str | None, str | None]:
-    """(approve_script pin, its {realpath: sha256} JSON) recorded on a new prompt. Blocking:
-    run in a thread.
+def _approval_pin_full(
+    command: str, cwd: str, detach: bool
+) -> tuple[str | None, str | None, str | None]:
+    """(approve_script pin, its {realpath: sha256} JSON, why it is UNPINNABLE) recorded on a
+    new prompt. Blocking: run in a thread.
 
     The pin is None: nothing to pin, a detached run, or an env-altering command (never
     script-approvable). UNPINNABLE: the command runs a script whose content cannot be bound.
-    The JSON map is set only for a usable pin; it is what the approver is shown.
+    The JSON map is set only for a usable pin; it is what the approver is shown. The reason
+    (display only, #248) comes from the same analysis, so /pending never re-analyzes.
     """
     if detach or script_pin.env_altering_reason(command) is not None:
-        return None, None
+        return None, None, None
     pin = script_pin.approval_pin(command, cwd)
     if pin is None:
-        return None, None
+        return None, None, None
     if not script_pin.approval_pin_usable(pin):
-        return script_pin.UNPINNABLE, None
-    return pin.sha256, pin.paths_json
+        return script_pin.UNPINNABLE, None, pin.reason or script_pin.UNPIN_REASON_GENERIC
+    return pin.sha256, pin.paths_json, None
+
+
+def _approval_pin_state(command: str, cwd: str, detach: bool) -> tuple[str | None, str | None]:
+    """(approve_script pin, its {realpath: sha256} JSON) recorded on a new prompt."""
+    return _approval_pin_full(command, cwd, detach)[:2]
 
 
 def _approval_pin_sha(command: str, cwd: str, detach: bool) -> str | None:
     """The approve_script pin recorded on a new prompt (see _approval_pin_state)."""
     return _approval_pin_state(command, cwd, detach)[0]
+
+
+def _stored_unpin_reason(
+    detach: bool, cls: ClassificationResult, pin_reason: str | None
+) -> str | None:
+    """The display reason stored with a prompt whose script approval is withheld because the
+    script cannot be bound (#248): the pin analysis' reason, or a generic one for a command
+    the classifier already found unpinnable. None otherwise."""
+    if detach:
+        return None
+    if pin_reason:
+        return pin_reason
+    return script_pin.UNPIN_REASON_GENERIC if cls.script_unpinnable else None
 
 
 def _untrusted_dirs_for(command: str, cwd: str, no_pin: bool) -> list[str] | None:
@@ -1287,9 +1308,10 @@ async def _reprompt_script_changed(
     is created so the approver can review the new content.
     """
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
-    approval_sha, approval_paths = await asyncio.to_thread(
-        _approval_pin_state, req.command, req.cwd, _no_script_pin(req, cls)
+    approval_sha, approval_paths, pin_reason = await asyncio.to_thread(
+        _approval_pin_full, req.command, req.cwd, _no_script_pin(req, cls)
     )
+    unpin_reason = _stored_unpin_reason(req.detach, cls, pin_reason)
     untrusted_dirs = await asyncio.to_thread(
         _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
     )
@@ -1319,6 +1341,7 @@ async def _reprompt_script_changed(
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
         script_approval_paths=approval_paths,
+        script_unpinnable_reason=unpin_reason,
         untrusted_path_dirs=untrusted_dirs,
     )
     refused = cls.script_unpinnable or (
@@ -2637,9 +2660,10 @@ async def _execute_classified(
     # T3/T4 — re-attach to an identical open prompt or create one (issue #119); the pin
     # is computed before the transaction, compared inside it.
     pin = await asyncio.to_thread(script_pin.compute_pin, req.command, req.cwd)
-    approval_sha, approval_paths = await asyncio.to_thread(
-        _approval_pin_state, req.command, req.cwd, _no_script_pin(req, cls)
+    approval_sha, approval_paths, pin_reason = await asyncio.to_thread(
+        _approval_pin_full, req.command, req.cwd, _no_script_pin(req, cls)
     )
+    unpin_reason = _stored_unpin_reason(req.detach, cls, pin_reason)
     untrusted_dirs = await asyncio.to_thread(
         _untrusted_dirs_for, req.command, req.cwd, _no_script_pin(req, cls)
     )
@@ -2665,6 +2689,7 @@ async def _execute_classified(
         script_paths=pin.paths_json if pin else None,
         script_approval_sha256=approval_sha,
         script_approval_paths=approval_paths,
+        script_unpinnable_reason=unpin_reason,
         untrusted_path_dirs=untrusted_dirs,
         wait_secret_sha=_secret_sha(wait_secret),
     )
@@ -3044,6 +3069,15 @@ async def _routine_outcome(prompt: dict) -> RoutineOutcome:
     return RoutineOutcome(True, suggestion.canonical(), suggestion.to_json())
 
 
+def _stored_reason(row: dict) -> str | None:
+    """The reason stored with the prompt when it was created (#248), for display. Reads only
+    the row: /pending never analyzes a script or runs a probe."""
+    reason = row.get("script_unpinnable_reason")
+    if row.get("detach") or not isinstance(reason, str) or not reason:
+        return None
+    return script_pin.display_text(reason)[: script_pin.UNPIN_REASON_MAX]
+
+
 def _prompt_detail(
     row: dict,
     script_rules: dict[str, list[dict] | None] | None = None,
@@ -3092,6 +3126,7 @@ def _prompt_detail(
             not row.get("detach")
             and row.get("script_approval_sha256") not in (None, script_pin.UNPINNABLE)
         ),
+        script_unpinnable_reason=_stored_reason(row),
         untrusted_path_dirs=_stored_dirs(row.get("untrusted_path_dirs")),
         script_pins=pins,
         script_pins_omitted=max(0, total_pins - MAX_PENDING_PINS),
@@ -3718,9 +3753,10 @@ async def _refresh_prompt_path_state(prompt: dict) -> None:
         command, cwd = prompt["raw_cmd"], prompt["cwd"]
         cls = await offload.classify_async(command, cwd, prompt["agent_id"])
         no_pin = bool(prompt["detach"]) or _script_approval_refusal(cls) is not None
-        approval_sha, approval_paths = await asyncio.to_thread(
-            _approval_pin_state, command, cwd, no_pin
+        approval_sha, approval_paths, pin_reason = await asyncio.to_thread(
+            _approval_pin_full, command, cwd, no_pin
         )
+        unpin_reason = _stored_unpin_reason(bool(prompt["detach"]), cls, pin_reason)
         dirs = await asyncio.to_thread(_untrusted_dirs_for, command, cwd, no_pin)
         done = await asyncio.to_thread(
             db.set_prompt_path_state,
@@ -3728,6 +3764,7 @@ async def _refresh_prompt_path_state(prompt: dict) -> None:
             untrusted_path_dirs=dirs,
             script_approval_sha256=approval_sha,
             script_approval_paths=approval_paths,
+            script_unpinnable_reason=unpin_reason,
             expected=(prompt.get("untrusted_path_dirs"), prompt.get("script_approval_sha256")),
         )
         if done:
