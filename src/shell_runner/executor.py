@@ -829,6 +829,38 @@ def untrusted_path_dirs() -> list[str]:
     return out
 
 
+def resolve_trusted_executable(name: str) -> str | None:
+    """Realpath of the file the spawn PATH would run for the bare command `name`, but only
+    when that resolution is provably trusted; None otherwise (fail closed). Used by rules
+    that bind a verb by basename (codex-gate, #255), where a same-named executable in an
+    earlier, writable PATH dir would otherwise run unprompted.
+
+    Walks spawn_path() in order. An empty or relative entry, or an untrusted entry
+    (untrusted_path_dirs) at or before the first hit, refuses. The hit's realpath must sit in
+    a dir chain nobody else can write, and be owned by root or the server user and not
+    group/world-writable."""
+    if not name or "/" in name:
+        return None
+    untrusted = set(untrusted_path_dirs())
+    for entry in spawn_path().split(":"):
+        if not entry.startswith("/") or entry in untrusted:
+            return None
+        cand = os.path.join(entry, name)
+        if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+            continue
+        real = os.path.realpath(cand)
+        try:
+            st = _stat_path(real)
+        except OSError:
+            return None
+        if unsafe_chain_reason(os.path.dirname(real)) is not None:
+            return None
+        if st.st_uid not in (0, os.geteuid()) or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return None
+        return real
+    return None
+
+
 def _build_env(env_passthrough: list[str] | None) -> dict[str, str]:
     """Restricted child environment: allowlisted vars, plus extra PATH dirs."""
     allowed = env_passthrough if env_passthrough is not None else DEFAULT_ENV_PASSTHROUGH

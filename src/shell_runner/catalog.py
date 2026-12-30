@@ -703,6 +703,18 @@ T2_AUTO_CAPPED: list[Rule] = [
         "codex-gate",
         reason="codex-available --for review|implement or --mark-failed with a vetted reason",
     ),
+    # codex-review round (#255): canonical flag order only. prompt-file/out must be under the
+    # current user's Claude scratchpad (<claude_scratch_path>, never plain <tmp_path>); model is
+    # an allowlisted name (<codex_model>); --cd takes only <cwd_path>/<home_path> (never
+    # cred/etc/system/abs). No other flag or operand matches.
+    Rule(
+        r"^codex-review --prompt-file <claude_scratch_path> --out <claude_scratch_path>"
+        r"(?: --model <codex_model>)?(?: --effort (?:low|medium|high))?"
+        r" --cd (?:<cwd_path>|<home_path>)$",
+        Tier.AUTO_CAPPED,
+        "codex-gate",
+        reason="codex-review round: scratchpad prompt/out, allowlisted model, bounded flags",
+    ),
     # Safe gh CLI read-ops
     Rule(
         r"^gh\s+(pr|issue|run|workflow|repo)\s+(view|list|status)(\s+\S+)*$",

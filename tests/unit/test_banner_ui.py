@@ -2065,9 +2065,11 @@ def test_the_routine_action_shows_only_for_eligible_prompts(
     assert eligible[banner.ROUTINE].visible
     assert eligible[banner.ROUTINE].sensitive
     assert eligible[banner.ROUTINE].label == "Routine"
-    assert eligible[banner.ROUTINE].tooltip == (
-        "Ask the agent to use the standard form, or log as a rule candidate"
-    )
+    assert eligible[banner.ROUTINE].tooltip == banner_ui.ROUTINE_TOOLTIP
+    assert "Records a routine vote" in banner_ui.ROUTINE_TOOLTIP
+    assert "nothing runs now" in banner_ui.ROUTINE_TOOLTIP
+    assert "otherwise approves this one run" in banner_ui.ROUTINE_TOOLTIP
+    assert "Creates no reusable rule" in banner_ui.ROUTINE_TOOLTIP
     assert not plain[banner.ROUTINE].visible
     # the other actions and their layout are unchanged
     for decision in (banner.APPROVE_ONCE, banner.DENY, *banner.TEMPLATE_DECISIONS):

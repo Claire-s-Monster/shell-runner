@@ -1,7 +1,11 @@
+import os
 import re
+import shutil
+from pathlib import Path
 
 import pytest
 
+from shell_runner import normalizer
 from shell_runner.catalog import (
     T0_DENY,
     T1_AUTO_LOG,
@@ -12,7 +16,7 @@ from shell_runner.catalog import (
     compiled_for,
 )
 from shell_runner.classifier import classify
-from shell_runner.normalizer import normalize
+from shell_runner.normalizer import _claude_scratch_root, normalize
 
 
 def test_all_rules_compile():
@@ -261,6 +265,287 @@ def test_codex_available_not_t2(form, codex_bin, tmp_path):
     result = classify(cmd, str(tmp_path), "focused-code-modifier")
     # T3 or stricter (T0 DENY, e.g. a pipe into sh, is stricter than T3)
     assert result.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+
+
+_CR_S = f"/tmp/claude-{os.getuid()}/s/scratchpad"
+_CR_BASE = f"codex-review --prompt-file {_CR_S}/p.md --out {_CR_S}/o.md"
+_CR_OK = [
+    _CR_BASE + " --model gpt-6.2-sol --cd {cwd}",
+    _CR_BASE + " --effort high --cd {cwd}",
+    _CR_BASE + " --model gpt-6.2-sol --effort medium --cd {cwd}",
+    _CR_BASE + " --effort low --cd {home}/proj",
+    _CR_BASE + " --cd {cwd}",
+]
+_CR_BAD = [
+    _CR_BASE,  # --cd is required (the wrapper refuses a call without it)
+    _CR_BASE + " --model gpt-6.2-sol",
+    _CR_BASE + " --effort high",
+    _CR_BASE + " --effort xhigh --cd {cwd}",
+    _CR_BASE + " --sandbox workspace-write",
+    _CR_BASE + " --extra",
+    _CR_BASE + " --effort extreme",
+    _CR_BASE + " --effort high --model gpt-6.2-sol",  # non-canonical order
+    _CR_BASE + " --model gpt-6.2",
+    _CR_BASE + " --model gpt-x-sol",
+    _CR_BASE + " --model '$(id)'",
+    _CR_BASE + " --model gpt-6.2-sol; id",
+    _CR_BASE + " --cd {home}/.ssh",
+    _CR_BASE + " --cd /etc",
+    _CR_BASE + " --cd /dev/shm",
+    _CR_BASE + " --cd /opt/x",
+    _CR_BASE + " --cd {cwd} --cd {cwd}",
+    _CR_BASE + " > {home}/x",
+    _CR_BASE + " | sh",
+    _CR_BASE + " && id",
+    _CR_BASE + " $(id)",
+    "codex-review --prompt-file /tmp/evil/p.md --out " + _CR_S + "/o.md",
+    "codex-review --prompt-file " + _CR_S + "/p.md --out /tmp/evil/o.md",
+    "codex-review --prompt-file /tmp/p.md --out /tmp/o.md",
+    "codex-review --prompt-file /tmp/claude-0/p.md --out /tmp/claude-0/o.md",
+    f"codex-review --prompt-file /tmp/claude-{os.getuid()} --out {_CR_S}/o.md",
+    f"codex-review --prompt-file /tmp/claude-{os.getuid()}/../evil/p --out {_CR_S}/o.md",
+    "codex-review --prompt-file {home}/p.md --out " + _CR_S + "/o.md",
+    "codex-review --prompt-file {cwd}/p.md --out {cwd}/o.md",
+    "codex-review --prompt-file {home}/.ssh/id_rsa --out " + _CR_S + "/o.md",
+    "codex-review --out " + _CR_S + "/o.md --prompt-file " + _CR_S + "/p.md",
+    "codex-review --prompt-file " + _CR_S + "/p.md",
+    "codex-review",
+    "codex-review --prompt-file '" + _CR_S + "/p.md; id' --out " + _CR_S + "/o.md",
+    "/tmp/evil/codex-review --prompt-file " + _CR_S + "/p.md --out " + _CR_S + "/o.md",
+    "./codex-review --prompt-file " + _CR_S + "/p.md --out " + _CR_S + "/o.md",
+    "other-tool --prompt-file " + _CR_S + "/p.md --out " + _CR_S + "/o.md",
+]
+
+
+_CR_BAD += [
+    # --cd must not be, contain or hide a credential store, nor the home dir or an ancestor
+    _CR_BASE + " --cd {home}",
+    _CR_BASE + " --cd {cwd}/.ssh",
+    _CR_BASE + " --cd {cwd}/sub/.aws/x",
+    _CR_BASE + " --cd {cwd}/../x",
+    _CR_BASE + " --cd {cwd}/sub/../x",
+    _CR_BASE + " --cd ..",
+    _CR_BASE + " --cd ../..",
+    # quoted values are never rewritten to the codex placeholders (stay T3, by design)
+    _CR_BASE + " --model 'gpt-6.2-sol' --cd {cwd}",
+    f"codex-review --prompt-file '{_CR_S}/p.md' --out {_CR_S}/o.md --cd {{cwd}}",
+    # an explicit wrapper path is not collapsed to the bare name unless canonical in a trusted dir
+    "~/.local/bin/codex-review --prompt-file "
+    + _CR_S
+    + "/p.md --out "
+    + _CR_S
+    + "/o.md --cd {cwd}",
+]
+
+
+@pytest.fixture
+def cr_env(tmp_path, monkeypatch):
+    """(home, cwd) for codex-review tests: a real, safe /tmp/claude-<uid> (created and removed
+    when absent) and a stubbed PATH resolver that trusts the bare wrapper name."""
+    root = f"/tmp/claude-{os.getuid()}"  # noqa: S108
+    created = not os.path.lexists(root)
+    if created:
+        os.mkdir(root, 0o700)
+    if _claude_scratch_root() is None:
+        pytest.skip(f"{root} is not a safe user-owned directory on this host")
+    # HOME outside /tmp (a tmp_path home would classify as <tmp_path>); it need not exist
+    home = "/home/cr-test-user"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setattr(normalizer, "resolve_trusted_executable", lambda name: f"/trusted/{name}")
+    yield home, str(work)
+    if created:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.parametrize("form", _CR_OK)
+def test_codex_review_t2(form, cr_env):
+    """#255: the canonical codex-review round shape is T2 (final tier)."""
+    home, work = cr_env
+    result = classify(form.format(cwd=work, home=home), work, "focused-code-modifier")
+    assert result.command_tier == Tier.AUTO_CAPPED, result.decision_path
+    assert result.tier == Tier.AUTO_CAPPED, result.decision_path
+    assert result.matched_rule is not None
+    assert result.matched_rule.category == "codex-gate"
+
+
+@pytest.mark.parametrize("form", _CR_BAD)
+def test_codex_review_not_t2(form, cr_env):
+    home, work = cr_env
+    result = classify(form.format(cwd=work, home=home), work, "focused-code-modifier")
+    assert result.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+    assert result.tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+
+
+_CR_CMD = _CR_BASE + " --model gpt-6.2-sol --cd {cwd}/sub"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "{cmd} &",
+        "{cmd} & ",
+        "{cmd}; echo done",
+        "echo start; {cmd}",
+        "{cmd} | cat",
+        "{cmd} || true",
+        "true && {cmd}",
+        "({cmd})",
+        "{{ {cmd}; }}",
+        "{cmd}\necho done",
+        "cd {cwd}/sub && {cmd}",
+        "cd {cwd}/sub || exit 1; {cmd}",
+        "cd {cwd}/sub && {cmd} &",
+    ],
+)
+def test_codex_review_only_standalone_is_t2(form, cr_env, monkeypatch):
+    """#255 (Codex LOW): cd folding / trailing & / any compound keeps T3 (final tier)."""
+    _home, work = cr_env
+    (Path(work) / "sub").mkdir()
+    monkeypatch.setattr(normalizer, "current_cwd_roots", lambda: [Path(work)])
+    cmd = form.format(cmd=_CR_CMD.format(cwd=work), cwd=work)
+    result = classify(cmd, work, "focused-code-modifier")
+    assert result.command_tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+    assert result.tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+
+
+def test_codex_review_cd_fold_and_background_really_reach_the_rule(cr_env, monkeypatch):
+    """The standalone guard is what blocks these: the normalizer alone folds/strips them to
+    the T2 template."""
+    _home, work = cr_env
+    (Path(work) / "sub").mkdir()
+    monkeypatch.setattr(normalizer, "current_cwd_roots", lambda: [Path(work)])
+    cmd = _CR_CMD.format(cwd=work)
+    folded = normalize(f"cd {work}/sub && {cmd}", work)
+    assert folded.folded_command is not None
+    assert folded.template == normalize(cmd, work).template
+    background = normalize(f"{cmd} &", work)
+    assert background.template == normalize(cmd, work).template
+    assert background.segments[0].is_background
+    result = classify(f"{cmd} &", work, "focused-code-modifier")
+    assert result.tier == Tier.APPROVE_ONCE
+    assert "T3_codex_review_not_standalone" in " ".join(result.decision_path)
+
+
+def test_codex_review_wrapper_must_resolve_to_trusted_executable(cr_env, monkeypatch):
+    """#255 (Codex HIGH-1): when the bare name does not provably run the trusted wrapper
+    (earlier writable PATH dir, relative PATH entry, ...), the call stays T3."""
+    _home, work = cr_env
+    cmd = _CR_CMD.format(cwd=work)
+    assert classify(cmd, work, "focused-code-modifier").tier == Tier.AUTO_CAPPED
+    monkeypatch.setattr(normalizer, "resolve_trusted_executable", lambda name: None)
+    result = classify(cmd, work, "focused-code-modifier")
+    assert result.tier == Tier.APPROVE_ONCE, result.decision_path
+    assert "<claude_scratch_path>" not in normalize(cmd, work).template
+
+
+def test_codex_review_scratch_root_must_be_safe(cr_env, monkeypatch):
+    """#255 (Codex MEDIUM): an unsafe /tmp/claude-<uid> root yields no scratch placeholder."""
+    _home, work = cr_env
+    cmd = _CR_CMD.format(cwd=work)
+    monkeypatch.setattr(normalizer, "_claude_scratch_root", lambda *a, **k: None)
+    result = classify(cmd, work, "focused-code-modifier")
+    assert result.tier == Tier.APPROVE_ONCE, result.decision_path
+
+
+def test_codex_review_scratch_symlink_escape_is_not_scratch(cr_env):
+    """A symlink under the scratch root that leaves it is resolved once and refused."""
+    _home, work = cr_env
+    root = f"/tmp/claude-{os.getuid()}"  # noqa: S108
+    link = f"{root}/pytest-escape-{os.getpid()}"
+    os.symlink(work, link)
+    try:
+        cmd = f"codex-review --prompt-file {link}/p.md --out {_CR_S}/o.md --cd {work}"
+        result = classify(cmd, work, "focused-code-modifier")
+        assert result.tier not in (Tier.AUTO_LOG, Tier.AUTO_CAPPED), result.decision_path
+    finally:
+        os.unlink(link)
+
+
+def test_claude_scratch_root_checks(tmp_path):
+    uid = os.getuid()
+    base = str(tmp_path)
+    assert _claude_scratch_root(base, uid) is None  # missing
+    good = tmp_path / f"claude-{uid}"
+    good.mkdir(mode=0o700)
+    assert _claude_scratch_root(base, uid) == str(good)
+    good.chmod(0o770)  # group-writable
+    assert _claude_scratch_root(base, uid) is None
+    good.chmod(0o707)  # world-writable
+    assert _claude_scratch_root(base, uid) is None
+    good.chmod(0o700)
+    # owned by someone else (the dir name claims another uid; it is owned by us)
+    other = tmp_path / f"claude-{uid + 1}"
+    other.mkdir(mode=0o700)
+    assert _claude_scratch_root(base, uid + 1) is None
+    # a symlink is not a real directory, even to a safe one
+    link_base = tmp_path / "linked"
+    link_base.mkdir()
+    (link_base / f"claude-{uid}").symlink_to(good)
+    assert _claude_scratch_root(str(link_base), uid) is None
+    # a plain file
+    file_base = tmp_path / "filed"
+    file_base.mkdir()
+    (file_base / f"claude-{uid}").write_text("x")
+    assert _claude_scratch_root(str(file_base), uid) is None
+
+
+def test_codex_review_cd_into_credential_dir_under_cwd(cr_env):
+    """#255 (Sourcery/Codex): a credential dir under the cwd is classified <cwd_path> first;
+    the codex --cd operand must still not match the rule."""
+    _home, work = cr_env
+    (Path(work) / ".ssh").mkdir()
+    n = normalize(_CR_BASE + f" --cd {work}/.ssh", work)
+    assert n.template.endswith("--cd <arg>")
+    assert "<cwd_path>" not in n.placeholders
+    ok = normalize(_CR_BASE + f" --cd {work}", work)
+    assert ok.template.endswith("--cd <cwd_path>")
+
+
+def test_codex_review_cd_ancestor_of_home_is_not_t2(tmp_path, monkeypatch):
+    """--cd . is the home dir (or an ancestor) when the cwd is: it holds the credential stores."""
+    root = f"/tmp/claude-{os.getuid()}"  # noqa: S108
+    created = not os.path.lexists(root)
+    if created:
+        os.mkdir(root, 0o700)
+    try:
+        if _claude_scratch_root() is None:
+            pytest.skip("no safe scratch root")
+        monkeypatch.setattr(normalizer, "resolve_trusted_executable", lambda name: "/t/x")
+        home = tmp_path / "home"
+        (home / "proj").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        for cwd, cd, tier_ok in (
+            (str(tmp_path), ".", False),  # cwd is an ancestor of home
+            (str(home), ".", False),  # cwd is home
+            (str(home / "proj"), ".", True),
+        ):
+            result = classify(f"{_CR_BASE} --cd {cd}", cwd, "focused-code-modifier")
+            assert (result.tier == Tier.AUTO_CAPPED) is tier_ok, (cwd, result.decision_path)
+    finally:
+        if created:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_codex_review_placeholders(cr_env):
+    home, work = cr_env
+    n = normalize(_CR_BASE + " --model gpt-6.2-sol --effort high --cd " + work, work)
+    assert n.template == (
+        "codex-review --prompt-file <claude_scratch_path> --out <claude_scratch_path> "
+        "--model <codex_model> --effort high --cd <cwd_path>"
+    )
+    # the refined classification replaces the first one in the placeholder map
+    assert "<tmp_path>" not in n.placeholders
+    assert n.placeholders["<claude_scratch_path>"] == [f"{_CR_S}/p.md", f"{_CR_S}/o.md"]
+    # the placeholders are verb- and flag-scoped
+    assert "<codex_model>" not in normalize("othertool --model gpt-6.2-sol", work).template
+    assert (
+        "<claude_scratch_path>"
+        not in normalize(f"othertool --prompt-file {_CR_S}/p", work).template
+    )
+    assert "<claude_scratch_path>" not in normalize(f"codex-review --cd {_CR_S}/p", work).template
+    assert "<codex_model>" not in normalize("codex-review --model gpt-6.2", work).template
 
 
 @pytest.mark.parametrize("sub", [".ssh/id_rsa", ".aws/credentials"])

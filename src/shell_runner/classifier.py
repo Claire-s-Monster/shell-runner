@@ -740,8 +740,23 @@ def _classify_catalog(
 
     # Step 4: Per-segment classification
     seg_classifications: list[SegmentClassification] = []
+    standalone = (
+        len(normalized.segments) == 1
+        and normalized.folded_command is None
+        and not normalized.segments[0].is_background
+        and not normalized.segments[0].is_subshell
+    )
     for seg in normalized.segments:
         tier, rule, step = _classify_segment(seg.template)
+        if (
+            not standalone
+            and rule is not None
+            and rule.category == "codex-gate"
+            and seg.template.startswith("codex-review ")
+        ):
+            # #255: the codex-review T2 rule covers a standalone invocation only; a leading
+            # `cd X &&` fold, a trailing `&`, a pipe/list or a subshell keeps T3
+            tier, rule, step = Tier.APPROVE_ONCE, None, "T3_codex_review_not_standalone"
         seg_classifications.append(
             SegmentClassification(segment=seg, tier=tier, matched_rule=rule, decision_step=step)
         )
