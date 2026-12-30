@@ -635,6 +635,9 @@ _SENSITIVE_PLACEHOLDERS = ("<cred_path>", "<etc_path>", "<system_path>")
 _MAX_ENV_EXPANSION_DEPTH = 8
 
 
+#: Bound on chained literal `key=key=...` argument segments (each recurses once).
+_MAX_ASSIGNMENT_CHAIN = 64
+
 #: Bound on the glob-root prefixes probed per token (each probe resolves a path).
 _MAX_GLOB_ROOT_PROBES = 32
 
@@ -664,7 +667,9 @@ def _glob_root_placeholder(root: str, cwd: str, env: dict[str, str]) -> str | No
     elif "$" in root:
         return None
     else:
-        probe = root  # relative root: `.ssh/*`, `id_*`, `../../etc/*` (resolved from cwd)
+        # Relative root: `.ssh/*`, `id_*`, `../../../etc/*`. Resolve it from cwd and judge the
+        # real location, so an ordinary sibling such as `../dev/` is not a system path.
+        probe = os.path.normpath(os.path.join(cwd, root)) if root else cwd
     rooted = classify_path(probe, cwd, env)
     return rooted if rooted in _SENSITIVE_PLACEHOLDERS else None
 
@@ -725,6 +730,7 @@ def _classify_token(
     *,
     expanded: bool = False,
     expand_depth: int = 0,
+    assign_depth: int = 0,
 ) -> str:
     """Classify a single token, returning its placeholder or literal form.
 
@@ -800,6 +806,7 @@ def _classify_token(
                 depth,
                 expanded=True,
                 expand_depth=expand_depth + 1,
+                assign_depth=assign_depth,
             )
         state.warn("unknown_var")
         return "<var>"
@@ -841,10 +848,16 @@ def _classify_token(
         # Every glob-char position is a candidate root (an escaped `\[` is literal, so
         # the real root can lie past it); the first sensitive interpretation wins.
         # Each probe is a realpath of a growing prefix, so the scan is bounded; a token with
-        # more glob characters than that is opaque and floored at T3.
+        # more probes than that is opaque and floored at T3. A wildcard directly after
+        # another `*`/`?` adds no new root (it only extends a wildcard run), so it is not
+        # a probe: 33 consecutive `?` in a filename pattern is one probe.
         ambiguous = False
-        for n, m in enumerate(re.finditer(r"[*?\[]", tok)):
-            if n >= _MAX_GLOB_ROOT_PROBES:
+        probes = 0
+        for m in re.finditer(r"[*?\[]", tok):
+            if m.start() > 0 and tok[m.start() - 1] in "*?":
+                continue
+            probes += 1
+            if probes > _MAX_GLOB_ROOT_PROBES:
                 ambiguous = True
                 break
             root = tok[: m.start()]
@@ -890,8 +903,14 @@ def _classify_token(
     if "=" in tok and not tok.startswith("-"):
         key, _, value = tok.partition("=")
         if re.fullmatch(r"\w+", key):
-            if expand_depth >= _MAX_ENV_EXPANSION_DEPTH:
-                # `A=B=C=...` chains recurse once per `=`: bound them like `$VAR` chains.
+            # `A=B=C=...` chains recurse once per `=`. Inside an env VALUE they are bounded
+            # like `$VAR` chains; a literal argument has its own, much larger bound, so a
+            # handful of `key=` segments in an `echo` is not treated as an expansion.
+            if expanded:
+                too_deep = expand_depth >= _MAX_ENV_EXPANSION_DEPTH
+            else:
+                too_deep = assign_depth >= _MAX_ASSIGNMENT_CHAIN
+            if too_deep:
                 state.warn(EMBEDDED_SUBSTITUTION)
                 return "<var>"
             classified_value = (
@@ -903,7 +922,8 @@ def _classify_token(
                     state,
                     depth,
                     expanded=expanded,
-                    expand_depth=expand_depth + 1,
+                    expand_depth=expand_depth + 1 if expanded else expand_depth,
+                    assign_depth=assign_depth + 1,
                 )
                 if value
                 else "<arg>"
@@ -1143,6 +1163,7 @@ def _normalize_segment(
     tokens = list(raw_tokens)
     normalized: list[str] = []
     deferred: list[str] = []  # <file_arg> tokens from stripped value-flags, appended at end
+    glob_placeholder_idx: set[int] = set()  # positions of globs upgraded to a sensitive path
     is_background = False
     verb: str = ""
     verb_found = False
@@ -1311,6 +1332,8 @@ def _normalize_segment(
         if (classified == "<glob>" or upgraded_glob) and verb in _DESTRUCTIVE_VERBS:
             state.warn("glob_in_destructive_position")
 
+        if upgraded_glob:
+            glob_placeholder_idx.add(len(normalized))
         normalized.append(classified)
         i += 1
 
@@ -1327,7 +1350,12 @@ def _normalize_segment(
         }
     )
     if verb in READ_ONLY_FILE_VERBS:
-        normalized = ["<file_arg>" if t in path_placeholders_b2 else t for t in normalized]
+        # A glob upgraded to a sensitive placeholder (`cat /etc/*`) keeps it: it names many
+        # files, not the single path a plain read of `/etc/passwd` names.
+        normalized = [
+            "<file_arg>" if t in path_placeholders_b2 and idx not in glob_placeholder_idx else t
+            for idx, t in enumerate(normalized)
+        ]
 
     # B3: redirect-destination collapse.
     # Any path placeholder immediately following a `>` or `>>` operator becomes
