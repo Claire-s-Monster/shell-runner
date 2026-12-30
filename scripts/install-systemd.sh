@@ -41,6 +41,16 @@ mkdir -p "$OVERRIDE_TARGET"
 cp -r "$OVERRIDE_DIR"/* "$OVERRIDE_TARGET"
 echo "  Copied: $OVERRIDE_TARGET/*"
 
+# Job cgroup slices (#270): without them jobs land in implicitly created slices with no limits.
+for slice in sr.slice sr-jobs.slice sr-detached.slice; do
+    if [ ! -f "${SCRIPT_DIR}/${slice}" ]; then
+        echo "ERROR: Slice template not found: ${SCRIPT_DIR}/${slice}"
+        exit 1
+    fi
+    cp "${SCRIPT_DIR}/${slice}" "${SYSTEMD_USER_DIR}/${slice}"
+    echo "  Copied: ${SYSTEMD_USER_DIR}/${slice}"
+done
+
 echo "Reloading systemd user daemon..."
 systemctl --user daemon-reload
 echo "  Done."

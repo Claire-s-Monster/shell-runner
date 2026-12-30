@@ -216,7 +216,7 @@ def build_unit_argv(
         "systemd-run",
         "--user",
         f"--unit={name}",
-        f"--slice={job_scope.detached_slice()}",
+        f"--slice={job_scope.detached_slice(environ)}",
         "--collect",
         "--quiet",
     ]

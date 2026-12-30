@@ -42,6 +42,16 @@ def _argv(**over: object) -> list[str]:
     return build_unit_argv(**kwargs)  # type: ignore[arg-type]
 
 
+def test_detached_slice_comes_from_the_supplied_environ(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHELL_RUNNER_DETACHED_SLICE", "process-env.slice")
+    custom = _argv(
+        environ={"XDG_RUNTIME_DIR": "/run/user/1234", "SHELL_RUNNER_DETACHED_SLICE": "x-det.slice"}
+    )
+    default = _argv(environ={"XDG_RUNTIME_DIR": "/run/user/1234"})
+    assert "--slice=x-det.slice" in custom
+    assert "--slice=sr-detached.slice" in default  # the process environment is ignored
+
+
 def test_defaults_are_finite() -> None:
     assert DEFAULT_MEMORY_MAX == "8G"
     assert DEFAULT_RUNTIME_MAX_S == 14400

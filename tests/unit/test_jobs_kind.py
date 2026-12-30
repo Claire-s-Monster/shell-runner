@@ -132,3 +132,18 @@ def test_orphan_sweep_uses_kind_not_pid(tmp_path: Path) -> None:
     assert db.get_job("m")["status"] == "killed"  # type: ignore[index]
     assert db.get_job("u")["status"] == "running"  # type: ignore[index]
     assert db.get_job("p")["status"] == "running"  # type: ignore[index]
+
+
+def test_process_orphan_sweep_only_touches_process_rows(tmp_path: Path) -> None:
+    db = Persistence(db_path=tmp_path / "t.sqlite3")
+    _job(db, "m", None, kind="monitor")
+    _job(db, "u", None, kind="unit")
+    _job(db, "p", 7, kind="process")
+
+    swept = db.kill_orphaned_process_jobs()
+
+    assert [r["job_id"] for r in swept] == ["p"]
+    assert db.get_job("p")["status"] == "killed"  # type: ignore[index]
+    assert db.get_job("m")["status"] == "running"  # type: ignore[index]
+    assert db.get_job("u")["status"] == "running"  # type: ignore[index]
+    assert db.kill_orphaned_process_jobs() == []

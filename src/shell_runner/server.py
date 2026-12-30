@@ -107,6 +107,7 @@ from .models import (
     GetPendingRequest,
     GetPendingResponse,
     HealthResponse,
+    JobScopeHealth,
     ObserveRequest,
     ObserveResponse,
     PendingPromptDetail,
@@ -1096,6 +1097,9 @@ async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         orphaned = await asyncio.to_thread(monitor.reconcile_orphans, db)
         if orphaned:
             logger.info("Marked %d orphaned monitor job(s) killed (server_restarted)", orphaned)
+        stale = await asyncio.to_thread(executor.reconcile_process_jobs, db)
+        if stale:
+            logger.info("Marked %d orphaned background job(s) killed (server_restarted)", stale)
         await _reconcile_units()  # detached units survive restarts; settle any that finished
         await asyncio.to_thread(_gc_script_store)  # copies of rules revoked while it was down
 
@@ -4615,7 +4619,7 @@ async def health_route() -> HealthResponse:
         event_loop_lag_ms=offload.event_loop_lag_ms(),
         classify_inflight=inflight,
         classify_queued=offload.classify_queued(),
-        job_scope=job_scope.health(),
+        job_scope=JobScopeHealth.model_validate(job_scope.health()),
     )
 
 

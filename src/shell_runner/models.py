@@ -479,6 +479,14 @@ class RevokeExtraPathDirResponse(BaseModel):
     dir: ExtraPathDirInfo | None = None
 
 
+class JobScopeHealth(BaseModel):
+    """Job cgroup placement (#270)."""
+
+    mode: Literal["on", "fallback", "off"]
+    job_slice: str
+    detached_slice: str
+
+
 class HealthResponse(BaseModel):
     """Service health snapshot.
 
@@ -515,7 +523,11 @@ class HealthResponse(BaseModel):
     classify_queued: int = 0
     # Job cgroup placement (#270): mode on|fallback|off plus the configured slices. Env/host
     # state only; never touches the DB.
-    job_scope: dict[str, str] = {}
+    job_scope: JobScopeHealth = Field(
+        default_factory=lambda: JobScopeHealth(
+            mode="off", job_slice="sr-jobs.slice", detached_slice="sr-detached.slice"
+        )
+    )
 
 
 class ObserveRequest(BaseModel):

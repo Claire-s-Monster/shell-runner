@@ -3153,6 +3153,24 @@ class Persistence:
             )
         return [dict(r) for r in rows]
 
+    def kill_orphaned_process_jobs(self) -> list[dict]:
+        """Mark every 'running' background process job (kind='process') as 'killed'.
+
+        Run at startup: such a job is a child of the server whose watcher is an in-process
+        task. Its scope is bound to the server unit (or was in the service cgroup), so none
+        survives a restart and nothing is left to update its row. Returns the rows changed.
+        """
+        with self._write_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'running' AND kind = 'process'"
+            ).fetchall()
+            conn.execute(
+                "UPDATE jobs SET status = 'killed', finished_at = ? "
+                "WHERE status = 'running' AND kind = 'process'",
+                (_now_utc(),),
+            )
+        return [dict(r) for r in rows]
+
     def count_running_units(self) -> int:
         """Number of detached (kind='unit') jobs still marked running."""
         with self._conn() as conn:

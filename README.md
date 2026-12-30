@@ -584,20 +584,25 @@ Environment variables:
 Invalid slice names fall back to the default with a warning.
 
 Fallback mode: if scopes are wanted but `systemd-run` or the user bus is missing, the mode is
-`fallback`: one warning is logged and jobs run unwrapped in the server cgroup. The same
-happens at runtime when `systemd-run` vanishes (retried once unwrapped, since nothing ran) or
-fails before starting the command (the error is returned as is and never re-run; later jobs
-run unwrapped). `shell_health` reports `job_scope: {mode: on|fallback|off, job_slice,
+`fallback`: one warning is logged and jobs run unwrapped in the server cgroup. At first use a
+bounded (5 s) probe scope (`/bin/true`) must succeed. At runtime the mode changes only when
+`systemd-run` vanishes (retried once unwrapped, since nothing ran) or a scope fails to register
+and a trusted probe (at most once per 60 s) fails too; job output never decides the mode. `shell_health` reports `job_scope: {mode: on|fallback|off, job_slice,
 detached_slice}`.
 
-Deploy (templates are installed manually):
+Deploy: `scripts/install-systemd.sh` installs the service, its drop-ins and the three slice
+templates (`sr.slice`, `sr-jobs.slice`, `sr-detached.slice`) and reloads the user daemon; then
+`systemctl --user restart shell-runner`.
 
-```bash
-cp scripts/sr.slice scripts/sr-jobs.slice scripts/sr-detached.slice ~/.config/systemd/user/
-cp scripts/shell-runner.service.d/override.conf ~/.config/systemd/user/shell-runner.service.d/
-systemctl --user daemon-reload
-systemctl --user restart shell-runner
-```
+Lifecycle and safety: each scope is named `sr-run-<id>.scope` (description `shell-runner job
+<id>`, never the command) and is bound to the server (`BindsTo=`/`After=` its service, found from
+`/proc/self/cgroup` or `SHELL_RUNNER_SERVER_UNIT`; omitted with a warning when neither yields a
+user-manager `.service`), so stopping the server stops its jobs; jobs left `running` by a previous
+server are marked `killed` at startup. Inside the scope a gate waits for the server's go-ahead,
+sent only after the scope is registered and the approval guards re-passed. On timeout or kill the
+whole scope is SIGKILLed, and the final pipe drain is bounded (5 s). `systemd-run` and
+`systemctl` are taken only from root-owned, non-writable `/usr/bin` or `/bin`. The scope sets
+`INVOCATION_ID`, which the gate removes again.
 
 Limits: no `IOWeight` (the `io` controller is not delegated to the user manager); host-wide
 memory protection needs a root drop-in on `user@1000.service`; `MemoryLow` on the server is

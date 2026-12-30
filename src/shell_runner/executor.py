@@ -1139,8 +1139,18 @@ def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
     reaps the child; polling with os.kill(pid, 0) instead would report a
     reaped-but-not-yet-collected zombie as "still alive" for the whole grace
     window. Callers still call communicate() afterwards to drain any
-    buffered pipe output.
+    buffered pipe output. A scoped job's whole scope is SIGKILLed afterwards (bounded), so
+    descendants in other process groups cannot outlive it.
     """
+    try:
+        _terminate_pgid_sync(proc)
+    finally:
+        unit = _scope_units.get(proc.pid)
+        if unit is not None:
+            job_scope.kill_scope(unit)
+
+
+def _terminate_pgid_sync(proc: subprocess.Popen[bytes]) -> None:
     pgid = _child_pgid(proc.pid)  # == pid; valid even once the leader is reaped
     deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
@@ -1158,13 +1168,27 @@ def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
         time.sleep(_GROUP_POLL_S)
 
 
+# pid -> scope unit of the running scoped jobs (process-local; removed when the job ends)
+_scope_units: dict[int, str] = {}
+
+
 async def _terminate_group_async(proc: asyncio.subprocess.Process) -> None:
     """Async counterpart of _terminate_group_sync for the background job path.
 
     SIGTERM the process group led by proc, wait (bounded by TERMINATE_GRACE_S)
     for the whole group to exit, then SIGKILL it if any member remains.
-    Callers must still await proc.wait() afterwards to finish reaping.
+    Callers must still await proc.wait() afterwards to finish reaping. A scoped job's whole
+    scope is SIGKILLed afterwards (bounded), so descendants in other groups cannot outlive it.
     """
+    try:
+        await _terminate_pgid_proc_async(proc)
+    finally:
+        unit = _scope_units.get(proc.pid)
+        if unit is not None:
+            await asyncio.to_thread(job_scope.kill_scope, unit)
+
+
+async def _terminate_pgid_proc_async(proc: asyncio.subprocess.Process) -> None:
     pgid = _child_pgid(proc.pid)  # == pid; valid even once the leader is reaped
     deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
@@ -1241,8 +1265,19 @@ async def kill_job_process(pid: int, sig: int) -> bool:
         return False
     if sig not in _TERMINATING_SIGNALS:
         os.killpg(pgid, sig)
+        if sig == signal.SIGKILL:
+            await _kill_scope_of(pid)
         return False
-    return await _terminate_pgid_async(pgid, sig)
+    try:
+        return await _terminate_pgid_async(pgid, sig)
+    finally:
+        await _kill_scope_of(pid)
+
+
+async def _kill_scope_of(pid: int) -> None:
+    unit = _scope_units.get(pid)
+    if unit is not None:
+        await asyncio.to_thread(job_scope.kill_scope, unit)
 
 
 # Job ids for which shell_kill has been requested and not yet finished. In-memory
@@ -1434,34 +1469,41 @@ def _execute(
     sealed = False
 
     try:
-        proc = _popen_inline(spawn, str(resolved), env)
+        proc, launch = _popen_inline(spawn, str(resolved), env)
     except Exception as exc:  # noqa: BLE001
         exit_code = -2
         raw_stdout = b""
         raw_stderr = str(exc).encode()
     else:
         sealed = spawn.sealed  # a sealed child exists now
+        if launch.unit is not None:
+            _scope_units[proc.pid] = launch.unit
         try:
+            # the payload starts only after the scope is registered and the guards (re-)passed
+            registered = launch.unit is None or _wait_scope_sync(proc, launch.unit)
             stop_message = _guard_stop_message(pin_guard, epoch_guard)
             if stop_message is not None:
                 raise _PinChangedError(stop_message)
+            if not registered:
+                raise _ScopeStartError
+            launch.release()
             raw_stdout, raw_stderr = proc.communicate(timeout=min(timeout_s, MAX_TIMEOUT_S))
             exit_code = proc.returncode
-            spawned_argv = getattr(proc, "args", None)
-            if (
-                isinstance(spawned_argv, list)
-                and job_scope.is_wrapped(spawned_argv)
-                and job_scope.scope_failed(exit_code, raw_stderr)
-            ):
-                # systemd-run failed before exec: never rerun the command, just stop wrapping
-                job_scope.mark_fallback("systemd-run could not start the scope")
         except _PinChangedError:
             pin_changed = True
+            launch.abandon()
             _terminate_group_sync(proc)
-            raw_stdout, raw_stderr = proc.communicate()
-            raw_stdout = raw_stdout or b""
-            raw_stderr = raw_stderr or b""
+            raw_stdout, raw_stderr = _drain_bounded(proc)
             exit_code = PIN_CHANGED_EXIT
+        except _ScopeStartError:
+            # the gate never opened: the command did not run
+            launch.abandon()
+            _terminate_group_sync(proc)
+            _, launcher_err = _drain_bounded(proc)
+            exit_code = -2
+            raw_stdout = b""
+            raw_stderr = SCOPE_START_MESSAGE.encode() + launcher_err
+            job_scope.verify_launcher()
         except subprocess.TimeoutExpired:
             timed_out = True
             exit_code = -1
@@ -1471,21 +1513,20 @@ def _execute(
                 min(timeout_s, MAX_TIMEOUT_S),
             )
             _terminate_group_sync(proc)
-            raw_stdout, raw_stderr = proc.communicate()
-            raw_stdout = raw_stdout or b""
-            raw_stderr = raw_stderr or b""
+            raw_stdout, raw_stderr = _drain_bounded(proc)
         except Exception as exc:  # noqa: BLE001
             exit_code = -2
             raw_stdout = b""
             raw_stderr = str(exc).encode()
             _terminate_group_sync(proc)
-            with contextlib.suppress(Exception):
-                proc.communicate()
+            _drain_bounded(proc)
         except BaseException:
             _terminate_group_sync(proc)
-            with contextlib.suppress(Exception):
-                proc.communicate()
+            _drain_bounded(proc)
             raise
+        finally:
+            launch.abandon()
+            _scope_units.pop(proc.pid, None)
         if pin_guard is not None and not pin_changed and not pin_guard():
             pin_changed = True  # rewritten while it ran: what ran is not what was approved
             stop_message = PIN_CHANGED_MESSAGE
@@ -1529,28 +1570,84 @@ def _execute(
     )
 
 
-def _popen_inline(spawn: _Spawn, cwd: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
-    """Start the inline child in its own session; the parent's copy of the sealed fd is
-    closed as soon as the child exists (or the spawn failed)."""
+class _ScopeStartError(Exception):
+    """The scope was not registered (launcher exited or too slow) before the gate."""
+
+
+SCOPE_START_MESSAGE = "job scope could not be started; the command did not run\n"
+_DRAIN_TIMEOUT_S = 5.0  # final pipe drain after a kill: a stray descendant must not hang the call
+_SCOPE_POLL_S = 0.005
+
+
+def _wait_scope_sync(proc: subprocess.Popen[bytes], unit: str) -> bool:
+    """True once proc joined its scope; False if the launcher exited first or the bounded
+    startup wait (separate from the job timeout) ran out."""
+    deadline = time.monotonic() + job_scope.SCOPE_START_TIMEOUT_S
+    while not job_scope.scope_registered(proc.pid, unit):
+        if proc.poll() is not None or time.monotonic() >= deadline:
+            return False
+        time.sleep(_SCOPE_POLL_S)
+    return True
+
+
+async def _wait_scope_async(proc: asyncio.subprocess.Process, unit: str) -> bool:
+    deadline = time.monotonic() + job_scope.SCOPE_START_TIMEOUT_S
+    while not job_scope.scope_registered(proc.pid, unit):
+        if proc.returncode is not None or time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(_SCOPE_POLL_S)
+    return True
+
+
+def _drain_bounded(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    """Collect the output left after a kill, but give up after _DRAIN_TIMEOUT_S: a descendant
+    that escaped the kill and still holds the pipes open must not hang the call."""
     try:
-        argv = job_scope.wrap_argv(spawn.argv)
+        out, err = proc.communicate(timeout=_DRAIN_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        logger.warning("pipes of pid %d still open %.0fs after kill", proc.pid, _DRAIN_TIMEOUT_S)
+        out, err = exc.stdout or b"", exc.stderr or b""
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(Exception):
+                    pipe.close()
+    except Exception:  # noqa: BLE001
+        return b"", b""
+    return out or b"", err or b""
+
+
+def _popen_inline(
+    spawn: _Spawn, cwd: str, env: dict[str, str]
+) -> tuple[subprocess.Popen[bytes], job_scope.Launch]:
+    """Start the inline child in its own session; the parent's copy of the sealed fd is
+    closed as soon as the child exists (or the spawn failed). A scope launch execs in place
+    (`systemd-run --scope` never forks), so proc.pid and its pgid are the payload's."""
+    launch = job_scope.Launch(spawn.argv)
+    try:
+        launch = job_scope.plan(spawn.argv, uuid.uuid4().hex, env)
         try:
-            return _popen_argv(argv, spawn, cwd, env)
+            proc = _popen_argv(launch.argv, spawn, cwd, launch.env or env, launch.pass_fds)
         except FileNotFoundError as exc:
             # Runtime fallback (#270): only a missing systemd-run binary is retried unwrapped.
-            # No exec happened, so the command cannot run twice. Any other failure of the
-            # wrapper (it exits non-zero before exec) is never retried: see scope_failed in
-            # the caller, which only marks the mode and returns the error as is.
-            if argv is spawn.argv or exc.filename != argv[0]:
+            # No exec happened, so the command cannot run twice. Mode is never taken from the
+            # job's output; a launcher that fails later is checked by verify_launcher().
+            if not launch.wrapped or exc.filename != launch.argv[0]:
                 raise
+            launch.abandon()
             job_scope.mark_fallback("systemd-run vanished")
-            return _popen_argv(spawn.argv, spawn, cwd, env)
+            launch = job_scope.Launch(spawn.argv)
+            proc = _popen_argv(launch.argv, spawn, cwd, env, ())
+        launch.spawned()
+        return proc, launch
+    except BaseException:
+        launch.abandon()
+        raise
     finally:
         spawn.close()
 
 
 def _popen_argv(
-    argv: list[str], spawn: _Spawn, cwd: str, env: dict[str, str]
+    argv: list[str], spawn: _Spawn, cwd: str, env: dict[str, str], extra_fds: tuple[int, ...]
 ) -> subprocess.Popen[bytes]:
     return subprocess.Popen(  # noqa: S603
         argv,
@@ -1559,7 +1656,7 @@ def _popen_argv(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
-        pass_fds=spawn.pass_fds,
+        pass_fds=(*spawn.pass_fds, *extra_fds),
     )
 
 
@@ -1570,6 +1667,7 @@ async def _spawn_background(
     env: dict[str, str],
     stdout_file: IO[bytes],
     stderr_file: IO[bytes],
+    extra_fds: tuple[int, ...] = (),
 ) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
         *argv,
@@ -1578,7 +1676,7 @@ async def _spawn_background(
         stderr=stderr_file,
         env=env,
         start_new_session=True,
-        pass_fds=spawn.pass_fds,
+        pass_fds=(*spawn.pass_fds, *extra_fds),
     )
 
 
@@ -1781,6 +1879,29 @@ def _settle_gone_unit(db: Persistence, job: dict, backend: UnitBackend) -> None:
         _finalize_from_result(db, job, result)
 
 
+def reconcile_process_jobs(db: Persistence) -> int:
+    """Startup: close out background process jobs left 'running' by a previous server process
+    (their watcher died with it) and kill any scope that is still alive (best effort)."""
+    orphans = db.kill_orphaned_process_jobs()
+    for job in orphans:
+        try:
+            if job_scope.mode() != "off":  # a scope of the previous process may still be alive
+                job_scope.stop_scope(job_scope.unit_name(job["job_id"]))
+            db.finalize_call(
+                job["telemetry_id"],
+                decision="executed",  # the command did run, even if killed / lost
+                exit_code=None,
+                stdout_bytes=_log_size_bytes(job.get("stdout_path")),
+                stderr_bytes=_log_size_bytes(job.get("stderr_path")),
+                duration_ms=_unit_duration_ms(job),
+                decision_path=None,
+                only_if_running=True,
+            )
+        except Exception:
+            logger.exception("Failed to reconcile orphaned process job %s", job["job_id"])
+    return len(orphans)
+
+
 async def reconcile_units(db: Persistence, backend: UnitBackend | None = None) -> int:
     """Settle running kind='unit' rows against systemd; returns how many were changed.
 
@@ -1940,7 +2061,7 @@ async def _execute_background(
 
     # Validate cwd — same logic as foreground execute()
     resolved, cwd_error = resolve_cwd(cwd)
-    if cwd_error is not None:
+    if cwd_error is not None or resolved is None:
         raise ValueError(cwd_error)
 
     job_id = str(uuid.uuid4())
@@ -1999,19 +2120,33 @@ async def _execute_background(
     # reconciles the shell_calls row (issue #49).
     spawn_started_at = time.monotonic()
 
+    launch = job_scope.Launch(spawn.argv)
     try:
-        argv = job_scope.wrap_argv(spawn.argv)
+        if not pin_changed:  # the no-op stand-in for a refused job needs no scope
+            launch = job_scope.plan(spawn.argv, job_id, env)
         try:
-            proc = await _spawn_background(argv, spawn, resolved, env, stdout_file, stderr_file)
+            proc = await _spawn_background(
+                launch.argv,
+                spawn,
+                resolved,
+                launch.env or env,
+                stdout_file,
+                stderr_file,
+                launch.pass_fds,
+            )
         except FileNotFoundError as exc:
             # missing systemd-run binary: nothing exec'd, so one unwrapped retry is safe (#270)
-            if argv is spawn.argv or exc.filename != argv[0]:
+            if not launch.wrapped or exc.filename != launch.argv[0]:
                 raise
+            launch.abandon()
             job_scope.mark_fallback("systemd-run vanished")
+            launch = job_scope.Launch(spawn.argv)
             proc = await _spawn_background(
                 spawn.argv, spawn, resolved, env, stdout_file, stderr_file
             )
-    except Exception:
+        launch.spawned()
+    except BaseException:
+        launch.abandon()
         stdout_file.close()
         stderr_file.close()
         raise
@@ -2020,18 +2155,36 @@ async def _execute_background(
 
     stdout_file.close()
     stderr_file.close()
+    if launch.unit is not None:
+        _scope_units[proc.pid] = launch.unit
     # the audit-row markers the watcher appends when the job ends (the row is pre-written)
     end_markers = [SEALED_MARKER] if spawn.sealed else []
 
     try:
+        # the payload starts only after the scope is registered and the guards (re-)passed
+        registered = launch.unit is None or await _wait_scope_async(proc, launch.unit)
         if not pin_changed:
             stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
             if stop_message is not None:
                 pin_changed = True  # changed between the pre-spawn check and the spawn: stop it
+                launch.abandon()
                 await _terminate_group_async(proc)
+        if not registered and not pin_changed:
+            # the gate never opened: the command did not run
+            launch.abandon()
+            await _terminate_group_async(proc)
+            await asyncio.to_thread(job_scope.verify_launcher)
+            _scope_units.pop(proc.pid, None)
+            raise RuntimeError(SCOPE_START_MESSAGE.strip())
     except asyncio.CancelledError:
         # Cancelled during the awaited re-hash: the child is not tracked yet, so kill it here.
+        launch.abandon()
         await asyncio.shield(_terminate_group_async(proc))
+        _scope_units.pop(proc.pid, None)
+        raise
+    except BaseException:
+        launch.abandon()
+        _scope_units.pop(proc.pid, None)
         raise
     if stop_message == PIN_CHANGED_MESSAGE:
         end_markers.append(PIN_CHANGED_MARKER)  # known now: the watcher may be closed unrun
@@ -2056,13 +2209,19 @@ async def _execute_background(
             job_id,
             proc.pid,
         )
+        launch.abandon()
         await _terminate_group_async(proc)
+        _scope_units.pop(proc.pid, None)
         try:
             await proc.wait()
         except Exception:
             logger.exception("Error reaping killed process for job %s", job_id)
         raise
 
+    if not pin_changed:
+        launch.release()  # recorded, scope registered, guards passed: now the payload may start
+    else:
+        launch.abandon()
     if track_completion:
         _job_completion[job_id] = asyncio.Event()
     if spawn.sealed:
@@ -2126,6 +2285,7 @@ async def _execute_background(
             closing = True
             raise
         finally:
+            _scope_units.pop(proc.pid, None)
             # Reconcile the shell_calls row pre-written as decision="running"
             # (issue #49): every dispatch through execute_background() writes
             # that row up front — jobs.telemetry_id has an immediate FK on
