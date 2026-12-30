@@ -552,6 +552,57 @@ pixi run -e dev pytest tests/integration/test_unit_systemd_smoke.py -v -m system
 It is selected by the `systemd` pytest marker, deselected by default, and skips
 itself if no user manager is reachable.
 
+## Job cgroups (#270)
+
+Jobs no longer share the server's cgroup, so job memory pressure cannot throttle the
+server's event loop. Layout:
+
+```
+user@1000.service
+├── app.slice/shell-runner.service      server only (MemoryLow/High/Max in override.conf)
+└── sr.slice                            CPUWeight=50
+    ├── sr-jobs.slice                   MemoryHigh=3G, MemoryMax=4G
+    │   └── run-*.scope                 one per inline/background job
+    └── sr-detached.slice               MemoryMax=12G
+        └── sr-job-<id>.service         detach=true units (own 8G MemoryMax)
+```
+
+Inline and background jobs are spawned as `systemd-run --user --scope --quiet --collect
+--slice=sr-jobs.slice -- <argv>`. The scope is registered and the command is exec'd in place
+(same PID), so pipes, pgid and the server's sandbox are unchanged. Classification, audit and
+telemetry still see the original command; only the spawned argv is wrapped. Detached units get
+`--slice=sr-detached.slice`.
+
+Environment variables:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHELL_RUNNER_JOB_SCOPE` | `1` | `0` disables the scope wrapper |
+| `SHELL_RUNNER_JOB_SLICE` | `sr-jobs.slice` | slice for inline/background scopes |
+| `SHELL_RUNNER_DETACHED_SLICE` | `sr-detached.slice` | slice for detached units |
+
+Invalid slice names fall back to the default with a warning.
+
+Fallback mode: if scopes are wanted but `systemd-run` or the user bus is missing, the mode is
+`fallback`: one warning is logged and jobs run unwrapped in the server cgroup. The same
+happens at runtime when `systemd-run` vanishes (retried once unwrapped, since nothing ran) or
+fails before starting the command (the error is returned as is and never re-run; later jobs
+run unwrapped). `shell_health` reports `job_scope: {mode: on|fallback|off, job_slice,
+detached_slice}`.
+
+Deploy (templates are installed manually):
+
+```bash
+cp scripts/sr.slice scripts/sr-jobs.slice scripts/sr-detached.slice ~/.config/systemd/user/
+cp scripts/shell-runner.service.d/override.conf ~/.config/systemd/user/shell-runner.service.d/
+systemctl --user daemon-reload
+systemctl --user restart shell-runner
+```
+
+Limits: no `IOWeight` (the `io` controller is not delegated to the user manager); host-wide
+memory protection needs a root drop-in on `user@1000.service`; `MemoryLow` on the server is
+best effort; each scoped job adds about 150-200 ms of latency.
+
 ## Sandbox (ProtectSystem=strict)
 
 Detached job units and the service itself run with `ProtectSystem=strict`: the

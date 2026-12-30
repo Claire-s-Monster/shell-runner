@@ -56,6 +56,7 @@ def test_golden_argv() -> None:
         "systemd-run",
         "--user",
         f"--unit=sr-job-{JOB_ID}",
+        "--slice=sr-detached.slice",
         "--collect",
         "--quiet",
         "-p",

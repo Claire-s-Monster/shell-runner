@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from . import job_scope
 from .sandbox_config import sandbox_properties
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,14 @@ def build_unit_argv(
         # Paths are validated in sandbox_config, not by _check_property_path.
         *sandbox_properties(environ),
     ]
-    argv = ["systemd-run", "--user", f"--unit={name}", "--collect", "--quiet"]
+    argv = [
+        "systemd-run",
+        "--user",
+        f"--unit={name}",
+        f"--slice={job_scope.detached_slice()}",
+        "--collect",
+        "--quiet",
+    ]
     for prop in props:
         argv += ["-p", prop]
     argv += ["--", "env", "-i"]

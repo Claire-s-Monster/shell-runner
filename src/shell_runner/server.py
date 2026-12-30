@@ -49,6 +49,7 @@ from . import (
     decide_path,
     decide_server,
     executor,
+    job_scope,
     monitor,
     offload,
     path_guard,
@@ -4614,6 +4615,7 @@ async def health_route() -> HealthResponse:
         event_loop_lag_ms=offload.event_loop_lag_ms(),
         classify_inflight=inflight,
         classify_queued=offload.classify_queued(),
+        job_scope=job_scope.health(),
     )
 
 

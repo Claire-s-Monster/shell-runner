@@ -1,0 +1,12 @@
+# Template, installed manually to ~/.config/systemd/user/sr-jobs.slice
+# followed by `systemctl --user daemon-reload` (#270).
+# Scope per inline/background job (systemd-run --user --scope --slice=sr-jobs.slice).
+[Unit]
+Description=shell-runner inline and background jobs
+
+[Slice]
+MemoryHigh=3G
+MemoryMax=4G
+MemorySwapMax=0
+CPUWeight=100
+TasksMax=4096

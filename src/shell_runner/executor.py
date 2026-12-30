@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import script_store
+from . import job_scope, script_store
 from .models import MAX_TIMEOUT_S
 from .unit_runner import (
     UNPARSEABLE_RESULT,
@@ -48,6 +48,7 @@ from .unit_runner import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import IO
 
     from .persistence import Persistence
 
@@ -1446,6 +1447,14 @@ def _execute(
                 raise _PinChangedError(stop_message)
             raw_stdout, raw_stderr = proc.communicate(timeout=min(timeout_s, MAX_TIMEOUT_S))
             exit_code = proc.returncode
+            spawned_argv = getattr(proc, "args", None)
+            if (
+                isinstance(spawned_argv, list)
+                and job_scope.is_wrapped(spawned_argv)
+                and job_scope.scope_failed(exit_code, raw_stderr)
+            ):
+                # systemd-run failed before exec: never rerun the command, just stop wrapping
+                job_scope.mark_fallback("systemd-run could not start the scope")
         except _PinChangedError:
             pin_changed = True
             _terminate_group_sync(proc)
@@ -1524,17 +1533,53 @@ def _popen_inline(spawn: _Spawn, cwd: str, env: dict[str, str]) -> subprocess.Po
     """Start the inline child in its own session; the parent's copy of the sealed fd is
     closed as soon as the child exists (or the spawn failed)."""
     try:
-        return subprocess.Popen(  # noqa: S603
-            spawn.argv,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            pass_fds=spawn.pass_fds,
-        )
+        argv = job_scope.wrap_argv(spawn.argv)
+        try:
+            return _popen_argv(argv, spawn, cwd, env)
+        except FileNotFoundError as exc:
+            # Runtime fallback (#270): only a missing systemd-run binary is retried unwrapped.
+            # No exec happened, so the command cannot run twice. Any other failure of the
+            # wrapper (it exits non-zero before exec) is never retried: see scope_failed in
+            # the caller, which only marks the mode and returns the error as is.
+            if argv is spawn.argv or exc.filename != argv[0]:
+                raise
+            job_scope.mark_fallback("systemd-run vanished")
+            return _popen_argv(spawn.argv, spawn, cwd, env)
     finally:
         spawn.close()
+
+
+def _popen_argv(
+    argv: list[str], spawn: _Spawn, cwd: str, env: dict[str, str]
+) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(  # noqa: S603
+        argv,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        pass_fds=spawn.pass_fds,
+    )
+
+
+async def _spawn_background(
+    argv: list[str],
+    spawn: _Spawn,
+    cwd: Path,
+    env: dict[str, str],
+    stdout_file: IO[bytes],
+    stderr_file: IO[bytes],
+) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=str(cwd),
+        stdout=stdout_file,
+        stderr=stderr_file,
+        env=env,
+        start_new_session=True,
+        pass_fds=spawn.pass_fds,
+    )
 
 
 def _job_dir_base() -> Path:
@@ -1955,15 +2000,17 @@ async def _execute_background(
     spawn_started_at = time.monotonic()
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *spawn.argv,
-            cwd=str(resolved),
-            stdout=stdout_file,
-            stderr=stderr_file,
-            env=env,
-            start_new_session=True,
-            pass_fds=spawn.pass_fds,
-        )
+        argv = job_scope.wrap_argv(spawn.argv)
+        try:
+            proc = await _spawn_background(argv, spawn, resolved, env, stdout_file, stderr_file)
+        except FileNotFoundError as exc:
+            # missing systemd-run binary: nothing exec'd, so one unwrapped retry is safe (#270)
+            if argv is spawn.argv or exc.filename != argv[0]:
+                raise
+            job_scope.mark_fallback("systemd-run vanished")
+            proc = await _spawn_background(
+                spawn.argv, spawn, resolved, env, stdout_file, stderr_file
+            )
     except Exception:
         stdout_file.close()
         stderr_file.close()

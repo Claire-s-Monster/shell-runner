@@ -1,0 +1,9 @@
+# Template, installed manually to ~/.config/systemd/user/sr.slice
+# followed by `systemctl --user daemon-reload` (#270).
+# Parent of sr-jobs.slice and sr-detached.slice, a sibling of app.slice (which holds the
+# server and defaults to CPUWeight=100).
+[Unit]
+Description=shell-runner jobs (parent slice)
+
+[Slice]
+CPUWeight=50

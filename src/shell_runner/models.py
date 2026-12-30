@@ -513,6 +513,9 @@ class HealthResponse(BaseModel):
     classify_inflight: int = 0
     # Offloaded classify calls submitted but waiting for a free worker.
     classify_queued: int = 0
+    # Job cgroup placement (#270): mode on|fallback|off plus the configured slices. Env/host
+    # state only; never touches the DB.
+    job_scope: dict[str, str] = {}
 
 
 class ObserveRequest(BaseModel):
