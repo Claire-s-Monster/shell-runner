@@ -82,7 +82,7 @@ ENV = {"HOME": "/home/test"}
             "gh pr list --json number,title | <safe_pipe>",
         ),
         # Path traversal must resolve (cat READ_ONLY → <file_arg>, but path still classified)
-        ("cat ./foo/../../../etc/passwd", "cat <file_arg>"),
+        ("cat ./foo/../../../etc/passwd", "cat <etc_path>"),  # policy: /etc reads need approval
         # Unknown verb
         ("xxd ./binary", "xxd <cwd_path>"),
         # Scoped npm package names are part of a path, not token separators.

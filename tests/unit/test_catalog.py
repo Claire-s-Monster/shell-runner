@@ -492,12 +492,13 @@ def test_claude_scratch_root_checks(tmp_path):
 
 
 def test_codex_review_cd_into_credential_dir_under_cwd(cr_env):
-    """#255 (Sourcery/Codex): a credential dir under the cwd is classified <cwd_path> first;
-    the codex --cd operand must still not match the rule."""
+    """#255 (Sourcery/Codex): a credential dir under the cwd is not <cwd_path> (it is
+    <cred_path> since #262's cwd-credential fix, <arg> before); the codex --cd operand
+    must still not match the rule, which accepts only <cwd_path>/<home_path>."""
     _home, work = cr_env
     (Path(work) / ".ssh").mkdir()
     n = normalize(_CR_BASE + f" --cd {work}/.ssh", work)
-    assert n.template.endswith("--cd <arg>")
+    assert n.template.endswith("--cd <cred_path>")
     assert "<cwd_path>" not in n.placeholders
     ok = normalize(_CR_BASE + f" --cd {work}", work)
     assert ok.template.endswith("--cd <cwd_path>")

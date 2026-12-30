@@ -177,6 +177,9 @@ READ_ONLY_FILE_VERBS: frozenset[str] = frozenset(
     }
 )
 
+# READ_ONLY_FILE_VERBS that never read file content (name/metadata only).
+_METADATA_ONLY_READ_VERBS: frozenset[str] = frozenset({"find", "file"})
+
 # Read-only inspection verbs whose bare operands (`Makefile`, `src/x.py`) are file
 # paths. They are classified like `./<operand>` so they resolve (symlinks, `..`)
 # and get credential detection instead of staying an unmatchable literal word.
@@ -422,8 +425,9 @@ def classify_path(p: str, cwd: str, env: dict[str, str] | None) -> str:
         return "<tmp_path>"
     if abs_p == "/etc" or abs_p.startswith("/etc/"):
         return "<etc_path>"
-    # (the bare directory counts too: a glob rooted at `/proc/` resolves to `/proc`)
-    if abs_p in _SYSTEM_DIRS or abs_p.startswith(tuple(d + "/" for d in _SYSTEM_DIRS)):
+    # (a bare `/proc` stays <abs_path>, as before: `chmod +x /proc` keeps its T4 rule; a glob
+    # rooted at `/proc/` is upgraded in _glob_root_placeholder instead)
+    if abs_p.startswith(tuple(d + "/" for d in _SYSTEM_DIRS)):
         return "<system_path>"
 
     # Heuristic for relative paths with traversal: detect when a path like
@@ -641,6 +645,10 @@ _MAX_ASSIGNMENT_CHAIN = 64
 #: Bound on the glob-root prefixes probed per token (each probe resolves a path).
 _MAX_GLOB_ROOT_PROBES = 32
 
+#: Longest glob-root prefix that is resolved (PATH_MAX): a longer one is opaque, so the
+#: scan costs at most probes * PATH_MAX however long the token is.
+_MAX_GLOB_ROOT_LEN = 4096
+
 
 def _parent_hop_after_wildcard(root: str) -> bool:
     """True when a `..` segment follows a real wildcard (`*`, `?`, unescaped `[`) in `root`."""
@@ -660,17 +668,22 @@ def _glob_root_placeholder(root: str, cwd: str, env: dict[str, str]) -> str | No
     `$HOMEFOO/.ssh/` is not, but it is still checked as home + tail, the way it was
     resolved before #257, so it never ends up less sensitive than it was.
     """
+    home = env.get("HOME", os.path.expanduser("~"))
     if root.startswith(("/", "~")) or _is_home_ref(root.rstrip("/") or root):
         probe = root
     elif root.startswith("$HOME") and not root.startswith("$HOME/"):
-        probe = env.get("HOME", os.path.expanduser("~")) + root[5:]
+        probe = home + root[5:]
     elif "$" in root:
         return None
     else:
         # Relative root: `.ssh/*`, `id_*`, `../../../etc/*`. Resolve it from cwd and judge the
         # real location, so an ordinary sibling such as `../dev/` is not a system path.
-        probe = os.path.normpath(os.path.join(cwd, root)) if root else cwd
+        # No lexical normpath: `link/../x` must be resolved through the symlink (by
+        # classify_path's realpath), exactly like the absolute spelling of the same path.
+        probe = os.path.join(cwd, root) if root else cwd
     rooted = classify_path(probe, cwd, env)
+    if rooted == "<abs_path>" and _resolve_abs(probe, cwd, home) in _SYSTEM_DIRS:
+        return "<system_path>"  # `/proc/*`: the bare directory is the glob's root
     return rooted if rooted in _SENSITIVE_PLACEHOLDERS else None
 
 
@@ -708,7 +721,9 @@ def _classify_quoted_path(
         state.record(fixed, inner)
         return fixed
     placeholder = classify_path(path, cwd, env)
-    if path.startswith("$HOME/") and placeholder in ("<home_path>", "<abs_path>"):
+    # In an env VALUE `$HOME` is data like in the unquoted form (which stays <home_path>), so
+    # only a literal quoted word marks the path as built from a variable.
+    if not expanded and path.startswith("$HOME/") and placeholder in ("<home_path>", "<abs_path>"):
         placeholder = "<var_path>"
     if placeholder not in _QUOTED_PATH_UPGRADES:
         return "<arg>"
@@ -851,25 +866,28 @@ def _classify_token(
         # more probes than that is opaque and floored at T3. A wildcard directly after
         # another `*`/`?` adds no new root (it only extends a wildcard run), so it is not
         # a probe: 33 consecutive `?` in a filename pattern is one probe.
-        ambiguous = False
+        # `*/..` is not `.`: the wildcard may be a symlink, so a `..` after any wildcard (also
+        # after the last one) proves nothing about the real location. Such a token is floored
+        # at T3, but a root that is sensitive on its lexical reading still keeps its sensitive
+        # placeholder, so it never ends up less sensitive than before (`chmod +x` stays T4).
+        ambiguous = _parent_hop_after_wildcard(tok)
         probes = 0
         for m in re.finditer(r"[*?\[]", tok):
+            if m.group() == "[" and m.start() > 0 and tok[m.start() - 1] == "\\":
+                continue  # an escaped `\[` is a literal character, not a wildcard
             if m.start() > 0 and tok[m.start() - 1] in "*?":
                 continue
             probes += 1
-            if probes > _MAX_GLOB_ROOT_PROBES:
-                ambiguous = True
+            if probes > _MAX_GLOB_ROOT_PROBES or m.start() > _MAX_GLOB_ROOT_LEN:
+                ambiguous = True  # too many / too long prefixes to resolve: opaque
                 break
             root = tok[: m.start()]
-            if _parent_hop_after_wildcard(root):
-                # `*/..` is not `.`: the wildcard may be a symlink, so resolving `..`
-                # lexically through it proves nothing. Never upgrade (or loosen) on it.
-                ambiguous = True
-                continue
             rooted = _glob_root_placeholder(root, cwd, env)
             if rooted is not None:
                 if "../" in root:
                     state.warn("path_traversal_resolved")
+                if ambiguous:
+                    state.warn(EMBEDDED_SUBSTITUTION)
                 state.record(rooted, orig_tok)
                 return rooted
         if ambiguous:
@@ -895,9 +913,14 @@ def _classify_token(
     # 9b. Bare relative filename (e.g. a.txt, server.py, README.md) → <cwd_path>
     # Handles bare filenames without ./ prefix that are clearly file references
     # (word chars + dot + extension). These are relative to cwd.
+    # Classified like `./<tok>`, so a credential name (`credentials.json`) is <cred_path>
+    # exactly as in the `./` form.
     if re.fullmatch(r"[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+", tok):
-        state.record("<cwd_path>", tok)
-        return "<cwd_path>"
+        bare = classify_path("./" + tok, cwd, env)
+        if bare != "<cred_path>":
+            bare = "<cwd_path>"
+        state.record(bare, tok)
+        return bare
 
     # 10. Equals-sign assignment value (key=value where this is an argument)
     if "=" in tok and not tok.startswith("-"):
@@ -1352,8 +1375,16 @@ def _normalize_segment(
     if verb in READ_ONLY_FILE_VERBS:
         # A glob upgraded to a sensitive placeholder (`cat /etc/*`) keeps it: it names many
         # files, not the single path a plain read of `/etc/passwd` names.
+        # Policy (#267): a content read of an /etc file keeps <etc_path>, so no read-only
+        # rule (which accepts <file_arg>) matches it and it needs approval. find/file only
+        # inspect metadata and keep the collapse.
+        keep_etc = verb not in _METADATA_ONLY_READ_VERBS
         normalized = [
-            "<file_arg>" if t in path_placeholders_b2 and idx not in glob_placeholder_idx else t
+            "<file_arg>"
+            if t in path_placeholders_b2
+            and idx not in glob_placeholder_idx
+            and not (keep_etc and t == "<etc_path>")
+            else t
             for idx, t in enumerate(normalized)
         ]
 
@@ -1798,7 +1829,13 @@ def _normalize_internal(
     for seg_tokens, op in raw_segments:
         tmpl, verb, is_bg = _normalize_segment(seg_tokens, cwd, env, safe_domains, state, depth)
         # A: collapse safe pipe-filter segments to <safe_pipe>
-        if prev_op == "|" and verb in SAFE_PIPE_FILTERS:
+        # (never a segment that names a credential/system path or glob: its placeholder
+        # must stay visible, or the pipeline would be approved on `<safe_pipe>` alone)
+        if (
+            prev_op == "|"
+            and verb in SAFE_PIPE_FILTERS
+            and not any(p in tmpl for p in _SENSITIVE_PLACEHOLDERS)
+        ):
             tmpl = "<safe_pipe>"
         seg = Segment(
             template=tmpl,
