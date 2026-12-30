@@ -119,7 +119,7 @@ def test_ordinary_file_under_cwd_stays_auto() -> None:
 
 
 def test_cwd_that_sits_inside_a_credential_dir_is_not_itself_a_credential() -> None:
-    inside = f"{HOME}/.config/app"  # a component of the cwd, not of the operand
+    inside = f"{HOME}/.config/gh"  # a credential dir that is a component of the cwd only
     assert normalize("cat ./notes.txt", inside, env=_env()).template == "cat <file_arg>"
     assert _tier("cat ./notes.txt", cwd=inside) in AUTO
 
@@ -143,6 +143,51 @@ def test_long_assignment_chain_inside_env_value() -> None:
 
 def test_short_assignment_chain_unchanged() -> None:
     assert normalize("cmd a=b=/etc/x", CWD, env=_env()).template == "cmd a=b=<etc_path>"
+    assert _tier("cmd a=b=/etc/x") == _tier("cmd /etc/x")
+
+
+# --- round 2 (Codex re-review of 2e6766a) -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd", ["cat .ssh/*", "cat /etc/*", "cat /proc/*", "head ./.aws/*", "wc ../../../etc/*"]
+)
+def test_sensitive_glob_survives_read_only_rewrite(cmd: str) -> None:
+    assert "<file_arg>" not in normalize(cmd, CWD, env=_env()).template
+    assert _tier(cmd) == Tier.APPROVE_ONCE
+
+
+def test_cat_ssh_glob_is_t3() -> None:
+    assert _tier("cat .ssh/*") == Tier.APPROVE_ONCE
+
+
+def test_sibling_dir_named_like_a_system_dir_is_not_system() -> None:
+    assert normalize("ls ../dev/*.py", CWD, env=_env()).template == "ls <glob>"
+    assert _tier("ls ../dev/*.py") == Tier.AUTO_LOG
+
+
+def test_real_system_root_reached_by_relative_glob_still_counts() -> None:
+    assert normalize("ls ../../../etc/*", CWD, env=_env()).template == "ls <etc_path>"
+    assert _tier("ls ../../../etc/*") not in AUTO
+
+
+def test_consecutive_question_marks_are_one_probe() -> None:
+    cmd = "ls file" + "?" * 33
+    assert normalize(cmd, CWD, env=_env()).template == "ls <glob>"
+    assert "embedded_substitution" not in normalize(cmd, CWD, env=_env()).parse_warnings
+    assert _tier(cmd) == Tier.AUTO_LOG
+
+
+def test_literal_key_segments_in_echo_are_not_an_expansion() -> None:
+    cmd = "echo " + "key=" * 9 + "v"
+    assert "embedded_substitution" not in normalize(cmd, CWD, env=_env()).parse_warnings
+    assert _tier(cmd) == Tier.AUTO_LOG
+
+
+def test_key_chain_in_env_value_is_still_bounded() -> None:
+    env = _env(FOO="key=" * 9 + "v")
+    assert "embedded_substitution" in normalize("echo $FOO", CWD, env=env).parse_warnings
+    assert _tier("echo $FOO", env) not in AUTO
 
 
 # --- 7. destructive-glob warning follows alias chains -------------------------------------
