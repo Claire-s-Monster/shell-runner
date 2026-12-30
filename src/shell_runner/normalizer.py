@@ -14,11 +14,12 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .executor import current_cwd_roots, trusted_bin_dirs
+from .executor import current_cwd_roots, resolve_trusted_executable, trusted_bin_dirs
 from .monitor import is_credential_path
 from .shellprep import SENTINEL_PREFIX, SENTINEL_SUFFIX, prepare, sentinel_name, sentinel_next_id
 
@@ -270,6 +271,15 @@ class _NormState:
         if original not in self.placeholders[placeholder]:
             self.placeholders[placeholder].append(original)
 
+    def unrecord(self, placeholder: str, original: str) -> None:
+        """Drop a record made for a classification that was then refined to another one."""
+        originals = self.placeholders.get(placeholder)
+        if originals is None or original not in originals:
+            return
+        originals.remove(original)
+        if not originals:
+            del self.placeholders[placeholder]
+
 
 # ---------------------------------------------------------------------------
 # URL classification
@@ -356,7 +366,11 @@ def is_scratch_path(p: str, cwd: str, env: dict[str, str] | None) -> bool:
     executed command it expands to "" and `$TMPDIR/x` would be `/x`.
     """
     env = env or {}
-    abs_p = _resolve_abs(p, cwd, env.get("HOME", os.path.expanduser("~")))
+    return _is_scratch_real(_resolve_abs(p, cwd, env.get("HOME", os.path.expanduser("~"))))
+
+
+def _is_scratch_real(abs_p: str) -> bool:
+    """is_scratch_path on an already-resolved (realpath) absolute path."""
     parts = abs_p.split("/")  # ["", "tmp", name, ...]
     if len(parts) < 3 or parts[1] != "tmp" or not parts[2]:
         return False
@@ -458,6 +472,7 @@ PATH_PLACEHOLDERS: tuple[str, ...] = (
     "<abs_path>",
     "<cred_path>",
     "<scratch_path>",
+    "<claude_scratch_path>",
     "<var_path>",
     "<glob>",
 )
@@ -556,6 +571,54 @@ def _is_codex_reason(tok: str) -> bool:
     if len(tok) < 2 or tok[0] != tok[-1] or tok[0] not in "'\"":
         return False
     return _CODEX_REASON_RE.fullmatch(tok[1:-1]) is not None
+
+
+# codex-review (#255): --model <allowlisted name> is emitted as <codex_model>; --prompt-file /
+# --out under the CURRENT user's Claude scratchpad (/tmp/claude-<uid>/<child>...) are emitted as
+# <claude_scratch_path>. Neither placeholder is produced for any other verb or text.
+CODEX_MODEL_PLACEHOLDER = "<codex_model>"
+CLAUDE_SCRATCH_PLACEHOLDER = "<claude_scratch_path>"
+_CODEX_MODEL_RE = re.compile(r"gpt-[0-9]+(?:\.[0-9]+)*-sol")
+
+
+def _claude_scratch_root(base: str = "/tmp", uid: int | None = None) -> str | None:
+    """`<base>/claude-<uid>` if it is a real directory (not a symlink) owned by uid and neither
+    group- nor world-writable, else None. The uid in a directory name alone proves nothing."""
+    uid = os.getuid() if uid is None else uid
+    root = f"{base}/claude-{uid}"
+    try:
+        st = os.lstat(root)
+    except OSError:
+        return None
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != uid
+        or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        return None
+    return root
+
+
+def _is_claude_scratch(p: str, cwd: str, env: dict[str, str]) -> bool:
+    """True if p resolves (realpath, resolved once) to a strict descendant of the current
+    user's /tmp/claude-<uid>/, which must itself be a safe, user-owned real directory."""
+    abs_p = _resolve_abs(p, cwd, env.get("HOME", os.path.expanduser("~")))
+    root = _claude_scratch_root()
+    if root is None or not abs_p.startswith(root + "/"):
+        return False
+    return _is_scratch_real(abs_p)
+
+
+def _is_safe_codex_cd(tok: str, cwd: str, env: dict[str, str]) -> bool:
+    """--cd for a codex-review T2 call: no `..` hop, not a credential store (or inside one),
+    and not the home dir or any ancestor of it (those contain the credential stores)."""
+    if ".." in tok.split("/"):
+        return False
+    home_dir = env.get("HOME", os.path.expanduser("~"))
+    abs_p = _resolve_abs(tok, cwd, home_dir)
+    if is_credential_path(Path(abs_p)):
+        return False
+    return not Path(os.path.realpath(home_dir)).is_relative_to(abs_p)
 
 
 _SENSITIVE_PLACEHOLDERS = ("<cred_path>", "<etc_path>", "<system_path>")
@@ -1147,11 +1210,45 @@ def _normalize_segment(
             i += 1
             continue
 
+        # codex-review --model <allowlisted> (#255)
+        if (
+            verb == "codex-review"
+            and normalized
+            and normalized[-1] == "--model"
+            and _CODEX_MODEL_RE.fullmatch(tok)
+        ):
+            normalized.append(CODEX_MODEL_PLACEHOLDER)
+            i += 1
+            continue
+
         # Classify remaining tokens
         classified = _classify_token(tok, cwd, env, safe_domains, state, depth)
         classified = _refine_operand(
             verb, tok, classified, cwd, env, state, syntax_check=i >= operands_from
         )
+        if verb == "codex-review" and normalized:
+            flag = normalized[-1]
+            if (
+                classified == "<tmp_path>"
+                and flag in ("--prompt-file", "--out")
+                and _is_claude_scratch(tok, cwd, env)
+                # a `$HOME`-prefixed operand is never scratch (#258): HOME is not forwarded
+                and not tok.startswith(("$HOME", "${HOME}"))
+                # T2 only when the bare name provably runs the trusted wrapper (HIGH-1)
+                and resolve_trusted_executable("codex-review") is not None
+            ):
+                state.unrecord("<tmp_path>", tok)
+                classified = CLAUDE_SCRATCH_PLACEHOLDER
+                state.record(classified, tok)
+            elif (
+                flag == "--cd"
+                and classified in ("<cwd_path>", "<home_path>")
+                and not _is_safe_codex_cd(tok, cwd, env)
+            ):
+                # a dir that is, contains or hides a credential store never matches the
+                # codex-gate rule (which accepts only <cwd_path>/<home_path> for --cd)
+                state.unrecord(classified, tok)
+                classified = "<arg>"
 
         # Warn if glob appears as arg to a destructive verb
         # (a glob upgraded to a sensitive placeholder is still a glob: #258)

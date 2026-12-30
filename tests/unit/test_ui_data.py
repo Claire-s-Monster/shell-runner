@@ -3,6 +3,7 @@
 Uses a tmp SQLite DB with the real schema from persistence.py.
 """
 
+import ast
 import sqlite3
 from pathlib import Path
 
@@ -258,7 +259,25 @@ def test_the_pending_page_offers_the_routine_button_behind_the_server_gate() -> 
     assert "pid in routine_ids and b6.button(" in page
     assert page.count("routine_eligible_ids(") == 1  # one bulk request, not one per prompt
     assert '_act(pid, "routine", reason)' in page
-    assert "Ask the agent to use the standard form, or log as a rule candidate" in page
+    # the wording must be the routine button's own help= argument, not just somewhere in the page
+    tree = ast.parse(page)
+    helps = [
+        ast.literal_eval(kw.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "button"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "Routine"
+        for kw in node.keywords
+        if kw.arg == "help"
+    ]
+    assert len(helps) == 1
+    assert "Records a routine vote" in helps[0]
+    assert "nothing runs now" in helps[0]
+    assert "otherwise approves this one run" in helps[0]
+    assert "Creates no reusable rule" in helps[0]
 
 
 def _fake_http_response(payload: dict) -> MagicMock:
