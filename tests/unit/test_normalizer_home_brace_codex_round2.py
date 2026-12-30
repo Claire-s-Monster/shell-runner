@@ -19,7 +19,7 @@ def _tier(cmd: str, env: dict[str, str]) -> Tier:
 def test_indirect_brace_home_to_etc_not_looser_than_direct() -> None:
     env = {"HOME": "/etc", "P": "${HOME}/hosts"}
     n = normalize("cat $P", CWD, env=env)
-    assert "<file_arg>" in n.template
+    assert "<etc_path>" in n.template  # policy: /etc content reads keep <etc_path> (#267)
     assert "embedded_substitution" in n.parse_warnings
     assert _tier("cat $P", env) == _tier("cat $HOME/hosts", env)
     assert _tier("cat $P", env) == _tier("cat ${HOME}/hosts", env)

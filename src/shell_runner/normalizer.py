@@ -177,6 +177,9 @@ READ_ONLY_FILE_VERBS: frozenset[str] = frozenset(
     }
 )
 
+# READ_ONLY_FILE_VERBS that never read file content (name/metadata only).
+_METADATA_ONLY_READ_VERBS: frozenset[str] = frozenset({"find", "file"})
+
 # Read-only inspection verbs whose bare operands (`Makefile`, `src/x.py`) are file
 # paths. They are classified like `./<operand>` so they resolve (symlinks, `..`)
 # and get credential detection instead of staying an unmatchable literal word.
@@ -261,6 +264,7 @@ class _NormState:
     warnings: list[str] = field(default_factory=list)
     placeholders: dict[str, list[str]] = field(default_factory=dict)
     ansi_c: bool = False  # preprocessing rewrote a `$'..'` to a plain `'..'` (the `$` is lost)
+    spaced_path: bool = False  # the last classified token was a quoted sensitive path with spaces
 
     def warn(self, w: str) -> None:
         if w not in self.warnings:
@@ -340,8 +344,11 @@ def _is_home_ref(p: str) -> bool:
     return p == "$HOME" or p.startswith("$HOME/")
 
 
-def _resolve_abs(p: str, cwd: str, home_dir: str) -> str:
-    """Expand ~ / $HOME, anchor at cwd and resolve symlinks and `..` (realpath)."""
+def _resolve_abs(p: str, cwd: str, home_dir: str, lexical: bool = False) -> str:
+    """Expand ~ / $HOME, anchor at cwd and resolve symlinks and `..` (realpath).
+
+    `lexical` collapses `..` textually (normpath) and never touches the filesystem.
+    """
     if p == "~":
         expanded = home_dir
     elif p.startswith("~/"):
@@ -352,7 +359,7 @@ def _resolve_abs(p: str, cwd: str, home_dir: str) -> str:
         expanded = p
     if not os.path.isabs(expanded):
         expanded = os.path.join(cwd, expanded)
-    return os.path.realpath(expanded)
+    return os.path.normpath(expanded) if lexical else os.path.realpath(expanded)
 
 
 def is_scratch_path(p: str, cwd: str, env: dict[str, str] | None) -> bool:
@@ -381,8 +388,13 @@ def _is_scratch_real(abs_p: str) -> bool:
     return not is_credential_path(Path(abs_p))
 
 
-def classify_path(p: str, cwd: str, env: dict[str, str] | None) -> str:
+_SYSTEM_DIRS = ("/proc", "/sys", "/dev", "/boot", "/root")
+
+
+def classify_path(p: str, cwd: str, env: dict[str, str] | None, *, lexical: bool = False) -> str:
     """Classify a path token into a placeholder.
+
+    `lexical` resolves without touching the filesystem (normpath instead of realpath).
 
     For relative paths (starting with ./, ../, ~/, or bare . / ..), the path
     is resolved from cwd. Relative paths that don't reach a clearly sensitive
@@ -397,11 +409,18 @@ def classify_path(p: str, cwd: str, env: dict[str, str] | None) -> str:
     is_relative = not p.startswith("/") and not p.startswith("~") and not _is_home_ref(p)
 
     # Expand ~ using env HOME (not the real system HOME) and resolve from cwd
-    abs_p = _resolve_abs(p, cwd, home_dir)
-    cwd_real = os.path.realpath(cwd)
+    abs_p = _resolve_abs(p, cwd, home_dir, lexical)
+    cwd_real = os.path.normpath(cwd) if lexical else os.path.realpath(cwd)
 
-    # Always match cwd and descendants first
-    if abs_p == cwd_real or abs_p.startswith(cwd_real + os.sep):
+    # cwd and descendants are <cwd_path>, except a credential store inside cwd (judged on
+    # the part below cwd, so a cwd that merely sits under e.g. ~/.config is not affected),
+    # and /etc: the content-read policy for /etc holds whatever the cwd is (#267).
+    if (abs_p == cwd_real or abs_p.startswith(cwd_real + os.sep)) and not (
+        abs_p == "/etc" or abs_p.startswith("/etc/")
+    ):
+        below_cwd = abs_p[len(cwd_real) :]
+        if below_cwd and is_credential_path(Path(below_cwd)):
+            return "<cred_path>"
         return "<cwd_path>"
 
     # Credential stores (~/.ssh, ~/.aws, .netrc, ...) outside cwd get their own
@@ -415,7 +434,9 @@ def classify_path(p: str, cwd: str, env: dict[str, str] | None) -> str:
         return "<tmp_path>"
     if abs_p == "/etc" or abs_p.startswith("/etc/"):
         return "<etc_path>"
-    if abs_p.startswith(("/proc/", "/sys/", "/dev/", "/boot/", "/root/")):
+    # (a bare `/proc` stays <abs_path>, as before: `chmod +x /proc` keeps its T4 rule; a glob
+    # rooted at `/proc/` is upgraded in _glob_root_placeholder instead)
+    if abs_p.startswith(tuple(d + "/" for d in _SYSTEM_DIRS)):
         return "<system_path>"
 
     # Heuristic for relative paths with traversal: detect when a path like
@@ -451,7 +472,7 @@ def classify_path(p: str, cwd: str, env: dict[str, str] | None) -> str:
         return "<cwd_path>"
 
     # Absolute paths: classify by location
-    home = os.path.realpath(home_dir)
+    home = os.path.normpath(home_dir) if lexical else os.path.realpath(home_dir)
     if abs_p == home or abs_p.startswith(home + os.sep):
         return "<home_path>"
 
@@ -627,25 +648,59 @@ _SENSITIVE_PLACEHOLDERS = ("<cred_path>", "<etc_path>", "<system_path>")
 _MAX_ENV_EXPANSION_DEPTH = 8
 
 
+#: Bound on chained literal `key=key=...` argument segments (each recurses once).
+_MAX_ASSIGNMENT_CHAIN = 64
+
+#: Bound on the glob-root prefixes probed per token (each probe resolves a path).
+_MAX_GLOB_ROOT_PROBES = 32
+
+#: Total glob-root prefixes judged one by one (the first _MAX_GLOB_ROOT_PROBES on disk, the
+#: rest lexically); a token with more glob characters is judged on its longest root only.
+_MAX_GLOB_LEXICAL_PROBES = 128
+
+#: Longest glob-root prefix that is resolved (PATH_MAX): a longer one is opaque, so the
+#: scan costs at most probes * PATH_MAX however long the token is.
+_MAX_GLOB_ROOT_LEN = 4096
+
+
+def _parent_hop_after_wildcard(root: str) -> bool:
+    """True when a `..` segment follows a real wildcard (`*`, `?`, unescaped `[`) in `root`."""
+    m = re.search(r"[*?]|(?<!\\)\[", root)
+    return m is not None and ".." in root[m.start() :].split("/")
+
+
 def _has_glob(tok: str) -> bool:
     """True when the token contains `*`, `?` or an unescaped `[`."""
     return any(c in tok for c in "*?") or re.search(r"(?<!\\)\[", tok) is not None
 
 
-def _glob_root_placeholder(root: str, cwd: str, env: dict[str, str]) -> str | None:
+def _glob_root_placeholder(
+    root: str, cwd: str, env: dict[str, str], *, lexical: bool = False
+) -> str | None:
     """Sensitive placeholder for the fixed root of a glob token, else None.
+
+    `lexical` judges the root without touching the filesystem (`..` collapsed textually).
 
     Only `$HOME/...` (a real home reference) is rooted at home. A lookalike such as
     `$HOMEFOO/.ssh/` is not, but it is still checked as home + tail, the way it was
     resolved before #257, so it never ends up less sensitive than it was.
     """
+    home = env.get("HOME", os.path.expanduser("~"))
     if root.startswith(("/", "~")) or _is_home_ref(root.rstrip("/") or root):
         probe = root
     elif root.startswith("$HOME") and not root.startswith("$HOME/"):
-        probe = env.get("HOME", os.path.expanduser("~")) + root[5:]
-    else:
+        probe = home + root[5:]
+    elif "$" in root:
         return None
-    rooted = classify_path(probe, cwd, env)
+    else:
+        # Relative root: `.ssh/*`, `id_*`, `../../../etc/*`. Resolve it from cwd and judge the
+        # real location, so an ordinary sibling such as `../dev/` is not a system path.
+        # No lexical normpath: `link/../x` must be resolved through the symlink (by
+        # classify_path's realpath), exactly like the absolute spelling of the same path.
+        probe = os.path.join(cwd, root) if root else cwd
+    rooted = classify_path(probe, cwd, env, lexical=lexical)
+    if rooted == "<abs_path>" and _resolve_abs(probe, cwd, home, lexical) in _SYSTEM_DIRS:
+        return "<system_path>"  # `/proc/*`: the bare directory is the glob's root
     return rooted if rooted in _SENSITIVE_PLACEHOLDERS else None
 
 
@@ -654,7 +709,9 @@ _QUOTED_PATH_FORBIDDEN = frozenset("{}|;&<>()`*?[")
 _QUOTED_PATH_UPGRADES = frozenset({"<cred_path>", "<etc_path>", "<system_path>", "<var_path>"})
 
 
-def _classify_quoted_path(inner: str, cwd: str, env: dict[str, str], state: _NormState) -> str:
+def _classify_quoted_path(
+    inner: str, cwd: str, env: dict[str, str], state: _NormState, *, expanded: bool = False
+) -> str:
     """A quoted, plainly path-shaped token keeps a sensitive path placeholder (#251).
 
     Only <cred_path>/<etc_path>/<system_path>/<var_path> are returned; everything else
@@ -664,8 +721,11 @@ def _classify_quoted_path(inner: str, cwd: str, env: dict[str, str], state: _Nor
         return "<arg>"
     path = inner
     path = _canon_brace_home(path)
-    if any(c.isspace() or c in _QUOTED_PATH_FORBIDDEN for c in path):
+    if any(c in _QUOTED_PATH_FORBIDDEN for c in path):
         return "<arg>"
+    # A quoted path may hold spaces (`'/etc/example config'`): it keeps a credential/etc/
+    # system placeholder, but a space-bearing `$HOME/..` word is prose, not a variable path.
+    has_space = any(c.isspace() for c in path)
     rest = path.removeprefix("$HOME")
     if "$" in rest:
         # The tail is unknown, but a sensitive fixed prefix (e.g. "$HOME/.ssh/$key")
@@ -676,15 +736,23 @@ def _classify_quoted_path(inner: str, cwd: str, env: dict[str, str], state: _Nor
             return "<arg>"
         if "../" in path or path.startswith(".."):
             state.warn("path_traversal_resolved")
+        if expanded:
+            state.warn(EMBEDDED_SUBSTITUTION)  # same floor as the unquoted `$VAR` form
+        state.spaced_path = state.spaced_path or has_space
         state.record(fixed, inner)
         return fixed
     placeholder = classify_path(path, cwd, env)
+    # A quoted `$HOME/..` is a variable path, also as an env VALUE: collapsing it to <arg>
+    # would let rules that accept <arg> (grep, stat) approve it, which was T3 before.
     if path.startswith("$HOME/") and placeholder in ("<home_path>", "<abs_path>"):
         placeholder = "<var_path>"
-    if placeholder not in _QUOTED_PATH_UPGRADES:
+    if placeholder not in _QUOTED_PATH_UPGRADES or (has_space and placeholder == "<var_path>"):
         return "<arg>"
+    state.spaced_path = state.spaced_path or has_space
     if "../" in path or path.startswith(".."):
         state.warn("path_traversal_resolved")
+    if expanded and "$" in inner and placeholder in _SENSITIVE_PLACEHOLDERS:
+        state.warn(EMBEDDED_SUBSTITUTION)  # `${HOME}` etc. in an env value: floor at T3
     state.record(placeholder, inner)
     return placeholder
 
@@ -699,6 +767,7 @@ def _classify_token(
     *,
     expanded: bool = False,
     expand_depth: int = 0,
+    assign_depth: int = 0,
 ) -> str:
     """Classify a single token, returning its placeholder or literal form.
 
@@ -717,7 +786,7 @@ def _classify_token(
         inner = tok[1:-1]
         if _has_url_scheme(inner):
             return classify_url(inner, safe_domains)
-        return _classify_quoted_path(inner, cwd, env, state)
+        return _classify_quoted_path(inner, cwd, env, state, expanded=expanded)
 
     # 2b. Printf/date format string (+%s, +%Y-%m-%d, %s, etc.) → +<arg> or <arg>
     # With + and % in shlex wordchars, `date +%s` yields `+%s` as one token.
@@ -774,6 +843,7 @@ def _classify_token(
                 depth,
                 expanded=True,
                 expand_depth=expand_depth + 1,
+                assign_depth=assign_depth,
             )
         state.warn("unknown_var")
         return "<var>"
@@ -814,14 +884,53 @@ def _classify_token(
         # that accepts <glob> (ls, stat, du, find) can auto-run `ls ~/.ssh/*`.
         # Every glob-char position is a candidate root (an escaped `\[` is literal, so
         # the real root can lie past it); the first sensitive interpretation wins.
-        for m in re.finditer(r"[*?\[]", tok):
+        # `*/..` is not `.`: the wildcard may be a symlink, so a `..` after any wildcard (also
+        # after the last one) proves nothing about the real location. Such a token is floored
+        # at T3, but a root that is sensitive on its lexical reading still keeps its sensitive
+        # placeholder, so it never ends up less sensitive than before (`chmod +x` stays T4).
+        #
+        # No input may end up less sensitive than before the bounds existed, so every glob
+        # char is a candidate root (an escaped `\[` too: `/etc/\[/../..` is rooted in /etc).
+        # The first _MAX_GLOB_ROOT_PROBES roots are resolved on disk (realpath); the next ones
+        # (up to _MAX_GLOB_LEXICAL_PROBES) are judged lexically (no syscalls, so a run of
+        # separated `?` stays a benign glob and a traversal past the first cap still reaches
+        # its real root). Past that, or when a root (plus cwd) exceeds PATH_MAX, roots are not
+        # scanned one by one: only the longest is judged lexically, and the token is floored
+        # at T3. A credential or /etc root wins
+        # over a system root found earlier (`chmod +x` is T4 on the former only).
+        ambiguous = _parent_hop_after_wildcard(tok)
+        hit: tuple[str, str] | None = None  # (placeholder, root)
+        system_hit: tuple[str, str] | None = None
+        cwd_len = len(cwd)
+        for probes, m in enumerate(re.finditer(r"[*?\[]", tok)):  # probes = roots judged so far
+            if m.start() + cwd_len > _MAX_GLOB_ROOT_LEN or probes >= _MAX_GLOB_LEXICAL_PROBES:
+                ambiguous = True
+                last = max(tok.rfind(c) for c in "*?[")
+                long_root = tok[:last]
+                rooted = _glob_root_placeholder(long_root, cwd, env, lexical=True)
+                if rooted == "<system_path>":
+                    system_hit = system_hit or (rooted, long_root)
+                elif rooted is not None:
+                    hit = (rooted, long_root)
+                break
             root = tok[: m.start()]
-            rooted = _glob_root_placeholder(root, cwd, env)
-            if rooted is not None:
-                if "../" in root:
-                    state.warn("path_traversal_resolved")
-                state.record(rooted, orig_tok)
-                return rooted
+            rooted = _glob_root_placeholder(root, cwd, env, lexical=probes >= _MAX_GLOB_ROOT_PROBES)
+            if rooted == "<system_path>":
+                system_hit = system_hit or (rooted, root)
+            elif rooted is not None:
+                hit = (rooted, root)
+                break
+        hit = hit or system_hit
+        if hit is not None:
+            rooted, root = hit
+            if "../" in root:
+                state.warn("path_traversal_resolved")
+            if ambiguous:
+                state.warn(EMBEDDED_SUBSTITUTION)
+            state.record(rooted, orig_tok)
+            return rooted
+        if ambiguous:
+            state.warn(EMBEDDED_SUBSTITUTION)
         return "<glob>"
 
     # 9. Path (starts with /, ./, ../, ~/, ~, ., .., or $HOME / ${HOME})
@@ -843,14 +952,47 @@ def _classify_token(
     # 9b. Bare relative filename (e.g. a.txt, server.py, README.md) → <cwd_path>
     # Handles bare filenames without ./ prefix that are clearly file references
     # (word chars + dot + extension). These are relative to cwd.
+    # Classified like `./<tok>`, so a credential name (`credentials.json`) is <cred_path>
+    # exactly as in the `./` form.
     if re.fullmatch(r"[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+", tok):
-        state.record("<cwd_path>", tok)
-        return "<cwd_path>"
+        bare = classify_path("./" + tok, cwd, env)
+        if bare != "<cred_path>":
+            bare = "<cwd_path>"
+        state.record(bare, tok)
+        return bare
 
     # 10. Equals-sign assignment value (key=value where this is an argument)
     if "=" in tok and not tok.startswith("-"):
         key, _, value = tok.partition("=")
         if re.fullmatch(r"\w+", key):
+            # `A=B=C=...` chains recurse once per `=`. Inside an env VALUE they are bounded
+            # like `$VAR` chains; a literal argument has its own, much larger bound, so a
+            # handful of `key=` segments in an `echo` is not treated as an expansion.
+            if expanded:
+                too_deep = expand_depth >= _MAX_ENV_EXPANSION_DEPTH
+            else:
+                too_deep = assign_depth >= _MAX_ASSIGNMENT_CHAIN
+            if too_deep:
+                state.warn(EMBEDDED_SUBSTITUTION)
+                # Truncating the chain must not drop what it ends in (a deny marker, a
+                # sensitive placeholder): classify the remainder past the `key=` prefixes.
+                prefix = re.match(r"(?:\w+=)*", tok)
+                tail = tok[prefix.end() :] if prefix else tok
+                tail_cls = (
+                    _classify_token(
+                        tail,
+                        cwd,
+                        env,
+                        safe_domains,
+                        state,
+                        depth,
+                        expanded=expanded,
+                        expand_depth=expand_depth + 1 if expanded else expand_depth,
+                    )
+                    if tail
+                    else "<arg>"
+                )
+                return f"<var>={tail_cls}"
             classified_value = (
                 _classify_token(
                     value,
@@ -860,7 +1002,8 @@ def _classify_token(
                     state,
                     depth,
                     expanded=expanded,
-                    expand_depth=expand_depth,
+                    expand_depth=expand_depth + 1 if expanded else expand_depth,
+                    assign_depth=assign_depth + 1,
                 )
                 if value
                 else "<arg>"
@@ -1100,6 +1243,9 @@ def _normalize_segment(
     tokens = list(raw_tokens)
     normalized: list[str] = []
     deferred: list[str] = []  # <file_arg> tokens from stripped value-flags, appended at end
+    glob_placeholder_idx: set[int] = set()  # positions of globs upgraded to a sensitive path
+    abs_glob_idx: set[int] = set()  # ... of those, the ones with an absolute/home root
+    spaced_quoted_idx: set[int] = set()  # quoted sensitive paths that contain whitespace
     is_background = False
     verb: str = ""
     verb_found = False
@@ -1222,7 +1368,9 @@ def _normalize_segment(
             continue
 
         # Classify remaining tokens
+        state.spaced_path = False
         classified = _classify_token(tok, cwd, env, safe_domains, state, depth)
+        spaced_path = state.spaced_path
         classified = _refine_operand(
             verb, tok, classified, cwd, env, state, syntax_check=i >= operands_from
         )
@@ -1253,8 +1401,13 @@ def _normalize_segment(
         # Warn if glob appears as arg to a destructive verb
         # (a glob upgraded to a sensitive placeholder is still a glob: #258)
         # A bare `$VAR` whose env value is a glob counts too (the value is what expands).
-        var_m = re.fullmatch(r"\$\{?(\w+)\}?", tok)
-        glob_src = env[var_m.group(1)] if var_m and env and var_m.group(1) in env else tok
+        # (followed through alias chains `A=$B`, `B=$HOME/.ssh/*`, up to the expansion bound)
+        glob_src = tok
+        for _ in range(_MAX_ENV_EXPANSION_DEPTH):
+            var_m = re.fullmatch(r"\$\{?(\w+)\}?", glob_src)
+            if not (var_m and env and var_m.group(1) in env):
+                break
+            glob_src = env[var_m.group(1)]
         upgraded_glob = (
             classified in _SENSITIVE_PLACEHOLDERS
             and not tok.startswith(("'", '"'))
@@ -1263,6 +1416,12 @@ def _normalize_segment(
         if (classified == "<glob>" or upgraded_glob) and verb in _DESTRUCTIVE_VERBS:
             state.warn("glob_in_destructive_position")
 
+        if upgraded_glob:
+            glob_placeholder_idx.add(len(normalized))
+            if glob_src.startswith(("/", "~", "$HOME", "${HOME}")):
+                abs_glob_idx.add(len(normalized))  # rooted like development resolved it
+        elif classified in _SENSITIVE_PLACEHOLDERS and spaced_path:
+            spaced_quoted_idx.add(len(normalized))  # a quoted path with spaces is no plain path
         normalized.append(classified)
         i += 1
 
@@ -1279,7 +1438,26 @@ def _normalize_segment(
         }
     )
     if verb in READ_ONLY_FILE_VERBS:
-        normalized = ["<file_arg>" if t in path_placeholders_b2 else t for t in normalized]
+        # A glob upgraded to a sensitive placeholder (`cat /etc/*`) keeps it: it names many
+        # files, not the single path a plain read of `/etc/passwd` names.
+        # Policy (#267): a content read of an /etc file keeps <etc_path>, so no read-only
+        # rule (which accepts <file_arg>) matches it and it needs approval. find/file only
+        # inspect metadata and keep the collapse.
+        keep_etc = verb not in _METADATA_ONLY_READ_VERBS
+        # A quoted sensitive path with spaces was an opaque <arg> (needs approval) before, so it
+        # is never collapsed either. find/file keep development's collapse of /etc globs only.
+        normalized = [
+            "<file_arg>"
+            if t in path_placeholders_b2
+            and idx not in spaced_quoted_idx
+            and (
+                idx not in glob_placeholder_idx
+                or (not keep_etc and t == "<etc_path>" and idx in abs_glob_idx)
+            )
+            and not (keep_etc and t == "<etc_path>")
+            else t
+            for idx, t in enumerate(normalized)
+        ]
 
     # B3: redirect-destination collapse.
     # Any path placeholder immediately following a `>` or `>>` operator becomes
@@ -1722,7 +1900,13 @@ def _normalize_internal(
     for seg_tokens, op in raw_segments:
         tmpl, verb, is_bg = _normalize_segment(seg_tokens, cwd, env, safe_domains, state, depth)
         # A: collapse safe pipe-filter segments to <safe_pipe>
-        if prev_op == "|" and verb in SAFE_PIPE_FILTERS:
+        # (never a segment that names a credential/system path or glob: its placeholder
+        # must stay visible, or the pipeline would be approved on `<safe_pipe>` alone)
+        if (
+            prev_op == "|"
+            and verb in SAFE_PIPE_FILTERS
+            and not any(p in tmpl for p in _SENSITIVE_PLACEHOLDERS)
+        ):
             tmpl = "<safe_pipe>"
         seg = Segment(
             template=tmpl,
