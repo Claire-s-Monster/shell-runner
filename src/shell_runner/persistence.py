@@ -1991,19 +1991,20 @@ class Persistence:
             raise RuntimeError("INSERT did not produce a rowid")
         return row_id
 
-    def active_script_approvals(self, template: str) -> list[dict]:
+    def active_script_approvals(self, template: str, *, limit: int | None = None) -> list[dict]:
         """Non-revoked script approvals of `template` (id, pin_sha256, script_paths, created_at),
         newest first; a rule matches only when its script_paths map equals the current pin's.
 
         The cheap first step of the execution-time lookup (issue #153): the command is
         only hashed when this returns rows. A row whose source prompt is no longer
         approve_script per prompt_decisions is excluded (issue #155, old-instance deny).
+        `limit` (the read-only /classify preview, issue #247) returns at most that many rows.
         """
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT id, pin_sha256, script_paths, created_at FROM script_approvals "  # noqa: S608
-                f"WHERE template = ? AND {_SCRIPT_ACTIVE_SQL} ORDER BY id DESC",
-                (template,),
+                f"WHERE template = ? AND {_SCRIPT_ACTIVE_SQL} ORDER BY id DESC LIMIT ?",
+                (template, -1 if limit is None else limit),
             ).fetchall()
         return [dict(r) for r in rows]
 

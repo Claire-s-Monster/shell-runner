@@ -73,6 +73,7 @@ and a stdin script (`bash < FILE`) or a directly executed file, which pin the fi
 from __future__ import annotations
 
 import ast
+import contextlib
 import errno
 import hashlib
 import itertools
@@ -85,8 +86,10 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 import tomllib
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 
 from . import script_store
@@ -1048,10 +1051,40 @@ def _note_scan(real: str, digest: str) -> None:
         log[real] = _SCAN_CHANGED
 
 
+class PreviewBoundError(Exception):
+    """The read-only /classify preview ran out of its time or byte budget (issue #247)."""
+
+
+_PREVIEW = threading.local()
+
+
+@contextlib.contextmanager
+def preview_bound(deadline_s: float, max_bytes: int) -> Iterator[None]:
+    """Bound every file read of this thread's analysis/hashing to `max_bytes` and `deadline_s`.
+
+    Past either, the read raises PreviewBoundError, so a preview running in a shared pool
+    worker ends on its own deadline instead of occupying the worker (issue #247, M3)."""
+    _PREVIEW.state = [time.monotonic() + deadline_s, max_bytes]
+    try:
+        yield
+    finally:
+        _PREVIEW.state = None
+
+
+def _preview_charge(nbytes: int = 0) -> None:
+    state: list[float] | None = getattr(_PREVIEW, "state", None)
+    if state is None:
+        return
+    state[1] -= nbytes
+    if time.monotonic() > state[0] or state[1] < 0:
+        raise PreviewBoundError("preview budget exceeded")
+
+
 def _read_capped(path: str) -> bytes | None:
     """The whole file `path` (b"" when it is absent or not a regular file), None when it is
     over the scan cap or exists but cannot be read (permission, symlink loop, I/O error): a
     file is never scanned in part, and one that cannot be inspected is never treated as empty."""
+    _preview_charge()
     try:
         real = os.path.realpath(os.path.abspath(path))
         fd, _ = _open_regular(path)
@@ -1069,6 +1102,7 @@ def _read_capped(path: str) -> bytes | None:
         return None
     if len(data) > _ENV_FILE_MAX:
         return None
+    _preview_charge(len(data))
     _note_scan(real, hashlib.sha256(data).hexdigest())
     return data
 
@@ -3713,9 +3747,16 @@ def _installed_module_files(interp: str, name: str) -> tuple[list[str] | None, s
     return list(dict.fromkeys(os.path.realpath(f) for f in files)), ""
 
 
+class ModuleProbeSkippedError(Exception):
+    """Raised instead of running the `python -m` module probe when probing is disallowed."""
+
+
 class _Analyzer:
-    def __init__(self, cwd: str, *, resolve_heads: bool = False) -> None:
+    def __init__(
+        self, cwd: str, *, resolve_heads: bool = False, probe_modules: bool = True
+    ) -> None:
         self.cwd = cwd
+        self.probe_modules = probe_modules
         # issue #153 (approve_script only): also pin the file a bare / trusted-dir head runs
         self.resolve_heads = resolve_heads
         self.plan = Plan()
@@ -4660,6 +4701,8 @@ class _Analyzer:
 
         Resolved by the interpreter that will run it; only the entry point is pinned.
         """
+        if not self.probe_modules:
+            raise ModuleProbeSkippedError(name)  # running the interpreter is never read-only
         interp = _interpreter_path(self.cur_head, self.cwd, bool(self.bases))
         if interp is None:
             self.unpin(f"python -m {name!r}: the interpreter that runs it cannot be located")
@@ -6025,13 +6068,17 @@ class _Analyzer:
         return [*args[:pos], *rest] if sub == "run" else args
 
 
-def analyze(command: str, cwd: str, *, resolve_heads: bool = False) -> Plan:
+def analyze(
+    command: str, cwd: str, *, resolve_heads: bool = False, probe_modules: bool = True
+) -> Plan:
     """Which script files `command` runs (and whether that can be pinned).
 
     resolve_heads (approve_script only, issue #153): also count the file a bare or
     trusted-bin-dir head resolves to in a user tool dir (see resolve_head).
+    probe_modules=False: never run the interpreter to locate a `python -m` module; raise
+    ModuleProbeSkippedError instead (the read-only classify preview, issue #247).
     """
-    analyzer = _Analyzer(cwd, resolve_heads=resolve_heads)
+    analyzer = _Analyzer(cwd, resolve_heads=resolve_heads, probe_modules=probe_modules)
     outer: dict[str, str] | None = getattr(_SCANNED, "log", None)
     scanned: dict[str, str] = {}
     _SCANNED.log = scanned
@@ -6195,6 +6242,7 @@ def _file_sha256(
     `stats` (when given) receives the file's _stat_key, taken from the SAME open descriptor
     the digest was read from; a file that changed while it was being read is UNREADABLE.
     """
+    _preview_charge()
     try:
         fd, opened = _open_regular(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -6204,6 +6252,7 @@ def _file_sha256(
     except (OSError, ValueError):  # ValueError: embedded NUL
         return UNREADABLE
     try:
+        _preview_charge(opened.st_size)  # before any byte is read (read-only preview bound)
         active_budget = budget
         limit = MAX_SCRIPT_BYTES
         if opened.st_size > MAX_SCRIPT_BYTES and large_elf_budget is not None:
@@ -6223,6 +6272,7 @@ def _file_sha256(
             total += len(chunk)
             if total > limit:
                 return UNREADABLE
+            _preview_charge()  # deadline only: the size was charged up front
             digest.update(chunk)
         after = os.fstat(fd)
         if _stat_key(after) != _stat_key(opened):
@@ -6334,7 +6384,9 @@ def manifest_pins(command: str, cwd: str) -> dict[str, str] | None | str:
     return hashed[0] or None
 
 
-def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> ScriptPin | None:
+def compute_pin(
+    command: str, cwd: str, *, resolve_heads: bool = False, probe_modules: bool = True
+) -> ScriptPin | None:
     """Pin the script(s) `command` runs; None if it runs none.
 
     An unpinnable command gets the UNPINNABLE sentinel (it never matches). One script
@@ -6342,7 +6394,7 @@ def compute_pin(command: str, cwd: str, *, resolve_heads: bool = False) -> Scrip
     sorted (realpath, sha256) pairs, so a missing path that is created later changes it.
     resolve_heads: see analyze (approve_script pins only).
     """
-    plan = analyze(command, cwd, resolve_heads=resolve_heads)
+    plan = analyze(command, cwd, resolve_heads=resolve_heads, probe_modules=probe_modules)
     if plan.unpinnable or not plan.refs:
         if plan.unpinnable:
             return ScriptPin(UNPINNABLE, {}, ok=False, reason=safe_unpin_reason(plan.reasons))
@@ -6478,10 +6530,11 @@ def pin_matches(command: str, cwd: str, expected_sha256: str) -> bool:
     return pin is not None and not pin.unpinnable and pin.ok and pin.sha256 == expected_sha256
 
 
-def approval_pin(command: str, cwd: str) -> ScriptPin | None:
+def approval_pin(command: str, cwd: str, *, probe_modules: bool = True) -> ScriptPin | None:
     """The pin an approve_script rule is keyed on (issue #153): compute_pin plus the file a
-    bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin."""
-    return compute_pin(command, cwd, resolve_heads=True)
+    bare or trusted-bin-dir head resolves to in a user tool dir. None: nothing to pin.
+    probe_modules=False: see analyze (raises ModuleProbeSkippedError rather than run anything)."""
+    return compute_pin(command, cwd, resolve_heads=True, probe_modules=probe_modules)
 
 
 UNPIN_REASON_MAX = 200

@@ -935,7 +935,14 @@ its key match:
   "not approved: content changed since approval #N (a.sh)" when a pinned path has other
   content, or "not approved: different script path (approved #N covers a.sh)" when only the
   paths differ (the generic "script changed since approval" text remains when the
-  difference cannot be computed). The banner note reads "script changed since #N: a.sh" or
+  difference cannot be computed; it is only said when the template has rules).
+  `shell_classify` previews this read-only (`script_approval`: `would_auto_run`,
+  `script_changed` or `unknown`, plus `script_approval_id`). The preview is advisory:
+  `would_auto_run` means a rule matches the current script, not that `/execute` will run it
+  (an unspent one-shot grant for the same call is consumed first and needs its `wait_secret`;
+  `detach`, a later cap or ban, or a pre-spawn re-check can still refuse). A denied, banned or
+  bad-cwd command is never previewed. It reads at most 16 rules, 8 MiB and 2 s of work; past
+  that it reports `unknown`. The banner note reads "script changed since #N: a.sh" or
   "different script than #N: b.sh". Approving the new content adds a second rule.
 - **What is bound, and what is not.** Bound: the script path(s) (realpath) + their
   content (sha256) + the argument template. **Not bound:** values the template collapses

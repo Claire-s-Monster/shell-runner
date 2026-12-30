@@ -767,6 +767,59 @@ async def _apply_script_approval(
         return dataclasses.replace(cls, decision_path=(*cls.decision_path, RULE_REVOKED))
 
 
+# Bounds of the read-only /classify script preview (issue #247): it runs in the shared classify
+# pool, so it reads little, stops on its own well before the pool timeout, and gives up
+# ("unknown") rather than work on.
+PREVIEW_MAX_ROWS = 16
+PREVIEW_MAX_BYTES = 8 << 20
+PREVIEW_DEADLINE_S = 2.0
+
+
+def _script_approval_preview(
+    cls: ClassificationResult, command: str, cwd: str
+) -> tuple[ClassificationResult, str | None, int | None]:
+    """Read-only /classify preview of _apply_script_approval (issue #247). Blocking.
+
+    ADVISORY: "would_auto_run" means a script rule for the template matches the current pin
+    (the rule is still active when read back). /execute can still refuse or prompt for
+    reasons outside the preview: an unspent one-shot grant for the same call is consumed
+    first (and needs its wait_secret), detach=true, a cap or ban that changes before the
+    call, or a pre-spawn re-check failing. Nothing is executed to find out.
+
+    Same refusal gates and the same rule match as /execute, but the pin is computed without
+    the `python -m` module probe (that state reports "unknown"), within PREVIEW_MAX_ROWS rules,
+    PREVIEW_MAX_BYTES bytes read and PREVIEW_DEADLINE_S seconds; past a bound the state is
+    "unknown" (fail closed, no promotion). Returns (cls, state, rule id); cls is promoted to
+    AUTO_CAPPED only on a match. Commands that do not prompt, or have no rule rows, are
+    untouched (nothing is hashed without rows). The caller applies it only to commands that
+    no deny, ban or cwd refusal covers.
+    """
+    if cls.tier not in (Tier.APPROVE_ONCE, Tier.ALWAYS_APPROVE):
+        return cls, None, None
+    if _script_approval_refusal(cls) is not None or script_pin.env_altering_reason(command):
+        return cls, None, None
+    if PERMISSIVENESS[Tier.AUTO_CAPPED] > _cap_permissiveness(cls.agent_cap):
+        return cls, None, None
+    rows = db.active_script_approvals(cls.template, limit=PREVIEW_MAX_ROWS + 1)
+    if not rows:
+        return cls, None, None
+    if len(rows) > PREVIEW_MAX_ROWS:
+        return cls, "unknown", None
+    try:
+        with script_pin.preview_bound(PREVIEW_DEADLINE_S, PREVIEW_MAX_BYTES):
+            pin = script_pin.approval_pin(command, cwd, probe_modules=False)
+    except (script_pin.ModuleProbeSkippedError, script_pin.PreviewBoundError):
+        return cls, "unknown", int(rows[0]["id"])
+    if pin is not None and script_pin.approval_pin_usable(pin):
+        for row in rows:
+            if row["pin_sha256"] == pin.sha256 and _stored_paths(row["script_paths"]) == pin.paths:
+                if not db.rule_still_active("script", int(row["id"])):
+                    return cls, "unknown", None  # revoked since the rows were read
+                promoted = dataclasses.replace(cls, tier=Tier.AUTO_CAPPED)
+                return promoted, "would_auto_run", int(row["id"])
+    return cls, "script_changed", int(rows[0]["id"])
+
+
 def _unpinnable_once(prompt: dict) -> bool:
     """Whether a consumed approval is an approve_once of a prompt stored as unpinnable
     (issue #177): the approver allowed one run knowing its content is not bound."""
@@ -2811,14 +2864,8 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
         Tier.APPROVE_ONCE: "would_prompt",
         Tier.ALWAYS_APPROVE: "would_prompt",
     }
-    decision_preview = cast(
-        Literal["would_execute", "would_deny", "would_prompt", "unknown"],
-        _preview_map.get(cls.tier, "unknown"),
-    )
     # issue #181: /execute refuses a banned command for every tier but T0, so preview the same.
     banned = not _is_t0(cls) and await asyncio.to_thread(db.get_deny_ban, req.command) is not None
-    if banned:
-        decision_preview = "would_deny"
     # issue #121: /execute refuses an unusable cwd, so preview the same refusal. A T0 or
     # banned denial is returned first by /execute, so it takes precedence and no cwd_error
     # is reported. The lookup runs in the bounded pool: a stalled mount times out (503,
@@ -2826,8 +2873,28 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
     cwd_error = None
     if not (_is_t0(cls) or banned):
         cwd_error = await offload.run_bounded(validate_cwd, req.cwd)
-    if cwd_error is not None:
-        decision_preview = "would_deny"
+    # Issue #247 (M1): deny, ban and cwd refusals always win. The script preview runs only
+    # after every refusal was ruled out, so it can neither read scripts for a refused
+    # request nor promote one. A preview that times out or is shed fails closed: "unknown",
+    # no promotion, and the request is still answered.
+    script_state: str | None = None
+    script_id: int | None = None
+    if (
+        cls.tier in (Tier.APPROVE_ONCE, Tier.ALWAYS_APPROVE)
+        and not banned
+        and cwd_error is None
+        and not _is_t0(cls)
+    ):
+        try:
+            cls, script_state, script_id = await offload.run_bounded(
+                _script_approval_preview, cls, req.command, req.cwd
+            )
+        except offload.OffloadTimeout:
+            script_state, script_id = "unknown", None
+    decision_preview = cast(
+        Literal["would_execute", "would_deny", "would_prompt", "unknown"],
+        "would_deny" if banned or cwd_error is not None else _preview_map.get(cls.tier, "unknown"),
+    )
     return ClassifyResponse(
         banned=banned,
         cwd_error=cwd_error,
@@ -2843,6 +2910,10 @@ async def classify_route(req: ClassifyRequest) -> ClassifyResponse:
             for s in cls.segments
         ],
         flag_notes=list(cls.flag_notes),
+        script_approval=cast(
+            Literal["would_auto_run", "script_changed", "unknown"] | None, script_state
+        ),
+        script_approval_id=script_id,
     )
 
 
