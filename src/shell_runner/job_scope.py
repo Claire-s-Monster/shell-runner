@@ -177,8 +177,8 @@ def _detect() -> _State:
     launcher = _resolve_trusted("systemd-run")
     if launcher is None:
         logger.warning(
-            "job scope unavailable (no trusted systemd-run in %s); jobs run in the server cgroup",
-            ", ".join(_TRUSTED_DIRS),
+            "job scope unavailable (no systemd-run in the system binary dirs); "
+            "jobs run in the server cgroup"
         )
         return _State("fallback")
     if not _probe(launcher):
