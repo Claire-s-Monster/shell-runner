@@ -500,6 +500,8 @@ def test_codex_review_cd_into_credential_dir_under_cwd(cr_env):
     n = normalize(_CR_BASE + f" --cd {work}/.ssh", work)
     assert n.template.endswith("--cd <cred_path>")
     assert "<cwd_path>" not in n.placeholders
+    r = classify(_CR_BASE + f" --cd {work}/.ssh", work, "focused-code-modifier")
+    assert r.command_tier == Tier.APPROVE_ONCE
     ok = normalize(_CR_BASE + f" --cd {work}", work)
     assert ok.template.endswith("--cd <cwd_path>")
 

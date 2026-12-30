@@ -97,22 +97,68 @@ def test_plain_etc_env_value_matches_the_direct_form(value: str) -> None:
     ],
 )
 def test_etc_content_read_requires_approval(cmd: str) -> None:
-    assert _tier(cmd) in (Tier.APPROVE_ONCE, Tier.ALWAYS_APPROVE)
+    assert _tier(cmd) == Tier.APPROVE_ONCE
 
 
 @pytest.mark.parametrize("value", ["/etc/passwd", '"/etc/passwd"', "'/etc/passwd'"])
 @pytest.mark.parametrize("cmd", ["cat $FOO", "head $FOO", "less ${FOO}"])
 def test_etc_content_read_through_env_requires_approval(cmd: str, value: str) -> None:
-    assert _tier(cmd, _env(FOO=value)) in (Tier.APPROVE_ONCE, Tier.ALWAYS_APPROVE)
+    assert _tier(cmd, _env(FOO=value)) == Tier.APPROVE_ONCE
 
 
 @pytest.mark.parametrize(
-    "cmd", ["ls /etc", "stat /etc/hosts", "find /etc -name x", "file /etc/hosts"]
+    ("cmd", "expected"),
+    [
+        ("ls /etc", Tier.APPROVE_ONCE),
+        ("stat /etc/hosts", Tier.APPROVE_ONCE),
+        ("find /etc", Tier.AUTO_LOG),
+        ("file /etc/hosts", Tier.AUTO_LOG),
+        # globs too: find/file keep development's tier (the policy covers content readers)
+        ("find /etc/*", Tier.AUTO_LOG),
+        ("file /etc/*", Tier.AUTO_LOG),
+        # development did not resolve a relative root: it stayed <glob> (T3 for file)
+        ("file ../../../etc/*", Tier.APPROVE_ONCE),
+        ("file /proc/*", Tier.APPROVE_ONCE),
+        ("find '/etc/x a b'", Tier.APPROVE_ONCE),
+        ("cat '/proc/x a b'", Tier.APPROVE_ONCE),
+    ],
 )
-def test_etc_metadata_commands_keep_their_tier(cmd: str) -> None:
-    # never lowered below development; find/file keep the <file_arg> collapse
-    assert normalize(cmd, CWD, env=_env()).template.split()[0] in ("ls", "stat", "find", "file")
-    assert _tier(cmd) in (Tier.AUTO_LOG, Tier.AUTO_CAPPED, Tier.APPROVE_ONCE)
+def test_etc_metadata_commands_keep_their_tier(cmd: str, expected: Tier) -> None:
+    assert _tier(cmd) == expected
+
+
+# --- #268: the /etc policy holds for any cwd and for quoted paths with spaces --------------
+
+
+@pytest.mark.parametrize("cmd", ["cat passwd", "cat ./passwd", "cat /etc/passwd", "head hosts"])
+@pytest.mark.parametrize("cwd", ["/etc", "/etc/ssl"])
+def test_etc_content_read_from_an_etc_cwd_requires_approval(cmd: str, cwd: str) -> None:
+    assert _tier(cmd, cwd=cwd) == Tier.APPROVE_ONCE
+
+
+def test_bare_ls_in_an_etc_cwd_is_unchanged() -> None:
+    assert normalize("ls", "/etc", env=_env()).template == "ls"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "echo ok | cat '/etc/example config'",
+        "cat '/etc/example config'",
+        'cat "/etc/example config"',
+    ],
+)
+def test_quoted_etc_path_with_spaces_requires_approval(cmd: str) -> None:
+    assert "<etc_path>" in normalize(cmd, CWD, env=_env()).template
+    assert _tier(cmd) == Tier.APPROVE_ONCE
+
+
+def test_quoted_etc_path_with_trailing_word_is_an_etc_path() -> None:
+    assert "<etc_path>" in normalize("grep x '/etc/passwd x'", CWD, env=_env()).template
+
+
+def test_quoted_home_path_with_spaces_stays_an_argument() -> None:
+    assert normalize("echo '$HOME/a b'", CWD, env=_env()).template == "echo <arg>"
 
 
 def test_ordinary_file_read_is_still_t1() -> None:
@@ -363,3 +409,76 @@ def test_escaped_bracket_before_sensitive_root_is_still_found() -> None:
     env = _env(FOO="/etc/\\[a/*")
     assert normalize("ls $FOO", CWD, env=env).template == "ls <etc_path>"
     assert _tier("ls $FOO", env) not in AUTO
+
+
+# --- #268: no input may end up with a LOWER tier than on development -----------------------
+
+
+@pytest.mark.parametrize("cmd", ["grep $FOO ./notes.txt", "stat -c $FOO ./notes.txt"])
+def test_quote_shaped_home_env_value_is_not_an_arg(cmd: str) -> None:
+    env = _env(FOO='"$HOME/notes.txt"')
+    assert "<var_path>" in normalize(cmd, CWD, env=env).template
+    assert _tier(cmd, env) == Tier.APPROVE_ONCE
+
+
+@pytest.mark.parametrize("value", ["/etc/\\[/../../usr/*", "~/.ssh/\\[/../../src/*"])
+def test_escaped_bracket_keeps_a_sensitive_prefix(value: str) -> None:
+    env = _env(FOO=value)
+    assert normalize("ls $FOO", CWD, env=env).template in ("ls <etc_path>", "ls <cred_path>")
+    assert _tier("ls $FOO", env) == Tier.APPROVE_ONCE
+
+
+def test_escaped_bracket_glob_keeps_chmod_at_t4() -> None:
+    assert _tier("chmod +x $FOO", _env(FOO="/etc/\\[/../../usr/*")) == Tier.ALWAYS_APPROVE
+
+
+def test_credential_root_wins_over_an_earlier_system_root() -> None:
+    cmd = "chmod +x /proc/*/../.ssh/*"
+    assert normalize(cmd, CWD, env=_env()).template == "chmod +x <cred_path>"
+    assert _tier(cmd) == Tier.ALWAYS_APPROVE
+
+
+def test_traversal_beyond_the_probe_cap_keeps_chmod_at_t4() -> None:
+    cmd = "chmod +x /usr/" + "*/" * 33 + "../" * 34 + "etc/*"
+    assert normalize(cmd, CWD, env=_env()).template == "chmod +x <etc_path>"
+    assert _tier(cmd) == Tier.ALWAYS_APPROVE
+
+
+def test_traversal_beyond_the_probe_cap_is_still_found_for_readers() -> None:
+    cmd = "cat /usr/" + "*/" * 40 + "../" * 41 + "etc/*"
+    assert normalize(cmd, CWD, env=_env()).template == "cat <etc_path>"
+    assert _tier(cmd) == Tier.APPROVE_ONCE
+
+
+def test_overlong_sensitive_prefix_keeps_chmod_at_t4() -> None:
+    cmd = "chmod +x /etc/" + "a/" * 2500 + "*"  # root longer than PATH_MAX, still under /etc
+    assert normalize(cmd, CWD, env=_env()).template == "chmod +x <etc_path>"
+    assert _tier(cmd) == Tier.ALWAYS_APPROVE
+
+
+def test_assignment_chain_truncation_keeps_the_deny_marker() -> None:
+    env = _env(FOO="k=" * 8 + "<subshell_exec_unsafe>")
+    assert "<subshell_exec_unsafe>" in normalize("echo $FOO", CWD, env=env).template
+    assert _tier("echo $FOO", env) == Tier.DENY
+
+
+def test_assignment_chain_truncation_keeps_a_sensitive_tail() -> None:
+    env = _env(FOO="k=" * 12 + "/etc/passwd")
+    assert "<etc_path>" in normalize("cat $FOO", CWD, env=env).template
+    assert _tier("cat $FOO", env) == Tier.APPROVE_ONCE
+
+
+@pytest.mark.parametrize("cmd", ["ls " + "a?" * 40, "ls " + "a?" * 40 + "b"])
+def test_many_separated_question_marks_in_a_filename_pattern_stay_t1(cmd: str) -> None:
+    n = normalize(cmd, CWD, env=_env())
+    assert n.template == "ls <glob>"
+    assert "embedded_substitution" not in n.parse_warnings
+    assert _tier(cmd) == Tier.AUTO_LOG
+
+
+def test_prefix_cap_counts_the_cwd_length() -> None:
+    long_cwd = "/home/fakeuser/" + "d/" * 24000
+    start = time.perf_counter()
+    n = normalize("ls *", long_cwd, env=_env())
+    assert time.perf_counter() - start < 1.0
+    assert "embedded_substitution" in n.parse_warnings  # opaque: floored, never cheaper

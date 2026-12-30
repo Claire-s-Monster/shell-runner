@@ -292,7 +292,6 @@ def test_quoted_path_placeholders() -> None:
         "sed 's/a/b/' f",
         "awk '/x/{print}' f",
         "grep '/x/' f",
-        "grep '/etc/passwd x'",
         "jq '.a/b'",
         "echo '/a b'",
         "cat '/etc/*.conf'",
