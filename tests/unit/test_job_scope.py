@@ -737,9 +737,19 @@ async def test_background_revocation_during_row_insert_never_releases_payload(
 ) -> None:
     scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
     released: list[bool] = []
-    abandoned: list[bool] = []
+    closed: list[bool] = []
+    real_abandon = job_scope.Launch.abandon
+
+    def abandon(self: job_scope.Launch) -> None:
+        write_fd = self._write_fd
+        real_abandon(self)
+        assert write_fd is not None
+        with pytest.raises(OSError):
+            os.fstat(write_fd)  # the gate's write end is really closed
+        closed.append(True)
+
     scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
-    scope_env.setattr(job_scope.Launch, "abandon", lambda self: abandoned.append(True))
+    scope_env.setattr(job_scope.Launch, "abandon", abandon)
     scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
     revoked = [False]
     persistence = MagicMock()
@@ -759,10 +769,96 @@ async def test_background_revocation_during_row_insert_never_releases_payload(
     finally:
         executor.discard_job_tracking(job_id)
     assert persistence.create_job.called
-    assert released == []
-    assert abandoned  # gate pipe closed unreleased: the gate exits 126
+    assert released == []  # the payload never ran
+    assert closed  # gate pipe closed unreleased: the gate exits 126
     status = persistence.update_job_status.call_args.kwargs["status"]
     assert status == "failed"  # the watcher closes the row (exit PIN_CHANGED_EXIT)
+
+
+async def test_background_revocation_during_pin_check_never_releases_payload(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
+    revoked = [False]
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+
+    def pin_guard() -> bool:
+        if persistence.create_job.called:  # the post-insert pin check: revoke while it runs
+            revoked[0] = True
+        return True
+
+    await executor.execute_background(
+        command="echo hi",
+        cwd=str(tmp_path),
+        telemetry_id="t",
+        agent_id="a",
+        persistence=persistence,
+        pin_guard=pin_guard,
+        epoch_guard=lambda: not revoked[0],
+    )
+    assert revoked[0]
+    assert released == []
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_background_ungated_revocation_after_spawn_is_not_a_refusal(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path, fallback: bool
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    if fallback:
+        scope_env.setattr(job_scope, "_launcher_version", lambda launcher: None)
+    else:
+        scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
+    revoked = [False]
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    persistence.create_job.side_effect = lambda **kw: revoked.__setitem__(0, True)
+    job_id = await executor.execute_background(
+        command="echo hi",
+        cwd=str(tmp_path),
+        telemetry_id="t",
+        agent_id="a",
+        persistence=persistence,
+        epoch_guard=lambda: not revoked[0],
+        track_completion=True,
+    )
+    try:
+        await executor.wait_for_job(job_id, 10)
+    finally:
+        executor.discard_job_tracking(job_id)
+    assert job_scope.mode() != "on"
+    # the command already ran: it is recorded as it ended, not as a refusal
+    assert persistence.update_job_status.call_args.kwargs["status"] == "completed"
+
+
+def test_launcher_identity_change_rereads_the_version(scope_env: pytest.MonkeyPatch) -> None:
+    identity = [(1, 1, 1)]
+    version = [252]
+    reads: list[int] = []
+
+    def read_version(launcher: str) -> int:
+        reads.append(version[0])
+        return version[0]
+
+    scope_env.setattr(job_scope, "_launcher_identity", lambda launcher: identity[0])
+    scope_env.setattr(job_scope, "_launcher_version", read_version)
+    assert "--expand-environment=no" not in job_scope.wrap_argv(["echo"])
+    assert reads == [252]
+    job_scope.wrap_argv(["echo"])
+    assert reads == [252]  # same launcher: no re-read
+    identity[0], version[0] = (2, 2, 2), 258  # live systemd upgrade
+    assert "--expand-environment=no" in job_scope.wrap_argv(["echo"])
+    assert reads == [252, 258]
+    job_scope.wrap_argv(["echo"])
+    assert reads == [252, 258]
+    identity[0], version[0] = (3, 3, 3), None  # unreadable version: fail closed
+    assert job_scope.wrap_argv(["echo"]) == ["echo"]
+    assert job_scope.mode() == "fallback"
 
 
 def test_reconcile_process_jobs_marks_killed_and_stops_scope(

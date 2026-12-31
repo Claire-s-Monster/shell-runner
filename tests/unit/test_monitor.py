@@ -466,6 +466,18 @@ async def test_unit_suffix_normalisation(db: Persistence, monkeypatch) -> None:
     assert resp.unit_resolved == "my@inst.service"
 
 
+async def test_shutdown_skips_tasks_from_closed_loop() -> None:
+    old_loop = asyncio.new_event_loop()
+    stale = old_loop.create_task(asyncio.sleep(60))
+    old_loop.close()
+    monitor._tasks["stale"] = stale
+    try:
+        await monitor.shutdown()
+        assert monitor._tasks == {}
+    finally:
+        monitor._tasks.pop("stale", None)
+
+
 async def test_bad_regex_is_error(db: Persistence, tmp_path: Path) -> None:
     resp = await start(db, log_path=str(tmp_path / "logs" / "a.log"), patterns=["("], until="x")
     assert resp.status == "error"

@@ -77,6 +77,7 @@ class _State:
     systemctl: str | None = None
     server_unit: str | None = None
     no_expand: bool = False  # systemd-run takes --expand-environment=no (and needs it)
+    launcher_id: tuple[int, int, int] | None = None  # (ino, mtime_ns, size) of the launcher
 
 
 _lock = threading.Lock()
@@ -215,7 +216,42 @@ def _detect() -> _State:
     if unit is None:
         logger.warning("server unit not detected; job scopes are not bound to the server's life")
     no_expand = version >= EXPAND_ENVIRONMENT_MIN_VERSION
-    return _State("on", launcher, _resolve_trusted("systemctl"), unit, no_expand)
+    return _State(
+        "on", launcher, _resolve_trusted("systemctl"), unit, no_expand, _launcher_identity(launcher)
+    )
+
+
+def _launcher_identity(launcher: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(launcher)  # noqa: PTH116
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _refresh_version(state: _State) -> _State:
+    """Re-read the launcher version when the launcher file changed (a live systemd upgrade)."""
+    global _state
+    if state.mode != "on" or state.launcher is None:
+        return state
+    identity = _launcher_identity(state.launcher)
+    if identity == state.launcher_id:
+        return state
+    version = _launcher_version(state.launcher)
+    if version is None:
+        logger.warning("systemd-run changed, version unknown; jobs run in the server cgroup")
+        new = replace(state, mode="fallback", launcher_id=identity)
+    else:
+        new = replace(
+            state,
+            no_expand=version >= EXPAND_ENVIRONMENT_MIN_VERSION,
+            launcher_id=identity,
+        )
+    with _lock:
+        if _state is state:
+            _state = new
+            return new
+        return _state or new
 
 
 def _current() -> _State:
@@ -255,7 +291,7 @@ def wrap_argv(
     unit names the scope; gate_fd is an inherited pipe the in-scope gate waits on before it
     execs argv; drop_vars are unset by the gate (names the launcher or shell adds).
     """
-    state = _current()
+    state = _refresh_version(_current())
     if state.mode != "on" or state.launcher is None:
         return argv
     command = ["--"]

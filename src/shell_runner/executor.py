@@ -2218,9 +2218,14 @@ async def _execute_background(
             logger.exception("Error reaping killed process for job %s", job_id)
         raise
 
-    if not pin_changed:
-        # a revocation can land during the insert await above: re-check right before the gate opens
-        stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
+    if not pin_changed and launch.wrapped:  # ungated: already running, nothing left to refuse
+        # a revocation can land during the insert await above: re-check right before the gate
+        # opens; the (cheap) epoch guard runs last so nothing is awaited between it and release()
+        stop_message = (
+            PIN_CHANGED_MESSAGE
+            if await _pin_guard_changed(pin_guard)
+            else await _guard_stop_message_async(None, epoch_guard)
+        )
         if stop_message is not None:
             pin_changed = True  # the watcher records the terminal row (gate exits 126, no payload)
             if stop_message == PIN_CHANGED_MESSAGE:
