@@ -2219,6 +2219,13 @@ async def _execute_background(
         raise
 
     if not pin_changed:
+        # a revocation can land during the insert await above: re-check right before the gate opens
+        stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
+        if stop_message is not None:
+            pin_changed = True  # the watcher records the terminal row (gate exits 126, no payload)
+            if stop_message == PIN_CHANGED_MESSAGE:
+                end_markers.append(PIN_CHANGED_MARKER)
+    if not pin_changed:
         launch.release()  # recorded, scope registered, guards passed: now the payload may start
     else:
         launch.abandon()

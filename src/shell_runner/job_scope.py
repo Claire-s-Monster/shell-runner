@@ -46,6 +46,9 @@ PROBE_TIMEOUT_S = 5.0
 PROBE_MIN_INTERVAL_S = 60.0
 SCOPE_START_TIMEOUT_S = 5.0
 KILL_TIMEOUT_S = 5.0
+# systemd release that added systemd-run --expand-environment= (per the systemd-run manual);
+# from 258 on, expansion in the launched argv is on by default
+EXPAND_ENVIRONMENT_MIN_VERSION = 254
 
 _TRUSTED_DIRS = ("/usr/bin", "/bin")
 _SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
@@ -73,6 +76,7 @@ class _State:
     launcher: str | None = None
     systemctl: str | None = None
     server_unit: str | None = None
+    no_expand: bool = False  # systemd-run takes --expand-environment=no (and needs it)
 
 
 _lock = threading.Lock()
@@ -171,6 +175,23 @@ def _probe(launcher: str) -> bool:
     return done.returncode == 0
 
 
+def _launcher_version(launcher: str) -> int | None:
+    """Major systemd version reported by `systemd-run --version`, or None when unknown."""
+    try:
+        done = subprocess.run(  # noqa: S603
+            [launcher, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.match(r"systemd (\d+)", done.stdout) if done.returncode == 0 else None
+    return int(match.group(1)) if match else None
+
+
 def _detect() -> _State:
     if os.environ.get("SHELL_RUNNER_JOB_SCOPE", "1").strip() == "0":
         return _State("off")
@@ -184,10 +205,17 @@ def _detect() -> _State:
     if not _probe(launcher):
         logger.warning("job scope unavailable (probe scope failed); jobs run in the server cgroup")
         return _State("fallback")
+    version = _launcher_version(launcher)
+    if version is None:
+        # systemd >= 258 expands $VAR in the payload argv by default; without the version we
+        # cannot tell whether --expand-environment=no is needed or accepted: fail closed
+        logger.warning("systemd-run version unknown; jobs run in the server cgroup")
+        return _State("fallback")
     unit = server_unit()
     if unit is None:
         logger.warning("server unit not detected; job scopes are not bound to the server's life")
-    return _State("on", launcher, _resolve_trusted("systemctl"), unit)
+    no_expand = version >= EXPAND_ENVIRONMENT_MIN_VERSION
+    return _State("on", launcher, _resolve_trusted("systemctl"), unit, no_expand)
 
 
 def _current() -> _State:
@@ -231,6 +259,8 @@ def wrap_argv(
     if state.mode != "on" or state.launcher is None:
         return argv
     command = ["--"]
+    if state.no_expand:
+        command = ["--expand-environment=no", *command]
     if unit is not None:
         ident = unit.removeprefix(_UNIT_PREFIX).removesuffix(".scope")
         command = [f"--unit={unit}", f"--description=shell-runner job {ident}", *command]

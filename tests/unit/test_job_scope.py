@@ -35,6 +35,7 @@ def scope_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     paths = {"systemd-run": SD_RUN, "systemctl": SD_CTL}
     monkeypatch.setattr(job_scope, "_resolve_trusted", paths.get)
     monkeypatch.setattr(job_scope, "_probe", lambda launcher: True)
+    monkeypatch.setattr(job_scope, "_launcher_version", lambda launcher: 252)
     monkeypatch.setattr(job_scope, "server_unit", lambda: None)
     monkeypatch.setattr(job_scope, "scope_registered", lambda pid, unit: True)
     return monkeypatch
@@ -216,6 +217,42 @@ def test_wrap_argv_plain(scope_env: pytest.MonkeyPatch) -> None:
         *argv,
     ]
     assert argv == ["/bin/bash", "-c", "echo 'a b'"]
+
+
+@pytest.mark.parametrize(
+    ("version", "flag"), [(252, False), (253, False), (254, True), (258, True)]
+)
+def test_wrap_argv_disables_expansion_only_where_supported(
+    scope_env: pytest.MonkeyPatch, version: int, flag: bool
+) -> None:
+    scope_env.setattr(job_scope, "_launcher_version", lambda launcher: version)
+    wrapped = job_scope.wrap_argv(["echo", "$HOME"], unit="sr-run-1.scope")
+    assert ("--expand-environment=no" in wrapped) is flag
+    if flag:
+        assert wrapped.index("--expand-environment=no") < wrapped.index("--")
+
+
+def test_unknown_systemd_version_falls_back_unwrapped(scope_env: pytest.MonkeyPatch) -> None:
+    scope_env.setattr(job_scope, "_launcher_version", lambda launcher: None)
+    assert job_scope.mode() == "fallback"
+    assert job_scope.wrap_argv(["echo", "$HOME"]) == ["echo", "$HOME"]
+
+
+def test_launcher_version_parses_systemd_run_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = ["systemd 252 (252.31-1~deb12u1)\n+PAM"]
+    code = [0]
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv == [SD_RUN, "--version"]
+        assert kwargs["timeout"] == job_scope.PROBE_TIMEOUT_S
+        return subprocess.CompletedProcess(argv, code[0], stdout=out[0])
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert job_scope._launcher_version(SD_RUN) == 252
+    out[0] = "garbage"
+    assert job_scope._launcher_version(SD_RUN) is None
+    out[0], code[0] = "systemd 258 (258)", 1
+    assert job_scope._launcher_version(SD_RUN) is None
 
 
 def test_wrap_argv_unit_description_and_gate(scope_env: pytest.MonkeyPatch) -> None:
@@ -693,6 +730,39 @@ async def test_background_revoked_approval_never_releases_payload(
         epoch_guard=lambda: next(answers),
     )
     assert released == []
+
+
+async def test_background_revocation_during_row_insert_never_releases_payload(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    released: list[bool] = []
+    abandoned: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    scope_env.setattr(job_scope.Launch, "abandon", lambda self: abandoned.append(True))
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
+    revoked = [False]
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    persistence.create_job.side_effect = lambda **kw: revoked.__setitem__(0, True)
+    job_id = await executor.execute_background(
+        command="echo hi",
+        cwd=str(tmp_path),
+        telemetry_id="t",
+        agent_id="a",
+        persistence=persistence,
+        epoch_guard=lambda: not revoked[0],
+        track_completion=True,
+    )
+    try:
+        await executor.wait_for_job(job_id, 10)
+    finally:
+        executor.discard_job_tracking(job_id)
+    assert persistence.create_job.called
+    assert released == []
+    assert abandoned  # gate pipe closed unreleased: the gate exits 126
+    status = persistence.update_job_status.call_args.kwargs["status"]
+    assert status == "failed"  # the watcher closes the row (exit PIN_CHANGED_EXIT)
 
 
 def test_reconcile_process_jobs_marks_killed_and_stops_scope(
