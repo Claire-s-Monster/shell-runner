@@ -1307,23 +1307,26 @@ async def kill_job_process(pid: int, sig: int) -> bool:
     (or the SIGKILL escalation) is denied. The first signal is sent before any
     await, so the caller can read the job row and signal with no await between.
     """
+    unit = _scope_units.get(pid)  # captured now: the watcher may pop it during the awaits below
     pgid = _child_pgid(pid)
     if pgid is None:
         os.kill(pid, sig)
         return False
     if sig not in _TERMINATING_SIGNALS:
-        os.killpg(pgid, sig)
-        if sig == signal.SIGKILL:
-            await _kill_scope_of(pid)
+        try:
+            os.killpg(pgid, sig)
+        finally:
+            if sig == signal.SIGKILL:
+                await _kill_scope_of(pid, unit)
         return False
     try:
         return await _terminate_pgid_async(pgid, sig)
     finally:
-        await _kill_scope_of(pid)
+        await _kill_scope_of(pid, unit)
 
 
-async def _kill_scope_of(pid: int) -> None:
-    unit = _scope_units.get(pid)
+async def _kill_scope_of(pid: int, unit: str | None = None) -> None:
+    unit = unit if unit is not None else _scope_units.get(pid)
     if unit is not None:
         await asyncio.to_thread(job_scope.kill_scope, unit)
 

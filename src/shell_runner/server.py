@@ -1097,6 +1097,7 @@ async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         orphaned = await asyncio.to_thread(monitor.reconcile_orphans, db)
         if orphaned:
             logger.info("Marked %d orphaned monitor job(s) killed (server_restarted)", orphaned)
+        await asyncio.to_thread(job_scope.mode)  # run the blocking scope probe off the event loop
         stale = await asyncio.to_thread(executor.reconcile_process_jobs, db)
         if stale:
             logger.info("Marked %d orphaned background job(s) killed (server_restarted)", stale)
