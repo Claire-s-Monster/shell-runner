@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import logging
@@ -1107,6 +1108,274 @@ def test_barrier_failure_fails_closed(scope_env: pytest.MonkeyPatch) -> None:
     finally:
         launch.abandon()
     assert released == []
+
+
+# ---- final-check split, ungated starts, cancellation, kill hardening (PR #271 round 5) -------
+
+
+class _HeldFlag:
+    """A revocation barrier that only tracks whether it is held."""
+
+    def __init__(self) -> None:
+        self.held = False
+
+    @contextlib.contextmanager
+    def __call__(self) -> Iterator[None]:
+        self.held = True
+        try:
+            yield
+        finally:
+            self.held = False
+
+
+def test_guard_lookups_run_before_the_barrier_not_inside_it(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    flag = _HeldFlag()
+    seen: list[tuple[str, bool]] = []
+    guard = executor.RevocationGuard(
+        lambda: seen.append(("db", flag.held)) or True,
+        flag,
+        lambda: seen.append(("fs", flag.held)) or True,
+    )
+    scope_env.setattr(job_scope.Launch, "release", lambda self: seen.append(("release", flag.held)))
+    launch = job_scope.plan(["/usr/bin/true"], "pre", {})
+    try:
+        assert executor._release_guarded(launch, guard) is None
+    finally:
+        launch.abandon()
+    assert seen == [("fs", False), ("db", True), ("release", True)]
+
+
+def test_script_rule_environment_check_is_not_run_under_the_barrier(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    from shell_runner import server
+
+    flag = _HeldFlag()
+    held: list[bool] = []
+    stub = types.SimpleNamespace(
+        revocation_barrier=flag,
+        rule_still_active=lambda kind, rule_id: True,
+        rule_epoch=lambda: 1,
+    )
+    scope_env.setattr(server, "db", stub)
+    scope_env.setattr(server.script_pin, "env_altering_reason", lambda cmd: held.append(flag.held))
+    rule = types.SimpleNamespace(kind="script", rule_id=1, epoch=1)
+    guard = server._epoch_guard(types.SimpleNamespace(approval_rule=rule), "cmd")
+    scope_env.setattr(job_scope.Launch, "release", lambda self: None)
+    launch = job_scope.plan(["/usr/bin/true"], "srv", {})
+    try:
+        assert executor._release_guarded(launch, guard) is None
+    finally:
+        launch.abandon()
+    assert held == [False]  # the filesystem / NSS-dependent check ran, outside the barrier
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_a_guard_without_a_barrier_never_releases_a_gated_payload(
+    scope_env: pytest.MonkeyPatch, allowed: bool
+) -> None:
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    launch = job_scope.plan(["/usr/bin/true"], "plain", {})
+    try:
+        message = executor._release_guarded(launch, lambda: allowed)
+    finally:
+        launch.abandon()
+    assert message == (executor.GUARD_ERROR_MESSAGE if allowed else executor.RULE_REVOKED_MESSAGE)
+    assert released == []
+
+
+def test_inline_ungated_start_is_checked_under_the_barrier(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
+    flag = _HeldFlag()
+    started: list[bool] = []
+    scope_env.setattr(
+        subprocess, "Popen", lambda argv, **kw: started.append(flag.held) or _FakeProc(argv)
+    )
+    guard = executor.RevocationGuard(lambda: True, flag)
+    assert executor.execute(command="echo hi", cwd=str(tmp_path), epoch_guard=guard).exit_code == 0
+    assert started == [True]  # the spawn shares the barrier step with the final check
+
+
+def test_inline_ungated_start_is_refused_when_revoked_before_the_spawn(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
+    started: list[bool] = []
+    scope_env.setattr(subprocess, "Popen", lambda argv, **kw: started.append(True))
+    answers = iter([True, False])  # allowed at entry, revoked at the final check
+    guard = executor.RevocationGuard(lambda: next(answers), _HeldFlag())
+    result = executor.execute(command="touch /nope", cwd=str(tmp_path), epoch_guard=guard)
+    assert result.rule_revoked
+    assert started == []
+
+
+async def test_background_ungated_start_is_refused_when_revoked_before_the_spawn(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
+    seen: list[list[str]] = []
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory(seen))
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    answers = iter([True, False])
+    job_id = await executor.execute_background(
+        command="touch /nope",
+        cwd=str(tmp_path),
+        telemetry_id="t",
+        agent_id="a",
+        persistence=persistence,
+        epoch_guard=executor.RevocationGuard(lambda: next(answers), _HeldFlag()),
+        track_completion=True,
+    )
+    try:
+        await executor.wait_for_job(job_id, 10)
+    finally:
+        executor.discard_job_tracking(job_id)
+    assert seen == [executor._NOOP_ARGV]  # the command itself never started
+    assert persistence.update_job_status.call_args.kwargs["status"] == "failed"
+
+
+async def _cancel_while_blocked(persistence: MagicMock, tmp_path: Path) -> None:
+    """Start a background job, cancel it once a worker-thread step calling persistence.block()
+    is entered, and let that step finish afterwards."""
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def block(*args: Any, **kw: Any) -> None:
+        entered.set()
+        gate.wait(5)
+
+    persistence.block = block
+    task = asyncio.create_task(
+        executor.execute_background(
+            command="echo hi",
+            cwd=str(tmp_path),
+            telemetry_id="t",
+            agent_id="a",
+            persistence=persistence,
+        )
+    )
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_background_cancel_during_row_insert_abandons_and_closes_the_row(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    persistence.create_job.side_effect = lambda **kw: persistence.block()
+    await _cancel_while_blocked(persistence, tmp_path)
+    assert released == []
+    assert persistence.update_job_status.call_args.kwargs["status"] == "failed"
+    assert executor._scope_units == {}
+
+
+async def test_background_cancel_during_final_guard_abandons_and_never_releases(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    scope_env.setattr(executor, "_release_guarded", lambda launch, guard: persistence.block())
+    await _cancel_while_blocked(persistence, tmp_path)
+    assert released == []
+    assert persistence.update_job_status.call_args.kwargs["status"] == "failed"
+    assert executor._scope_units == {}
+
+
+async def test_shell_kill_of_a_reused_pid_signals_nothing(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    signalled: list[Any] = []
+    scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
+    scope_env.setattr(os, "kill", lambda *a: signalled.append(a))
+    with pytest.raises(ProcessLookupError):  # this process began long after that row time
+        await executor.kill_job_process(os.getpid(), 15, started_at="2000-01-01T00:00:00+00:00")
+    assert signalled == []
+    assert not executor.process_started_after(os.getpid(), datetime.now(UTC).isoformat())
+
+
+async def test_a_cancelled_kill_still_runs_the_queued_scope_cleanup(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    hold = threading.Event()
+    done = threading.Event()
+    scope_env.setattr(job_scope, "kill_scope", lambda unit: done.set())
+    busy = loop.run_in_executor(None, hold.wait)  # the only worker is taken: the kill queues
+    task = asyncio.create_task(executor._kill_scope_of("sr-run-x.scope"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    hold.set()
+    await busy
+    assert await asyncio.to_thread(done.wait, 5)
+    pool.shutdown()
+
+
+def test_an_unexpected_probe_failure_falls_back_instead_of_aborting(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    def boom() -> job_scope._State:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad cgroup path")
+
+    scope_env.setattr(job_scope, "_detect", boom)
+    assert job_scope.mode() == "fallback"
+
+
+@pytest.mark.parametrize(
+    ("sig", "ends"),
+    [("SIGSTOP", False), ("SIGCONT", False), ("SIGTERM", True), ("SIGKILL", True)],
+)
+async def test_shell_kill_records_killed_only_for_ending_signals(
+    scope_env: pytest.MonkeyPatch, sig: str, ends: bool
+) -> None:
+    import signal as signal_mod
+
+    from shell_runner import server
+    from shell_runner.models import ShellKillRequest
+
+    job = {"status": "running", "kind": "process", "pid": 4242, "started_at": None}
+    scope_env.setattr(server, "db", types.SimpleNamespace(get_job=lambda job_id: job))
+
+    async def fake_kill(pid: int, signum: int, started_at: str | None = None) -> bool:
+        return False
+
+    recorded: list[str] = []
+
+    async def fake_record(job_id: str, expected: str) -> None:
+        recorded.append(job_id)
+
+    scope_env.setattr(executor, "kill_job_process", fake_kill)
+    scope_env.setattr(server, "_record_killed", fake_record)
+    resp = await server.shell_kill_route(ShellKillRequest(job_id="j", sig=sig))
+    assert resp.killed is ends
+    assert recorded == (["j"] if ends else [])
+    assert executor.is_ending_signal(getattr(signal_mod, sig)) is ends
 
 
 def test_reconcile_process_jobs_marks_killed_and_stops_scope(

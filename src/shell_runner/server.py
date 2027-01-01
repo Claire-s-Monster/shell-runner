@@ -1759,12 +1759,19 @@ def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[
         return None
     seen = [rule.epoch]  # the newest epoch at which this rule was known to be active
 
+    def precheck() -> bool:
+        # the environment check (spawn PATH included) does filesystem and NSS lookups without a
+        # bound: it runs before the revocation barrier, never inside it (#270)
+        return not (
+            rule.kind == "script"
+            and command is not None
+            and script_pin.env_altering_reason(command) is not None
+        )
+
     def guard() -> bool:
         # issue #155: an older instance's deny of a script rule's source prompt leaves the
         # epoch alone, so a script rule is checked on every call.
         if rule.kind == "script":
-            if command is not None and script_pin.env_altering_reason(command) is not None:
-                return False
             return db.rule_still_active(rule.kind, rule.rule_id)
         current = db.rule_epoch()
         if current == seen[0]:
@@ -1777,7 +1784,7 @@ def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[
         return True
 
     # the final check before a gated payload starts runs under the db write lock (#270)
-    return executor.RevocationGuard(guard, db.revocation_barrier)
+    return executor.RevocationGuard(guard, db.revocation_barrier, precheck)
 
 
 async def _rematch_rule(req: ExecuteRequest, rule: ApprovalRuleMatch) -> ApprovalRuleMatch | None:
@@ -4569,7 +4576,9 @@ async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
     executor.mark_kill_requested(body.job_id)
     try:
         try:
-            escalated = await executor.kill_job_process(job["pid"], sig)
+            escalated = await executor.kill_job_process(
+                job["pid"], sig, started_at=job.get("started_at")
+            )
         except ProcessLookupError:
             await _record_killed(body.job_id, job["status"])
             return ShellKillResponse(killed=True, reason="process already gone, status updated")
@@ -4582,6 +4591,11 @@ async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
                 None, _record_killed_best_effort, body.job_id, job["status"]
             )
             raise
+        if not executor.is_ending_signal(sig):
+            # e.g. SIGSTOP/SIGCONT: the job is alive, its row stays running and killable
+            return ShellKillResponse(
+                killed=False, sig=body.sig, reason="signal delivered; job not terminated"
+            )
         await _record_killed(body.job_id, job["status"])
     finally:
         executor.clear_kill_requested(body.job_id)

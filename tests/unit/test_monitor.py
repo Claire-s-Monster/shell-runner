@@ -519,6 +519,45 @@ async def test_shutdown_keeps_entry_of_task_still_finalizing(
         monitor._tasks.pop("slow", None)
 
 
+async def test_shutdown_does_not_cancel_a_task_inside_finalize() -> None:
+    release = asyncio.Event()
+
+    async def finalizing() -> None:
+        await release.wait()  # writing its terminal state
+
+    task = asyncio.create_task(finalizing())
+    task.add_done_callback(lambda _t: monitor._tasks.pop("fin", None))
+    monitor._tasks["fin"] = task
+    monitor._finalizing.add(task)
+    try:
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(monitor.shutdown())
+        await asyncio.sleep(0.05)
+        assert not task.cancelled()
+        assert not task.done()
+        release.set()
+        await waiter
+        await task
+    finally:
+        monitor._finalizing.discard(task)
+        monitor._tasks.pop("fin", None)
+
+
+async def test_cancel_monitor_hands_a_foreign_loop_task_to_its_own_loop(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "CANCEL_WAIT_S", 30.0)
+    foreign_loop = asyncio.new_event_loop()
+    foreign = foreign_loop.create_future()  # stands in for a task of another loop
+    monitor._tasks["far"] = foreign  # type: ignore[assignment]
+    try:
+        assert await asyncio.wait_for(monitor.cancel_monitor("far", db), 5) is True
+        assert not foreign.cancelled()  # only its own loop may cancel it: queued, not run here
+    finally:
+        monitor._tasks.pop("far", None)
+        foreign_loop.close()
+
+
 async def test_bad_regex_is_error(db: Persistence, tmp_path: Path) -> None:
     resp = await start(db, log_path=str(tmp_path / "logs" / "a.log"), patterns=["("], until="x")
     assert resp.status == "error"

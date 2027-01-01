@@ -86,6 +86,8 @@ TerminalState = Literal["completed", "failed", "timed_out", "killed", "unit_miss
 
 # job_id -> running monitor task. Strong references (the loop only keeps weak ones).
 _tasks: dict[str, asyncio.Task[None]] = {}
+# tasks past the cancellable part of their run: shutdown lets them write their terminal state
+_finalizing: set[asyncio.Task[None]] = set()
 
 
 def _now_iso() -> str:
@@ -664,15 +666,21 @@ async def _supervise(
         with paths[1].open("a", encoding="utf-8") as diag:
             diag.write(traceback.format_exc())
         terminal = _Terminal("failed", f"monitor_error: {type(exc).__name__}")
-    await _finalize(
-        db,
-        job_id=job_id,
-        telemetry_id=telemetry_id,
-        mon=mon,
-        terminal=terminal,
-        paths=paths,
-        started=started,
-    )
+    me = asyncio.current_task()
+    if me is not None:
+        _finalizing.add(me)  # type: ignore[arg-type]  # a _supervise task is a Task[None]
+    try:
+        await _finalize(
+            db,
+            job_id=job_id,
+            telemetry_id=telemetry_id,
+            mon=mon,
+            terminal=terminal,
+            paths=paths,
+            started=started,
+        )
+    finally:
+        _finalizing.discard(me)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -764,8 +772,11 @@ async def cancel_monitor(job_id: str, db: Persistence) -> bool:
     task = _tasks.get(job_id)
     if task is None:
         return False
-    task.cancel()
-    await asyncio.wait({task}, timeout=CANCEL_WAIT_S)
+    if task.get_loop() is asyncio.get_running_loop():
+        task.cancel()
+        await asyncio.wait({task}, timeout=CANCEL_WAIT_S)
+    else:  # another loop owns the task: only it may touch it, and it cannot be awaited here
+        task.get_loop().call_soon_threadsafe(task.cancel)
     await asyncio.to_thread(
         db.update_job_status,
         job_id,
@@ -800,12 +811,15 @@ async def shutdown() -> None:
     loop = asyncio.get_running_loop()
     for job_id, task in list(_tasks.items()):
         if task.done() or task.get_loop().is_closed():
-            del _tasks[job_id]  # stale: its done-callback did not (closed loop: never will) run
+            # stale: its done-callback did not (closed loop: never will) run; a callback of a
+            # foreign loop may have popped it meanwhile
+            _tasks.pop(job_id, None)
     # live tasks of a foreign loop stay registered; same-loop ones still finalizing after the
     # wait keep their entry until their done-callback pops it
-    tasks = [t for t in _tasks.values() if t.get_loop() is loop]
+    tasks = [t for t in list(_tasks.values()) if t.get_loop() is loop]
     for task in tasks:
-        task.cancel()
+        if task not in _finalizing:  # already writing its terminal state: let it finish
+            task.cancel()
     if tasks:
         await asyncio.wait(tasks, timeout=CANCEL_WAIT_S)
 

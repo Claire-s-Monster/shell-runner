@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1078,7 +1078,14 @@ class Persistence:
                             "write block exited with an open transaction; rolling back (db=%s)",
                             self.db_path,
                         )
-                    conn.rollback()
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        # a connection that cannot roll back must not stay cached mid-transaction
+                        # (it would keep the write lock): closing it discards the transaction
+                        logger.exception("rollback failed; discarding the write connection")
+                        with suppress(sqlite3.Error):
+                            state.close()
 
     # --- shell_calls ---
 

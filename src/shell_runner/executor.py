@@ -31,7 +31,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import job_scope, script_store
 from .models import MAX_TIMEOUT_S
@@ -474,16 +474,61 @@ class RevocationGuard:
 
     barrier() (Persistence.revocation_barrier) holds the database write lock: while it is held
     no revocation, from this process or another one on the same database, can commit.
+
+    The check is split: `precheck` (filesystem / NSS lookups, unbounded) runs before the
+    barrier; `check` (the cheap database revocation check) is all that runs inside it.
     """
 
     def __init__(
-        self, check: Callable[[], bool], barrier: Callable[[], AbstractContextManager[object]]
+        self,
+        check: Callable[[], bool],
+        barrier: Callable[[], AbstractContextManager[object]],
+        precheck: Callable[[], bool] | None = None,
     ) -> None:
         self._check = check
+        self._precheck = precheck
         self.barrier = barrier
 
-    def __call__(self) -> bool:
+    def precheck(self) -> bool:
+        """The part of the guard that may touch the filesystem or NSS: never call it with the
+        barrier held."""
+        return self._precheck is None or self._precheck()
+
+    def locked_check(self) -> bool:
+        """The cheap database check, the only part that may run inside the barrier."""
         return self._check()
+
+    def __call__(self) -> bool:
+        return self.precheck() and self._check()
+
+
+def _final_check(
+    epoch_guard: RevocationGuard, action: Callable[[], None] | None = None
+) -> str | None:
+    """The guard's pre-check, then its database check and `action` under the barrier
+    (blocking: off the event loop). Returns the stop message (None: allowed, action ran).
+    Any failure fails closed, unless `action` already ran (the barrier only failed to end)."""
+    try:
+        if not epoch_guard.precheck():
+            return RULE_REVOKED_MESSAGE
+    except Exception:
+        logger.exception("rule epoch guard failed; stopping the run (fail closed)")
+        return GUARD_ERROR_MESSAGE
+    done = False
+    try:
+        with epoch_guard.barrier():
+            if not epoch_guard.locked_check():
+                return RULE_REVOKED_MESSAGE
+            if action is not None:
+                action()
+                done = True
+    except Exception:
+        if done:  # the payload was handed over; only ending the barrier failed
+            logger.exception("revocation barrier failed after the release")
+            return None
+        logger.exception("revocation barrier failed; stopping the run (fail closed)")
+        return GUARD_ERROR_MESSAGE
+    return None
 
 
 def _release_guarded(
@@ -495,23 +540,18 @@ def _release_guarded(
     run is refused, the payload never starts) or commits after the payload was handed over.
     The frame minus its terminator is written before the barrier, so the db write lock is
     held only for the check and a 1-byte write. Returns the stop message (None: released).
+    A guard without a barrier cannot be serialized against revocations: a gated payload is
+    never released on its word (fail closed).
     """
-    barrier = (
-        epoch_guard.barrier if isinstance(epoch_guard, RevocationGuard) else contextlib.nullcontext
-    )
     launch.prewrite()  # a stalled gate times out here, outside the lock (abandoned: exits 126)
-    released = False
-    try:
-        with barrier():
-            message = _guard_stop_message(None, epoch_guard)
-            if message is None:
-                launch.release()
-                released = True
-    except Exception:
-        if released:  # the payload was handed over; only ending the barrier failed
-            logger.exception("revocation barrier failed after the release")
-            return None
-        logger.exception("revocation barrier failed; stopping the run (fail closed)")
+    if isinstance(epoch_guard, RevocationGuard):
+        return _final_check(epoch_guard, launch.release)
+    if epoch_guard is None:
+        launch.release()
+        return None
+    message = _guard_stop_message(None, epoch_guard)
+    if message is None:
+        logger.error("epoch guard has no revocation barrier; stopping the run (fail closed)")
         return GUARD_ERROR_MESSAGE
     return message
 
@@ -1294,8 +1334,37 @@ async def _terminate_pgid_async(pgid: int, first_sig: int) -> bool:
 _TERMINATING_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT})
 
 
-async def kill_job_process(pid: int, sig: int) -> bool:
+def is_ending_signal(sig: int) -> bool:
+    """True if delivering sig ends the job (SIGKILL, or a terminating signal that is escalated
+    to SIGKILL); SIGSTOP, SIGCONT and the like leave it alive."""
+    return sig == signal.SIGKILL or sig in _TERMINATING_SIGNALS
+
+
+def process_started_after(pid: int, started_at: str, slack_s: float = 2.0) -> bool:
+    """True if /proc/<pid> began after the job row was written (`started_at`, which follows
+    the spawn): the pid was reused by an unrelated process. False when it cannot be told."""
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text()
+        ticks = int(stat_text.rpartition(")")[2].split()[19])  # field 22: start time in ticks
+        boot = next(
+            int(line.split()[1])
+            for line in Path("/proc/stat").read_text().splitlines()
+            if line.startswith("btime ")
+        )
+        began = boot + ticks / os.sysconf("SC_CLK_TCK")
+        row_time = datetime.fromisoformat(started_at)
+        if row_time.tzinfo is None:
+            row_time = row_time.replace(tzinfo=UTC)
+        return began > row_time.timestamp() + slack_s
+    except (OSError, ValueError, IndexError, StopIteration):
+        return False
+
+
+async def kill_job_process(pid: int, sig: int, started_at: str | None = None) -> bool:
     """Deliver sig to the process group of background job pid (shell_kill).
+
+    `started_at` (the job row's start time) guards against a reused pid: a process that began
+    after it is not the job, so ProcessLookupError is raised before anything is signalled.
 
     Returns True if a terminating signal was ignored by some group member and
     the group had to be SIGKILLed after TERMINATE_GRACE_S. Non-terminating
@@ -1307,6 +1376,8 @@ async def kill_job_process(pid: int, sig: int) -> bool:
     (or the SIGKILL escalation) is denied. The first signal is sent before any
     await, so the caller can read the job row and signal with no await between.
     """
+    if started_at is not None and process_started_after(pid, started_at):
+        raise ProcessLookupError(pid)
     unit = _scope_units.get(pid)  # captured now: the watcher may pop it during the awaits below
     pgid = _child_pgid(pid)
     if pgid is None:
@@ -1317,18 +1388,19 @@ async def kill_job_process(pid: int, sig: int) -> bool:
             os.killpg(pgid, sig)
         finally:
             if sig == signal.SIGKILL:
-                await _kill_scope_of(pid, unit)
+                await _kill_scope_of(unit)
         return False
     try:
         return await _terminate_pgid_async(pgid, sig)
     finally:
-        await _kill_scope_of(pid, unit)
+        await _kill_scope_of(unit)
 
 
-async def _kill_scope_of(pid: int, unit: str | None = None) -> None:
-    unit = unit if unit is not None else _scope_units.get(pid)
+async def _kill_scope_of(unit: str | None) -> None:
+    """Kill the scope captured before the kill (never looked up again: the pid may have been
+    reused). Shielded: a cancellation must not drop a cleanup still waiting for a worker."""
     if unit is not None:
-        await asyncio.to_thread(job_scope.kill_scope, unit)
+        await asyncio.shield(asyncio.ensure_future(asyncio.to_thread(job_scope.kill_scope, unit)))
 
 
 # Job ids for which shell_kill has been requested and not yet finished. In-memory
@@ -1520,7 +1592,9 @@ def _execute(
     sealed = False
 
     try:
-        proc, launch = _popen_inline(spawn, str(resolved), env)
+        proc, launch = _popen_inline(spawn, str(resolved), env, epoch_guard)
+    except _PinChangedError as exc:  # refused under the barrier, right before the spawn
+        return _stopped(str(exc.args[0]))
     except Exception as exc:  # noqa: BLE001
         exit_code = -2
         raw_stdout = b""
@@ -1671,8 +1745,29 @@ def _drain_bounded(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
     return out or b"", err or b""
 
 
+def _popen_ungated(
+    spawn: _Spawn, cwd: str, env: dict[str, str], epoch_guard: Callable[[], bool] | None
+) -> subprocess.Popen[bytes]:
+    """Start a child that nothing gates: there is no later point to refuse it, so the final
+    revocation check and the spawn share one barrier step (_PinChangedError: refused)."""
+    if not isinstance(epoch_guard, RevocationGuard):
+        return _popen_argv(spawn.argv, spawn, cwd, env, ())
+    holder: list[subprocess.Popen[bytes]] = []
+    message = _final_check(
+        epoch_guard, lambda: holder.append(_popen_argv(spawn.argv, spawn, cwd, env, ()))
+    )
+    if message is not None:
+        if holder:  # spawned, then the barrier failed to end: the run must not stay alive
+            _terminate_group_sync(holder[0])
+        raise _PinChangedError(message)
+    return holder[0]
+
+
 def _popen_inline(
-    spawn: _Spawn, cwd: str, env: dict[str, str]
+    spawn: _Spawn,
+    cwd: str,
+    env: dict[str, str],
+    epoch_guard: Callable[[], bool] | None = None,
 ) -> tuple[subprocess.Popen[bytes], job_scope.Launch]:
     """Start the inline child in its own session; the parent's copy of the sealed fd is
     closed as soon as the child exists (or the spawn failed). A scope launch execs in place
@@ -1681,7 +1776,10 @@ def _popen_inline(
     try:
         launch = job_scope.plan(spawn.argv, uuid.uuid4().hex, env)
         try:
-            proc = _popen_argv(launch.argv, spawn, cwd, launch.env or env, launch.pass_fds)
+            if launch.wrapped:
+                proc = _popen_argv(launch.argv, spawn, cwd, launch.env or env, launch.pass_fds)
+            else:
+                proc = _popen_ungated(spawn, cwd, env, epoch_guard)
         except FileNotFoundError as exc:
             # Runtime fallback (#270): only a missing systemd-run binary is retried unwrapped.
             # No exec happened, so the command cannot run twice. Mode is never taken from the
@@ -1691,7 +1789,7 @@ def _popen_inline(
             launch.abandon()
             job_scope.mark_fallback("systemd-run vanished")
             launch = job_scope.Launch(spawn.argv)
-            proc = _popen_argv(launch.argv, spawn, cwd, env, ())
+            proc = _popen_ungated(spawn, cwd, env, epoch_guard)
         launch.spawned()
         return proc, launch
     except BaseException:
@@ -1988,6 +2086,46 @@ async def reconcile_units(db: Persistence, backend: UnitBackend | None = None) -
     return changed
 
 
+_NOOP_ARGV = ["/bin/bash", "-c", ":"]
+
+
+async def _discard_cancelled_job(
+    persistence: Persistence,
+    job_id: str,
+    launch: job_scope.Launch,
+    proc: asyncio.subprocess.Process,
+    step: asyncio.Future[Any] | None,
+) -> None:
+    """A launch cancelled between the spawn and its watcher is abandoned, never released:
+    wait out the worker-thread step (it may still be inserting the row or releasing), close
+    the gate, kill the group and close the row a finished insert left as running."""
+    if step is not None:
+        with contextlib.suppress(BaseException):
+            await asyncio.shield(step)
+    launch.abandon()
+    await asyncio.shield(_terminate_group_async(proc))
+    _scope_units.pop(proc.pid, None)
+    with contextlib.suppress(Exception):
+        await asyncio.shield(
+            asyncio.to_thread(
+                persistence.update_job_status,
+                job_id,
+                status="failed",
+                exit_code=PIN_CHANGED_EXIT,
+                finished_at=_now_iso(),
+                only_if_running=True,
+            )
+        )
+
+
+async def _final_check_async(epoch_guard: Callable[[], bool] | None) -> str | None:
+    """The last revocation check before a start nothing gates, under the barrier (worker
+    thread). Guards without a barrier were checked just before; None: allowed."""
+    if isinstance(epoch_guard, RevocationGuard):
+        return await asyncio.to_thread(_final_check, epoch_guard)
+    return None
+
+
 async def _pin_guard_changed(pin_guard: Callable[[], bool] | None) -> bool:
     """Run the (re-hashing) pin guard off the event loop; an error counts as changed."""
     if pin_guard is None:
@@ -2179,6 +2317,11 @@ async def _execute_background(
     try:
         if not pin_changed:  # the no-op stand-in for a refused job needs no scope
             launch = job_scope.plan(spawn.argv, job_id, env)
+            if not launch.wrapped:  # nothing gates this start: the last check is before it
+                refusal = await _final_check_async(epoch_guard)
+                if refusal is not None:
+                    stop_message, pin_changed = refusal, True
+                    launch = job_scope.Launch(_NOOP_ARGV)
         try:
             proc = await _spawn_background(
                 launch.argv,
@@ -2196,8 +2339,12 @@ async def _execute_background(
             launch.abandon()
             job_scope.mark_fallback("systemd-run vanished")
             launch = job_scope.Launch(spawn.argv)
+            refusal = await _final_check_async(epoch_guard)
+            if refusal is not None:
+                stop_message, pin_changed = refusal, True
+                launch = job_scope.Launch(_NOOP_ARGV)
             proc = await _spawn_background(
-                spawn.argv, spawn, resolved, env, stdout_file, stderr_file
+                launch.argv, spawn, resolved, env, stdout_file, stderr_file
             )
         launch.spawned()
     except BaseException:
@@ -2244,48 +2391,58 @@ async def _execute_background(
     if stop_message == PIN_CHANGED_MESSAGE:
         end_markers.append(PIN_CHANGED_MARKER)  # known now: the watcher may be closed unrun
 
+    step: asyncio.Future[Any] | None = None  # the worker-thread step a cancellation may orphan
     try:
-        await asyncio.to_thread(
-            persistence.create_job,
-            job_id=job_id,
-            telemetry_id=telemetry_id,
-            raw_cmd=command,
-            cwd=cwd,
-            agent_id=agent_id,
-            timeout_s=timeout_s,
-            stdout_path=str(stdout_path),
-            stderr_path=str(stderr_path),
-            pid=proc.pid,
-            kind="process",
+        step = asyncio.ensure_future(
+            asyncio.to_thread(
+                persistence.create_job,
+                job_id=job_id,
+                telemetry_id=telemetry_id,
+                raw_cmd=command,
+                cwd=cwd,
+                agent_id=agent_id,
+                timeout_s=timeout_s,
+                stdout_path=str(stdout_path),
+                stderr_path=str(stderr_path),
+                pid=proc.pid,
+                kind="process",
+            )
         )
-    except Exception:
-        logger.exception(
-            "Failed to persist job row for job %s; killing orphaned process (pid %d)",
-            job_id,
-            proc.pid,
-        )
-        launch.abandon()
-        await _terminate_group_async(proc)
-        _scope_units.pop(proc.pid, None)
         try:
-            await proc.wait()
+            await asyncio.shield(step)
         except Exception:
-            logger.exception("Error reaping killed process for job %s", job_id)
-        raise
+            logger.exception(
+                "Failed to persist job row for job %s; killing orphaned process (pid %d)",
+                job_id,
+                proc.pid,
+            )
+            launch.abandon()
+            await _terminate_group_async(proc)
+            _scope_units.pop(proc.pid, None)
+            try:
+                await proc.wait()
+            except Exception:
+                logger.exception("Error reaping killed process for job %s", job_id)
+            raise
 
-    if not pin_changed and launch.wrapped:  # ungated: already running, nothing left to refuse
-        # a revocation can land during the insert await above: re-check before the gate opens.
-        # The epoch check and the release share one worker-thread step under the revocation
-        # barrier, so no revocation can commit between them.
-        stop_message = (
-            PIN_CHANGED_MESSAGE
-            if await _pin_guard_changed(pin_guard)
-            else await asyncio.to_thread(_release_guarded, launch, epoch_guard)
-        )
-        if stop_message is not None:
-            pin_changed = True  # the watcher records the terminal row (gate exits 126, no payload)
-            if stop_message == PIN_CHANGED_MESSAGE:
-                end_markers.append(PIN_CHANGED_MARKER)
+        if not pin_changed and launch.wrapped:  # ungated: already running, nothing to refuse
+            # a revocation can land during the insert await above: re-check before the gate
+            # opens. The epoch check and the release share one worker-thread step under the
+            # revocation barrier, so no revocation can commit between them.
+            if await _pin_guard_changed(pin_guard):
+                stop_message = PIN_CHANGED_MESSAGE
+            else:
+                step = asyncio.ensure_future(
+                    asyncio.to_thread(_release_guarded, launch, epoch_guard)
+                )
+                stop_message = await asyncio.shield(step)
+            if stop_message is not None:
+                pin_changed = True  # the watcher records the terminal row (gate exits 126)
+                if stop_message == PIN_CHANGED_MESSAGE:
+                    end_markers.append(PIN_CHANGED_MARKER)
+    except asyncio.CancelledError:
+        await _discard_cancelled_job(persistence, job_id, launch, proc, step)
+        raise
     launch.abandon()  # released already, or refused: close whatever is left
     if track_completion:
         _job_completion[job_id] = asyncio.Event()

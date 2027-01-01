@@ -221,7 +221,12 @@ def _current() -> _State:
         with _lock:
             state = _state
             if state is None:
-                state = _detect()
+                try:
+                    state = _detect()
+                except Exception:
+                    # e.g. an undecodable /proc/self/cgroup: never abort startup over the probe
+                    logger.exception("job scope detection failed; jobs run in the server cgroup")
+                    state = _State("fallback")
                 _last_probe = time.monotonic()
                 _state = state
     return state
