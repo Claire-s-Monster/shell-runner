@@ -72,6 +72,36 @@ def fake_server_unit(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         _systemctl("stop", unit)
 
 
+def _run_launch(
+    launch: job_scope.Launch, cwd: Path, extra_fds: tuple[int, ...] = ()
+) -> tuple[int | None, str, str]:
+    proc = subprocess.Popen(  # noqa: S603
+        launch.argv,
+        env=launch.env,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        pass_fds=(*launch.pass_fds, *extra_fds),
+        start_new_session=True,
+    )
+    try:
+        launch.spawned()
+        assert launch.unit is not None
+        deadline = time.monotonic() + job_scope.SCOPE_START_TIMEOUT_S
+        while not job_scope.scope_registered(proc.pid, launch.unit):
+            assert time.monotonic() < deadline, "scope was not registered"
+            time.sleep(0.01)
+        launch.release()
+        out, err = proc.communicate(timeout=CALL_TIMEOUT_S)
+    finally:
+        launch.abandon()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=CALL_TIMEOUT_S)
+    return proc.returncode, out, err
+
+
 def test_job_lands_in_jobs_slice_keeps_stdout_and_fds(scope_on: None, tmp_path: Path) -> None:
     r, w = os.pipe()
     os.set_inheritable(w, True)
@@ -80,17 +110,8 @@ def test_job_lands_in_jobs_slice_keeps_stdout_and_fds(scope_on: None, tmp_path: 
             "import os,sys; sys.stdout.write(open('/proc/self/cgroup').read()); "
             f"os.write({w}, b'via-fd'); print('done')"
         )
-        argv = job_scope.wrap_argv([sys.executable, "-I", "-c", child])
-        proc = subprocess.run(  # noqa: S603
-            argv,
-            capture_output=True,
-            text=True,
-            cwd=tmp_path,
-            pass_fds=(w,),
-            start_new_session=True,
-            timeout=CALL_TIMEOUT_S,
-            check=False,
-        )
+        launch = job_scope.plan([sys.executable, "-I", "-c", child], uuid.uuid4().hex, {})
+        code, out, err = _run_launch(launch, tmp_path, (w,))
         os.close(w)
         w = -1
         via_fd = os.read(r, 100)
@@ -98,10 +119,19 @@ def test_job_lands_in_jobs_slice_keeps_stdout_and_fds(scope_on: None, tmp_path: 
         os.close(r)
         if w != -1:
             os.close(w)
-    assert proc.returncode == 0, proc.stderr
-    assert "/sr.slice/sr-jobs.slice/" in proc.stdout
-    assert "done" in proc.stdout
+    assert code == 0, err
+    assert "/sr.slice/sr-jobs.slice/" in out
+    assert "done" in out
     assert via_fd == b"via-fd"
+
+
+def test_payload_reaches_the_job_unexpanded(scope_on: None, tmp_path: Path) -> None:
+    tricky = "$HOME ${PATH} %n %u `id` $$"
+    launch = job_scope.plan(["/usr/bin/printf", "%s", tricky], uuid.uuid4().hex, {})
+    assert not any(c in a for a in launch.argv for c in "$%`")
+    code, out, err = _run_launch(launch, tmp_path)
+    assert code == 0, err
+    assert out == tricky
 
 
 def test_timeout_kills_setsid_descendant_and_call_returns(scope_on: None, tmp_path: Path) -> None:

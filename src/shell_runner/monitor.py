@@ -798,8 +798,12 @@ def reconcile_orphans(db: Persistence) -> int:
 async def shutdown() -> None:
     """Cancel every live monitor (server shutdown) so each writes its terminal event."""
     loop = asyncio.get_running_loop()
-    tasks = [t for t in _tasks.values() if not t.done() and t.get_loop() is loop]
-    _tasks.clear()  # also drops stale tasks left on closed/foreign loops
+    for job_id, task in list(_tasks.items()):
+        if task.done() or task.get_loop().is_closed():
+            del _tasks[job_id]  # stale: its done-callback did not (closed loop: never will) run
+    # live tasks of a foreign loop stay registered; same-loop ones still finalizing after the
+    # wait keep their entry until their done-callback pops it
+    tasks = [t for t in _tasks.values() if t.get_loop() is loop]
     for task in tasks:
         task.cancel()
     if tasks:

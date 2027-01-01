@@ -48,6 +48,7 @@ from .unit_runner import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
     from typing import IO
 
     from .persistence import Persistence
@@ -466,6 +467,53 @@ def _guard_stop_message(
     if pin_guard is not None and not pin_guard():
         return PIN_CHANGED_MESSAGE
     return None
+
+
+class RevocationGuard:
+    """An epoch guard whose final check can be serialized against revocation commits.
+
+    barrier() (Persistence.revocation_barrier) holds the database write lock: while it is held
+    no revocation, from this process or another one on the same database, can commit.
+    """
+
+    def __init__(
+        self, check: Callable[[], bool], barrier: Callable[[], AbstractContextManager[object]]
+    ) -> None:
+        self._check = check
+        self.barrier = barrier
+
+    def __call__(self) -> bool:
+        return self._check()
+
+
+def _release_guarded(
+    launch: job_scope.Launch, epoch_guard: Callable[[], bool] | None
+) -> str | None:
+    """The final epoch check and the gate release as one step (blocking: off the event loop).
+
+    Under the guard's revocation barrier a revocation either committed before the check (the
+    run is refused, the payload never starts) or commits after the payload was handed over.
+    The frame minus its terminator is written before the barrier, so the db write lock is
+    held only for the check and a 1-byte write. Returns the stop message (None: released).
+    """
+    barrier = (
+        epoch_guard.barrier if isinstance(epoch_guard, RevocationGuard) else contextlib.nullcontext
+    )
+    launch.prewrite()  # a stalled gate times out here, outside the lock (abandoned: exits 126)
+    released = False
+    try:
+        with barrier():
+            message = _guard_stop_message(None, epoch_guard)
+            if message is None:
+                launch.release()
+                released = True
+    except Exception:
+        if released:  # the payload was handed over; only ending the barrier failed
+            logger.exception("revocation barrier failed after the release")
+            return None
+        logger.exception("revocation barrier failed; stopping the run (fail closed)")
+        return GUARD_ERROR_MESSAGE
+    return message
 
 
 OUTPUT_HEAD_BYTES = 4096
@@ -1481,12 +1529,16 @@ def _execute(
         try:
             # the payload starts only after the scope is registered and the guards (re-)passed
             registered = launch.unit is None or _wait_scope_sync(proc, launch.unit)
-            stop_message = _guard_stop_message(pin_guard, epoch_guard)
+            if not launch.wrapped or not registered:
+                stop_message = _guard_stop_message(pin_guard, epoch_guard)
+            elif pin_guard is not None and not pin_guard():
+                stop_message = PIN_CHANGED_MESSAGE
+            else:  # the epoch check and the release, serialized against revocations
+                stop_message = _release_guarded(launch, epoch_guard)
             if stop_message is not None:
                 raise _PinChangedError(stop_message)
             if not registered:
                 raise _ScopeStartError
-            launch.release()
             raw_stdout, raw_stderr = proc.communicate(timeout=min(timeout_s, MAX_TIMEOUT_S))
             exit_code = proc.returncode
         except _PinChangedError:
@@ -2219,21 +2271,19 @@ async def _execute_background(
         raise
 
     if not pin_changed and launch.wrapped:  # ungated: already running, nothing left to refuse
-        # a revocation can land during the insert await above: re-check right before the gate
-        # opens; the (cheap) epoch guard runs last so nothing is awaited between it and release()
+        # a revocation can land during the insert await above: re-check before the gate opens.
+        # The epoch check and the release share one worker-thread step under the revocation
+        # barrier, so no revocation can commit between them.
         stop_message = (
             PIN_CHANGED_MESSAGE
             if await _pin_guard_changed(pin_guard)
-            else await _guard_stop_message_async(None, epoch_guard)
+            else await asyncio.to_thread(_release_guarded, launch, epoch_guard)
         )
         if stop_message is not None:
             pin_changed = True  # the watcher records the terminal row (gate exits 126, no payload)
             if stop_message == PIN_CHANGED_MESSAGE:
                 end_markers.append(PIN_CHANGED_MARKER)
-    if not pin_changed:
-        launch.release()  # recorded, scope registered, guards passed: now the payload may start
-    else:
-        launch.abandon()
+    launch.abandon()  # released already, or refused: close whatever is left
     if track_completion:
         _job_completion[job_id] = asyncio.Event()
     if spawn.sealed:

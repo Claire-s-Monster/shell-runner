@@ -466,16 +466,57 @@ async def test_unit_suffix_normalisation(db: Persistence, monkeypatch) -> None:
     assert resp.unit_resolved == "my@inst.service"
 
 
-async def test_shutdown_skips_tasks_from_closed_loop() -> None:
-    old_loop = asyncio.new_event_loop()
-    stale = old_loop.create_task(asyncio.sleep(60))
-    old_loop.close()
-    monitor._tasks["stale"] = stale
+async def test_shutdown_drops_closed_loop_and_keeps_live_foreign_loop_entries() -> None:
+    # pending futures (not tasks): no coroutine is left unawaited and nothing warns on GC
+    closed_loop = asyncio.new_event_loop()
+    stale = closed_loop.create_future()
+    closed_loop.close()
+    foreign_loop = asyncio.new_event_loop()
+    foreign = foreign_loop.create_future()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    own = asyncio.create_task(asyncio.sleep(60))
+    own.add_done_callback(lambda _t: monitor._tasks.pop("own", None))  # as start_monitor does
+    monitor._tasks.update(stale=stale, foreign=foreign, done=done, own=own)  # type: ignore[arg-type]
     try:
+        await asyncio.sleep(0)
         await monitor.shutdown()
-        assert monitor._tasks == {}
+        assert own.cancelled()
+        await asyncio.sleep(0)
+        assert monitor._tasks == {"foreign": foreign}
+        assert not foreign.done()
     finally:
-        monitor._tasks.pop("stale", None)
+        for key in ("stale", "foreign", "done", "own"):
+            monitor._tasks.pop(key, None)
+        foreign_loop.close()
+
+
+async def test_shutdown_keeps_entry_of_task_still_finalizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(monitor, "CANCEL_WAIT_S", 0.01)
+    release = asyncio.Event()
+
+    async def slow_finalizer() -> None:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await release.wait()  # still writing its terminal event
+            raise
+
+    task = asyncio.create_task(slow_finalizer())
+    task.add_done_callback(lambda _t: monitor._tasks.pop("slow", None))
+    monitor._tasks["slow"] = task
+    try:
+        await asyncio.sleep(0)
+        await monitor.shutdown()
+        assert monitor._tasks == {"slow": task}
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert "slow" not in monitor._tasks
+    finally:
+        monitor._tasks.pop("slow", None)
 
 
 async def test_bad_regex_is_error(db: Persistence, tmp_path: Path) -> None:

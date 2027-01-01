@@ -823,6 +823,22 @@ class Persistence:
             row = conn.execute("SELECT epoch FROM rule_epoch WHERE id = 1").fetchone()
         return int(row["epoch"]) if row is not None else 0
 
+    @contextmanager
+    def revocation_barrier(self) -> Generator[None, None, None]:
+        """Hold the database write lock for the block (BEGIN IMMEDIATE, nothing written).
+
+        Every revocation commits on a write transaction, so none can commit while the block
+        runs, from this process (the shared write lock) or another one on the same file (an
+        older instance, issue #155): a revocation check made inside stays valid until the block
+        ends (issue #270). Keep the block short and bounded.
+        """
+        with self._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            finally:
+                conn.execute("ROLLBACK")
+
     def rule_still_active(self, kind: str, rule_id: int) -> bool:
         """Whether the rule row (``kind`` as in RuleMatch/ApprovalRuleMatch) is still in force.
 

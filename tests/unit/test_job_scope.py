@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import os
+import sqlite3
 import subprocess
+import threading
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -14,12 +18,15 @@ from unittest.mock import MagicMock
 import pytest
 
 from shell_runner import executor, job_scope
+from shell_runner.persistence import Persistence
 
 pytestmark = pytest.mark.job_scope
 
 SD_RUN = "/usr/bin/systemd-run"
 SD_CTL = "/usr/bin/systemctl"
 BASE_ENV = {"PATH": "/usr/bin:/bin"}
+TRICKY = "$HOME ${X} %n `id` $(id) 'q' \"d\"\n\ttab"
+_REAL_PROBE = job_scope._probe
 
 
 @pytest.fixture
@@ -35,10 +42,14 @@ def scope_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     paths = {"systemd-run": SD_RUN, "systemctl": SD_CTL}
     monkeypatch.setattr(job_scope, "_resolve_trusted", paths.get)
     monkeypatch.setattr(job_scope, "_probe", lambda launcher: True)
-    monkeypatch.setattr(job_scope, "_launcher_version", lambda launcher: 252)
     monkeypatch.setattr(job_scope, "server_unit", lambda: None)
     monkeypatch.setattr(job_scope, "scope_registered", lambda pid, unit: True)
     return monkeypatch
+
+
+def _unwrapped(argv: list[str]) -> bool:
+    launch = job_scope.plan(argv, "x", {})
+    return launch.argv == argv and launch.pass_fds == () and not launch.wrapped
 
 
 def _clock(monkeypatch: pytest.MonkeyPatch, start: float) -> list[float]:
@@ -85,7 +96,7 @@ def test_invalid_slice_falls_back_with_warning(
 def test_mode_off_by_env(scope_env: pytest.MonkeyPatch) -> None:
     scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
     assert job_scope.mode() == "off"
-    assert job_scope.wrap_argv(["ls"]) == ["ls"]
+    assert _unwrapped(["ls"])
 
 
 def test_mode_fallback_without_trusted_systemd_run(
@@ -96,7 +107,7 @@ def test_mode_fallback_without_trusted_systemd_run(
         assert job_scope.mode() == "fallback"
         assert job_scope.mode() == "fallback"
     assert caplog.text.count("job scope unavailable") == 1
-    assert job_scope.wrap_argv(["ls"]) == ["ls"]
+    assert _unwrapped(["ls"])
 
 
 def test_mode_fallback_when_probe_fails(scope_env: pytest.MonkeyPatch) -> None:
@@ -147,14 +158,28 @@ def test_state_is_one_immutable_object_swapped_atomically(scope_env: pytest.Monk
     assert before.mode == "on"  # a reader holding the old snapshot sees a consistent pair
     assert after is not None
     assert after.mode == "fallback"
-    assert job_scope.wrap_argv(["ls"]) == ["ls"]
+    assert _unwrapped(["ls"])
 
 
 def test_mark_fallback_stops_wrapping(scope_env: pytest.MonkeyPatch) -> None:
     assert job_scope.mode() == "on"
     job_scope.mark_fallback("test")
     assert job_scope.mode() == "fallback"
-    assert job_scope.wrap_argv(["ls"]) == ["ls"]
+    assert _unwrapped(["ls"])
+
+
+def test_detection_is_one_bounded_probe(scope_env: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    scope_env.setattr(job_scope, "_probe", _REAL_PROBE)
+    scope_env.setattr(subprocess, "run", fake_run)
+    assert job_scope.mode() == "on"
+    job_scope.plan(["echo"], "a", {}).abandon()
+    assert calls == [[*PREFIX, "--", "/bin/true"]]
 
 
 # ---- trust of the launcher --------------------------------------------------------------
@@ -204,84 +229,58 @@ def test_mode_fallback_when_launcher_is_untrusted(
 # ---- argv -------------------------------------------------------------------------------
 
 
-def test_wrap_argv_plain(scope_env: pytest.MonkeyPatch) -> None:
-    argv = ["/bin/bash", "-c", "echo 'a b'"]
-    assert job_scope.wrap_argv(argv) == [
-        SD_RUN,
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        "--slice=sr-jobs.slice",
-        "--",
-        *argv,
-    ]
-    assert argv == ["/bin/bash", "-c", "echo 'a b'"]
+def _planned_argv(argv: list[str], ident: str = "1") -> list[str]:
+    launch = job_scope.plan(argv, ident, {})
+    launch.abandon()
+    return launch.argv
 
 
-@pytest.mark.parametrize(
-    ("version", "flag"), [(252, False), (253, False), (254, True), (258, True)]
-)
-def test_wrap_argv_disables_expansion_only_where_supported(
-    scope_env: pytest.MonkeyPatch, version: int, flag: bool
-) -> None:
-    scope_env.setattr(job_scope, "_launcher_version", lambda launcher: version)
-    wrapped = job_scope.wrap_argv(["echo", "$HOME"], unit="sr-run-1.scope")
-    assert ("--expand-environment=no" in wrapped) is flag
-    if flag:
-        assert wrapped.index("--expand-environment=no") < wrapped.index("--")
-
-
-def test_unknown_systemd_version_falls_back_unwrapped(scope_env: pytest.MonkeyPatch) -> None:
-    scope_env.setattr(job_scope, "_launcher_version", lambda launcher: None)
-    assert job_scope.mode() == "fallback"
-    assert job_scope.wrap_argv(["echo", "$HOME"]) == ["echo", "$HOME"]
-
-
-def test_launcher_version_parses_systemd_run_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    out = ["systemd 252 (252.31-1~deb12u1)\n+PAM"]
-    code = [0]
-
-    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        assert argv == [SD_RUN, "--version"]
-        assert kwargs["timeout"] == job_scope.PROBE_TIMEOUT_S
-        return subprocess.CompletedProcess(argv, code[0], stdout=out[0])
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert job_scope._launcher_version(SD_RUN) == 252
-    out[0] = "garbage"
-    assert job_scope._launcher_version(SD_RUN) is None
-    out[0], code[0] = "systemd 258 (258)", 1
-    assert job_scope._launcher_version(SD_RUN) is None
-
-
-def test_wrap_argv_unit_description_and_gate(scope_env: pytest.MonkeyPatch) -> None:
-    unit = job_scope.unit_name("abc-123")
-    assert unit == "sr-run-abc-123.scope"
-    wrapped = job_scope.wrap_argv(["secret-tool", "--token=hunter2"], unit=unit, gate_fd=9)
-    assert f"--unit={unit}" in wrapped
-    assert "--description=shell-runner job abc-123" in wrapped
-    assert not any(a.startswith("--description=") and "hunter2" in a for a in wrapped)
-    assert wrapped[wrapped.index("--") + 1 :][:2] == ["/bin/bash", "-c"]
-    assert wrapped[-2:] == ["secret-tool", "--token=hunter2"]
+def test_gated_argv_holds_only_fixed_trusted_strings(scope_env: pytest.MonkeyPatch) -> None:
+    payload = ["/bin/bash", "-c", TRICKY, "--token=hunter2"]
+    launch = job_scope.plan(payload, "abc-123", {})
+    try:
+        script_fd = launch.pass_fds[0]
+        assert launch.argv == [
+            *PREFIX,
+            "--unit=sr-run-abc-123.scope",
+            "--description=shell-runner job abc-123",
+            "--",
+            "/bin/bash",
+            "-c",
+            f"source /dev/fd/{script_fd}",
+        ]
+        # nothing systemd-run (>= 258) could expand, and no payload text at all
+        assert not any(c in a for a in launch.argv for c in "$%`")
+        assert not any("hunter2" in a or "bash -c" in a for a in launch.argv)
+    finally:
+        launch.abandon()
     with pytest.raises(ValueError, match="invalid scope id"):
         job_scope.unit_name("../x")
 
 
-def test_wrap_argv_binds_scope_to_server_unit(scope_env: pytest.MonkeyPatch) -> None:
+def test_frame_encoding_and_limits() -> None:
+    assert job_scope.encode_frame(["PWD _", "/bin/ls", TRICKY]) == (
+        b"3\0PWD _\0/bin/ls\0" + TRICKY.encode() + b"\0"
+    )
+    for bad in (["only-names"], ["", "a\0b"], ["", "x" * job_scope.GATE_MAX_FIELD_LEN]):
+        with pytest.raises(ValueError, match="job payload"):
+            job_scope.encode_frame(bad)
+
+
+def test_gated_argv_binds_scope_to_server_unit(scope_env: pytest.MonkeyPatch) -> None:
     scope_env.setattr(job_scope, "server_unit", lambda: "shell-runner.service")
-    wrapped = job_scope.wrap_argv(["ls"], unit="sr-run-1.scope")
+    wrapped = _planned_argv(["ls"])
     assert wrapped[wrapped.index("BindsTo=shell-runner.service") - 1] == "-p"
     assert wrapped[wrapped.index("After=shell-runner.service") - 1] == "-p"
     assert wrapped.index("BindsTo=shell-runner.service") < wrapped.index("--")
 
 
-def test_wrap_argv_omits_binding_without_server_unit(
+def test_gated_argv_omits_binding_without_server_unit(
     scope_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.WARNING, logger="shell_runner.job_scope"):
-        wrapped = job_scope.wrap_argv(["ls"], unit="sr-run-1.scope")
-        job_scope.wrap_argv(["ls"], unit="sr-run-2.scope")
+        wrapped = _planned_argv(["ls"], "1")
+        _planned_argv(["ls"], "2")
     assert not any("BindsTo" in a or "After=" in a for a in wrapped)
     assert caplog.text.count("server unit not detected") == 1  # once, at detection
 
@@ -348,7 +347,7 @@ def test_gate_runs_payload_after_release_and_drops_scope_variable(
 ) -> None:
     launch = job_scope.plan(["/usr/bin/env"], "run1", BASE_ENV)
     assert launch.unit == "sr-run-run1.scope"
-    assert len(launch.pass_fds) == 1
+    assert len(launch.pass_fds) == 2  # gate script pipe, payload pipe
     # only the in-scope gate part is run here, with the variable the scope would add
     done = _run_gate(launch, {**BASE_ENV, "INVOCATION_ID": "deadbeef"}, release=True)
     assert done.returncode == 0
@@ -369,10 +368,136 @@ def test_gate_does_not_start_payload_without_go_ahead(
 
 def test_gate_keeps_variable_the_caller_allowlisted(scope_env: pytest.MonkeyPatch) -> None:
     launch = job_scope.plan(["/usr/bin/env"], "run3", {"INVOCATION_ID": "mine"})
-    gate = launch.argv[launch.argv.index("--") + 1 :]
-    assert "INVOCATION_ID" not in gate[4].split()
-    assert "PWD" in gate[4].split()
+    names = launch._frame.split(b"\0")[1].split()
+    assert b"INVOCATION_ID" not in names
+    assert b"PWD" in names
     launch.abandon()
+
+
+def test_gate_passes_shell_syntax_through_literally(scope_env: pytest.MonkeyPatch) -> None:
+    launch = job_scope.plan(["/usr/bin/printf", "%s", TRICKY], "lit", {})
+    done = _run_gate(launch, BASE_ENV, release=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == TRICKY.encode()
+
+
+def test_gate_delivers_payload_larger_than_the_pipe_buffer(scope_env: pytest.MonkeyPatch) -> None:
+    big = "x" * 100_000 + TRICKY  # > 64 KiB: the write must wait for the gate to read
+    launch = job_scope.plan(["/usr/bin/printf", "%s", big], "big", {})
+    done = _run_gate(launch, BASE_ENV, release=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == big.encode()
+
+
+class _SpyBarrier:
+    """A revocation barrier that records every frame write and whether it was held then."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.held = False
+        self.writes: list[tuple[int, bool]] = []
+        real = job_scope._write_all
+
+        def spy(fd: int, data: bytes, timeout: float, **kw: Any) -> None:
+            self.writes.append((len(data), self.held))
+            real(fd, data, timeout, **kw)
+
+        monkeypatch.setattr(job_scope, "_write_all", spy)
+
+    @contextlib.contextmanager
+    def __call__(self) -> Iterator[None]:
+        self.held = True
+        try:
+            yield
+        finally:
+            self.held = False
+
+
+def _gated_release(
+    launch: job_scope.Launch, guard: executor.RevocationGuard
+) -> tuple[str | None, subprocess.CompletedProcess[bytes]]:
+    gate_cmd = launch.argv[launch.argv.index("--") + 1 :]
+    proc = subprocess.Popen(  # noqa: S603
+        gate_cmd,
+        env=BASE_ENV,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        pass_fds=launch.pass_fds,
+    )
+    launch.spawned()
+    try:
+        message = executor._release_guarded(launch, guard)
+    finally:
+        launch.abandon()  # as the callers do: a refused run closes without the terminator
+    out, err = proc.communicate(timeout=10)
+    return message, subprocess.CompletedProcess(gate_cmd, proc.returncode, out, err)
+
+
+def test_only_the_terminator_is_written_under_the_barrier(scope_env: pytest.MonkeyPatch) -> None:
+    barrier = _SpyBarrier(scope_env)
+    big = "x" * 100_000 + TRICKY  # > 64 KiB: the pre-write waits for the gate to read
+    launch = job_scope.plan(["/usr/bin/printf", "%s", big], "term", {})
+    size = len(launch._frame)
+    message, done = _gated_release(launch, executor.RevocationGuard(lambda: True, barrier))
+    assert message is None
+    assert barrier.writes == [(size - 1, False), (1, True)]
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == big.encode()
+
+
+def test_revocation_after_the_prewrite_leaves_the_gate_at_eof(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    barrier = _SpyBarrier(scope_env)
+    marker = tmp_path / "ran"
+    launch = job_scope.plan(["/usr/bin/touch", str(marker)], "rev", {})
+    size = len(launch._frame)
+    message, done = _gated_release(launch, executor.RevocationGuard(lambda: False, barrier))
+    assert message == executor.RULE_REVOKED_MESSAGE
+    assert barrier.writes == [(size - 1, False)]  # nothing written under the barrier
+    assert done.returncode == 126
+    assert not marker.exists()
+
+
+def test_a_stalled_gate_times_out_before_the_barrier(scope_env: pytest.MonkeyPatch) -> None:
+    scope_env.setattr(job_scope, "RELEASE_TIMEOUT_S", 0.2)
+    barrier = _SpyBarrier(scope_env)
+    launch = job_scope.plan(["/usr/bin/printf", "%s", "x" * 100_000], "stall", {})
+    # the read ends stay open in this process and nobody reads them: a frozen gate
+    try:
+        message = executor._release_guarded(launch, executor.RevocationGuard(lambda: True, barrier))
+    finally:
+        launch.abandon()  # closes the read ends too
+    assert launch.pass_fds == ()
+    assert message is None  # the gate was abandoned: it exits 126, the run ends there
+    assert [held for _, held in barrier.writes] == [False]  # the barrier never saw a write
+
+
+def _frames(marker: Path) -> dict[str, bytes]:
+    touch = b"/usr/bin/touch\0" + str(marker).encode() + b"\0"
+    long_field = b"x" * job_scope.GATE_MAX_FIELD_LEN
+    return {
+        "short: a field missing": b"4\0\0" + touch,
+        "short: cut inside a field": b"3\0\0/usr/bin/tou",
+        "short: no count terminator": b"3",
+        "count not a number": b"x\0\0" + touch,
+        "count with leading zero": b"03\0\0" + touch,
+        "count below two": b"1\0\0",
+        "count over the limit": b"5000\0\0" + touch,
+        "count too long": b"123456789\0\0" + touch,
+        "oversize field": b"3\0\0/usr/bin/touch\0" + long_field + b"\0",
+    }
+
+
+@pytest.mark.parametrize("case", list(_frames(Path("/x"))))
+def test_gate_refuses_short_or_malformed_frame(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    marker = tmp_path / "ran"
+    launch = job_scope.plan(["/usr/bin/touch", str(marker)], "bad", {})
+    launch._frame = _frames(marker)[case]  # the real release() writes it, then closes
+    done = _run_gate(launch, BASE_ENV, release=True)
+    assert done.returncode == 126
+    assert not marker.exists()
 
 
 def test_launcher_gets_bus_vars_but_payload_only_if_allowed(
@@ -490,8 +615,9 @@ def test_inline_spawns_wrapped_gated_argv_when_on(
     assert argv[:6] == PREFIX
     assert any(a.startswith("--unit=sr-run-") and a.endswith(".scope") for a in argv)
     assert any(a.startswith("--description=shell-runner job ") for a in argv)
-    assert argv[-3:] == ["/bin/bash", "-c", "echo hi"]
-    assert len(fds[0]) == 1  # the gate's read end
+    assert argv[-3:] == ["/bin/bash", "-c", f"source /dev/fd/{fds[0][0]}"]
+    assert "echo hi" not in argv  # the command travels through the gate pipe
+    assert len(fds[0]) == 2  # the gate's read ends (script, payload)
     assert executor._scope_units == {}
 
 
@@ -705,7 +831,9 @@ async def test_background_spawn_and_records_keep_original_command(
     if wrapped:
         assert seen[0][:6] == PREFIX
         assert f"--unit=sr-run-{job_id}.scope" in seen[0]
-        assert seen[0][-3:] == ["/bin/bash", "-c", "echo hi"]
+        assert seen[0][-3:-1] == ["/bin/bash", "-c"]
+        assert seen[0][-1].startswith("source /dev/fd/")
+        assert "echo hi" not in seen[0]
     else:
         assert seen[0] == ["/bin/bash", "-c", "echo hi"]
     assert persistence.create_job.call_args.kwargs["raw_cmd"] == "echo hi"
@@ -743,10 +871,10 @@ async def test_background_revocation_during_row_insert_never_releases_payload(
     def abandon(self: job_scope.Launch) -> None:
         write_fd = self._write_fd
         real_abandon(self)
-        assert write_fd is not None
-        with pytest.raises(OSError):
-            os.fstat(write_fd)  # the gate's write end is really closed
-        closed.append(True)
+        if write_fd is not None:
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                os.fstat(write_fd)  # the gate's write end is really closed
+            closed.append(True)
 
     scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
     scope_env.setattr(job_scope.Launch, "abandon", abandon)
@@ -810,7 +938,7 @@ async def test_background_ungated_revocation_after_spawn_is_not_a_refusal(
 ) -> None:
     scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
     if fallback:
-        scope_env.setattr(job_scope, "_launcher_version", lambda launcher: None)
+        scope_env.setattr(job_scope, "_probe", lambda launcher: False)
     else:
         scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
     scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
@@ -836,29 +964,149 @@ async def test_background_ungated_revocation_after_spawn_is_not_a_refusal(
     assert persistence.update_job_status.call_args.kwargs["status"] == "completed"
 
 
-def test_launcher_identity_change_rereads_the_version(scope_env: pytest.MonkeyPatch) -> None:
-    identity = [(1, 1, 1)]
-    version = [252]
-    reads: list[int] = []
+# ---- revocation vs release (serialized by the db write lock) -----------------------------
 
-    def read_version(launcher: str) -> int:
-        reads.append(version[0])
-        return version[0]
 
-    scope_env.setattr(job_scope, "_launcher_identity", lambda launcher: identity[0])
-    scope_env.setattr(job_scope, "_launcher_version", read_version)
-    assert "--expand-environment=no" not in job_scope.wrap_argv(["echo"])
-    assert reads == [252]
-    job_scope.wrap_argv(["echo"])
-    assert reads == [252]  # same launcher: no re-read
-    identity[0], version[0] = (2, 2, 2), 258  # live systemd upgrade
-    assert "--expand-environment=no" in job_scope.wrap_argv(["echo"])
-    assert reads == [252, 258]
-    job_scope.wrap_argv(["echo"])
-    assert reads == [252, 258]
-    identity[0], version[0] = (3, 3, 3), None  # unreadable version: fail closed
-    assert job_scope.wrap_argv(["echo"]) == ["echo"]
-    assert job_scope.mode() == "fallback"
+@pytest.fixture
+def rule_db(tmp_path: Path) -> Persistence:
+    return Persistence(db_path=tmp_path / "rules.sqlite3")
+
+
+def _revoke(db: Persistence) -> None:
+    """Commit a revocation the way persistence does (a write transaction bumping the epoch)."""
+    with db._write_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        Persistence._bump_rule_epoch(conn)
+        conn.execute("COMMIT")
+
+
+def _guard(db: Persistence) -> executor.RevocationGuard:
+    epoch = db.rule_epoch()
+    return executor.RevocationGuard(lambda: db.rule_epoch() == epoch, db.revocation_barrier)
+
+
+class _RacingRelease:
+    """A Launch.release stand-in that tries to revoke (from another connection, and from
+    another thread of this process) while the release step holds the barrier."""
+
+    def __init__(self, db: Persistence) -> None:
+        self.db = db
+        self.revoker = threading.Thread(target=_revoke, args=(db,))
+        self.waited: bool | None = None
+
+    def __call__(self) -> None:
+        other = sqlite3.connect(self.db.db_path, timeout=0.05, isolation_level=None)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("BEGIN IMMEDIATE")  # another process could not commit either
+        finally:
+            other.close()
+        self.revoker.start()
+        self.revoker.join(0.2)
+        self.waited = self.revoker.is_alive()
+
+    def finish(self) -> bool | None:
+        self.revoker.join(5)
+        assert not self.revoker.is_alive()
+        return self.waited
+
+
+def test_inline_revocation_committed_before_final_guard_is_refused(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path, rule_db: Persistence
+) -> None:
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    scope_env.setattr(executor, "_terminate_group_sync", lambda proc: None)
+    scope_env.setattr(subprocess, "Popen", lambda argv, **kw: _FakeProc(argv))
+    # committed while the scope registers, i.e. right before the final guard
+    scope_env.setattr(job_scope, "scope_registered", lambda pid, unit: _revoke(rule_db) or True)
+    result = executor.execute(command="touch /nope", cwd=str(tmp_path), epoch_guard=_guard(rule_db))
+    assert result.rule_revoked
+    assert released == []
+
+
+def test_inline_revocation_waits_for_release_and_does_not_affect_it(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path, rule_db: Persistence
+) -> None:
+    race = _RacingRelease(rule_db)
+    scope_env.setattr(job_scope.Launch, "release", race)
+    scope_env.setattr(subprocess, "Popen", lambda argv, **kw: _FakeProc(argv))
+    before = rule_db.rule_epoch()
+    result = executor.execute(command="echo hi", cwd=str(tmp_path), epoch_guard=_guard(rule_db))
+    assert race.finish() is True  # the revocation waited until the release step ended
+    assert result.exit_code == 0
+    assert not result.rule_revoked
+    assert rule_db.rule_epoch() == before + 1  # committed, after the release
+
+
+async def test_background_revocation_committed_before_final_guard_is_refused(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path, rule_db: Persistence
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    persistence.create_job.side_effect = lambda **kw: _revoke(rule_db)
+    job_id = await executor.execute_background(
+        command="echo hi",
+        cwd=str(tmp_path),
+        telemetry_id="t",
+        agent_id="a",
+        persistence=persistence,
+        epoch_guard=_guard(rule_db),
+        track_completion=True,
+    )
+    try:
+        await executor.wait_for_job(job_id, 10)
+    finally:
+        executor.discard_job_tracking(job_id)
+    assert released == []
+    assert persistence.update_job_status.call_args.kwargs["status"] == "failed"
+
+
+async def test_background_revocation_waits_for_release_and_does_not_affect_it(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path, rule_db: Persistence
+) -> None:
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    race = _RacingRelease(rule_db)
+    scope_env.setattr(job_scope.Launch, "release", race)
+    scope_env.setattr(executor, "_spawn_background", await _spy_spawn_factory([]))
+    persistence = MagicMock()
+    persistence.get_job.return_value = {"status": "running"}
+    job_id = await executor.execute_background(
+        command="echo hi",
+        cwd=str(tmp_path),
+        telemetry_id="t",
+        agent_id="a",
+        persistence=persistence,
+        epoch_guard=_guard(rule_db),
+        track_completion=True,
+    )
+    try:
+        await executor.wait_for_job(job_id, 10)
+    finally:
+        executor.discard_job_tracking(job_id)
+    assert race.finish() is True
+    assert persistence.update_job_status.call_args.kwargs["status"] == "completed"
+
+
+def test_barrier_failure_fails_closed(scope_env: pytest.MonkeyPatch) -> None:
+    @contextlib.contextmanager
+    def broken() -> Iterator[None]:
+        raise sqlite3.OperationalError("database is locked")
+        yield
+
+    launch = job_scope.plan(["echo"], "b", {})
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    try:
+        guard = executor.RevocationGuard(lambda: True, broken)
+        assert executor._release_guarded(launch, guard) == executor.GUARD_ERROR_MESSAGE
+    finally:
+        launch.abandon()
+    assert released == []
 
 
 def test_reconcile_process_jobs_marks_killed_and_stops_scope(

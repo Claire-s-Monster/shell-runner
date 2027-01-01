@@ -1775,7 +1775,8 @@ def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[
         seen[0] = current
         return True
 
-    return guard
+    # the final check before a gated payload starts runs under the db write lock (#270)
+    return executor.RevocationGuard(guard, db.revocation_barrier)
 
 
 async def _rematch_rule(req: ExecuteRequest, rule: ApprovalRuleMatch) -> ApprovalRuleMatch | None:

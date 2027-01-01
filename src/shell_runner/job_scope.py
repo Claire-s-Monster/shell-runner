@@ -7,11 +7,17 @@ then execs the command in place (same PID: ``--scope`` never forks, so ``proc.pi
 payload's PID), so the Popen handle, pipes, pgid and the server's mount-namespace sandbox are
 all kept.
 
-Inside the scope a tiny trusted gate (``/bin/bash``) waits for a go-ahead byte on an inherited pipe
-before it execs the payload. The server sends it only after the scope is registered AND the
-approval guards were re-checked, so a revoked approval never starts the payload. EOF on the pipe
-(server died, guard tripped) makes the gate exit without running anything. The gate also drops
-the variables the scope and the shell add to the environment, so the payload sees the allowlist.
+Inside the scope a tiny trusted gate (``/bin/bash``) waits on an inherited pipe for the payload
+before it execs it. The systemd-run argv holds only fixed trusted strings (no user data, no ``$``
+or ``%``: systemd >= 258 expands variables in it); the gate script itself arrives on a second
+pipe, written at plan time. The server writes the payload frame only after the scope is
+registered AND the approval guards were re-checked, so a revoked approval never starts the
+payload. EOF, a short read or a malformed/oversize frame (server died, guard tripped) makes the
+gate exit 126 without running anything. The gate also drops the variables the scope and the
+shell add to the environment, so the payload sees the allowlist.
+
+Frame: NUL-terminated fields; the first is the decimal count of the fields that follow, then the
+space separated names the gate unsets, then the payload argv.
 
 Wrapping happens only at spawn; classification, audit and telemetry see the original command.
 
@@ -26,6 +32,7 @@ import contextlib
 import logging
 import os
 import re
+import select
 import stat
 import subprocess
 import threading
@@ -46,9 +53,10 @@ PROBE_TIMEOUT_S = 5.0
 PROBE_MIN_INTERVAL_S = 60.0
 SCOPE_START_TIMEOUT_S = 5.0
 KILL_TIMEOUT_S = 5.0
-# systemd release that added systemd-run --expand-environment= (per the systemd-run manual);
-# from 258 on, expansion in the launched argv is on by default
-EXPAND_ENVIRONMENT_MIN_VERSION = 254
+# bound of the payload write at release (the server may hold the db write lock meanwhile)
+RELEASE_TIMEOUT_S = 2.0
+GATE_MAX_FIELDS = 4096  # names-to-unset field + payload argv
+GATE_MAX_FIELD_LEN = 131072  # a field must be shorter (MAX_ARG_STRLEN counts the NUL)
 
 _TRUSTED_DIRS = ("/usr/bin", "/bin")
 _SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
@@ -60,12 +68,25 @@ _UNIT_PREFIX = "sr-run-"
 _GATE_ADDED_VARS = ("INVOCATION_ID", "PWD", "OLDPWD", "SHLVL", "_")
 # systemd-run reaches the user manager through these; the job may not be allowed to see them.
 _BUS_VARS = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
-# $0 = gate fd, $1 = space separated names to unset, rest = payload argv.
-_GATE_SHELL = "/bin/bash"  # dash cannot address fds above 9
-_GATE_SCRIPT = (
-    'read -r -u "$0" g || exit 126; [ "$g" = go ] || exit 126; '
-    'eval "exec $0<&-"; unset $1; shift; exec "$@"'
-)
+_GATE_SHELL = "/bin/bash"  # read -d '' / -u with any fd number
+# Sourced from the script pipe (@S@), reads the frame from the payload pipe (@P@). Every field
+# is read in full (NUL-terminated, bounded) before anything runs; exec is the last line.
+_GATE_SCRIPT = """\
+exec @S@<&-
+IFS= read -r -d '' -n 8 -u @P@ _sr_c || exit 126
+[[ $_sr_c =~ ^[1-9][0-9]{0,3}$ ]] && (( _sr_c >= 2 && _sr_c <= @F@ )) || exit 126
+_sr_a=()
+while (( ${#_sr_a[@]} < _sr_c )); do
+  IFS= read -r -d '' -n @L@ -u @P@ _sr_x || exit 126
+  (( ${#_sr_x} < @L@ )) || exit 126
+  _sr_a+=("$_sr_x")
+done
+exec @P@<&-
+set -- "${_sr_a[@]}"
+unset _sr_a _sr_c _sr_x $1
+shift
+exec "$@"
+"""
 
 
 @dataclass(frozen=True)
@@ -76,8 +97,6 @@ class _State:
     launcher: str | None = None
     systemctl: str | None = None
     server_unit: str | None = None
-    no_expand: bool = False  # systemd-run takes --expand-environment=no (and needs it)
-    launcher_id: tuple[int, int, int] | None = None  # (ino, mtime_ns, size) of the launcher
 
 
 _lock = threading.Lock()
@@ -176,23 +195,6 @@ def _probe(launcher: str) -> bool:
     return done.returncode == 0
 
 
-def _launcher_version(launcher: str) -> int | None:
-    """Major systemd version reported by `systemd-run --version`, or None when unknown."""
-    try:
-        done = subprocess.run(  # noqa: S603
-            [launcher, "--version"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=PROBE_TIMEOUT_S,
-            check=False,
-            text=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    match = re.match(r"systemd (\d+)", done.stdout) if done.returncode == 0 else None
-    return int(match.group(1)) if match else None
-
-
 def _detect() -> _State:
     if os.environ.get("SHELL_RUNNER_JOB_SCOPE", "1").strip() == "0":
         return _State("off")
@@ -206,52 +208,10 @@ def _detect() -> _State:
     if not _probe(launcher):
         logger.warning("job scope unavailable (probe scope failed); jobs run in the server cgroup")
         return _State("fallback")
-    version = _launcher_version(launcher)
-    if version is None:
-        # systemd >= 258 expands $VAR in the payload argv by default; without the version we
-        # cannot tell whether --expand-environment=no is needed or accepted: fail closed
-        logger.warning("systemd-run version unknown; jobs run in the server cgroup")
-        return _State("fallback")
     unit = server_unit()
     if unit is None:
         logger.warning("server unit not detected; job scopes are not bound to the server's life")
-    no_expand = version >= EXPAND_ENVIRONMENT_MIN_VERSION
-    return _State(
-        "on", launcher, _resolve_trusted("systemctl"), unit, no_expand, _launcher_identity(launcher)
-    )
-
-
-def _launcher_identity(launcher: str) -> tuple[int, int, int] | None:
-    try:
-        st = os.stat(launcher)  # noqa: PTH116
-    except OSError:
-        return None
-    return (st.st_ino, st.st_mtime_ns, st.st_size)
-
-
-def _refresh_version(state: _State) -> _State:
-    """Re-read the launcher version when the launcher file changed (a live systemd upgrade)."""
-    global _state
-    if state.mode != "on" or state.launcher is None:
-        return state
-    identity = _launcher_identity(state.launcher)
-    if identity == state.launcher_id:
-        return state
-    version = _launcher_version(state.launcher)
-    if version is None:
-        logger.warning("systemd-run changed, version unknown; jobs run in the server cgroup")
-        new = replace(state, mode="fallback", launcher_id=identity)
-    else:
-        new = replace(
-            state,
-            no_expand=version >= EXPAND_ENVIRONMENT_MIN_VERSION,
-            launcher_id=identity,
-        )
-    with _lock:
-        if _state is state:
-            _state = new
-            return new
-        return _state or new
+    return _State("on", launcher, _resolve_trusted("systemctl"), unit)
 
 
 def _current() -> _State:
@@ -279,85 +239,117 @@ def unit_name(ident: str) -> str:
     return f"{_UNIT_PREFIX}{ident}.scope"
 
 
-def wrap_argv(
-    argv: list[str],
-    *,
-    unit: str | None = None,
-    gate_fd: int | None = None,
-    drop_vars: tuple[str, ...] = (),
-) -> list[str]:
-    """argv prefixed with the systemd-run scope launcher when the mode is "on".
-
-    unit names the scope; gate_fd is an inherited pipe the in-scope gate waits on before it
-    execs argv; drop_vars are unset by the gate (names the launcher or shell adds).
-    """
-    state = _refresh_version(_current())
-    if state.mode != "on" or state.launcher is None:
-        return argv
-    command = ["--"]
-    if state.no_expand:
-        command = ["--expand-environment=no", *command]
-    if unit is not None:
-        ident = unit.removeprefix(_UNIT_PREFIX).removesuffix(".scope")
-        command = [f"--unit={unit}", f"--description=shell-runner job {ident}", *command]
+def _gate_argv(state: _State, launcher: str, unit: str, script_fd: int) -> list[str]:
+    """The launcher argv of a gated scope: fixed trusted strings only (no user data)."""
+    ident = unit.removeprefix(_UNIT_PREFIX).removesuffix(".scope")
+    opts = [f"--unit={unit}", f"--description=shell-runner job {ident}", "--"]
     if state.server_unit is not None:
-        command = [
-            "-p",
-            f"BindsTo={state.server_unit}",
-            "-p",
-            f"After={state.server_unit}",
-            *command,
-        ]
-    payload = argv
-    if gate_fd is not None:
-        payload = [_GATE_SHELL, "-c", _GATE_SCRIPT, str(gate_fd), " ".join(drop_vars), *argv]
-    return [*_launcher_argv(state.launcher, command), *payload]
+        opts = ["-p", f"BindsTo={state.server_unit}", "-p", f"After={state.server_unit}", *opts]
+    return [*_launcher_argv(launcher, opts), _GATE_SHELL, "-c", f"source /dev/fd/{script_fd}"]
+
+
+def encode_frame(fields: list[str]) -> bytes:
+    """The payload frame (see the module docstring); ValueError if the gate would refuse it."""
+    if not 2 <= len(fields) <= GATE_MAX_FIELDS:
+        raise ValueError(f"job payload needs 1..{GATE_MAX_FIELDS - 1} argv items")
+    encoded = [os.fsencode(f) for f in fields]  # as Popen encodes argv
+    if any(b"\0" in f or len(f) >= GATE_MAX_FIELD_LEN for f in encoded):
+        raise ValueError("job payload argument has a NUL byte or is too long")
+    return b"".join(f + b"\0" for f in [str(len(encoded)).encode(), *encoded])
+
+
+def _write_all(fd: int, data: bytes, timeout: float, *, room_after: bool = False) -> None:
+    """Write data to a pipe within timeout without assuming it fits the pipe buffer.
+
+    room_after: also wait until the pipe is writable again, so a later small write (the
+    frame terminator) cannot block."""
+    os.set_blocking(fd, False)
+    view = memoryview(data)
+    deadline = time.monotonic() + timeout
+    poller = select.poll()
+    poller.register(fd, select.POLLOUT)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("job scope gate did not read the payload")
+        if not poller.poll(remaining * 1000):
+            continue
+        if not view:
+            return
+        try:
+            view = view[os.write(fd, view) :]
+        except BlockingIOError:
+            continue
+        if not view and not room_after:
+            return
 
 
 class Launch:
-    """One planned spawn: the argv, its scope unit and the gate pipe (both None: unwrapped)."""
+    """One planned spawn: the argv, its scope unit and the gate pipes (unit None: unwrapped)."""
 
     def __init__(
         self,
         argv: list[str],
         unit: str | None = None,
-        gate: tuple[int, int] | None = None,
         env: dict[str, str] | None = None,
+        *,
+        read_fds: tuple[int, ...] = (),
+        write_fd: int | None = None,
+        frame: bytes = b"",
     ) -> None:
         self.argv = argv
         self.unit = unit
         self.env = env  # launcher environment (None: the caller's job env as is)
-        self._read_fd: int | None = None if gate is None else gate[0]
-        self._write_fd: int | None = None if gate is None else gate[1]
+        self._read_fds = read_fds  # gate script pipe and payload pipe, read ends
+        self._write_fd = write_fd  # payload pipe, write end
+        self._frame = frame
+        self._sent = 0  # frame bytes already written (prewrite)
 
     @property
     def pass_fds(self) -> tuple[int, ...]:
-        return () if self._read_fd is None else (self._read_fd,)
+        return self._read_fds
 
     @property
     def wrapped(self) -> bool:
         return self.unit is not None
 
     def spawned(self) -> None:
-        """The child has its own copy of the gate's read end: close the parent's."""
-        if self._read_fd is not None:
-            _close_quietly(self._read_fd)
-            self._read_fd = None
+        """The child has its own copies of the gate's read ends: close the parent's."""
+        fds, self._read_fds = self._read_fds, ()
+        for fd in fds:
+            _close_quietly(fd)
+
+    def prewrite(self) -> None:
+        """Write the frame except its final NUL (blocks up to RELEASE_TIMEOUT_S: off the event
+        loop). The gate reads it but cannot act: its last read waits for the terminator, and
+        EOF instead makes it exit 126. Failure abandons the launch (the gate exits 126)."""
+        fd = self._write_fd
+        if fd is None or not self._frame:
+            return
+        try:
+            _write_all(fd, self._frame[:-1], RELEASE_TIMEOUT_S, room_after=True)
+        except OSError:
+            logger.warning("job scope gate is gone or stuck; the payload did not start")
+            self.abandon()
+        else:
+            self._sent = len(self._frame) - 1
 
     def release(self) -> None:
-        """Tell the gate to exec the payload."""
+        """Hand the rest of the frame to the gate, which then execs the payload: after
+        prewrite() only the 1-byte terminator (prewrite waited for pipe room, so it does not
+        block), else the whole frame, bounded by RELEASE_TIMEOUT_S."""
         fd, self._write_fd = self._write_fd, None
         if fd is None:
             return
         try:
-            os.write(fd, b"go\n")
+            _write_all(fd, self._frame[self._sent :], RELEASE_TIMEOUT_S)
         except OSError:
-            logger.warning("job scope gate is gone; the payload did not start")
+            logger.warning("job scope gate is gone or stuck; the payload did not start")
         finally:
             _close_quietly(fd)
 
     def abandon(self) -> None:
-        """Close both ends without go-ahead: the gate exits and the payload never runs."""
+        """Close every end without a frame: the gate exits 126 and the payload never runs."""
         self.spawned()
         fd, self._write_fd = self._write_fd, None
         if fd is not None:
@@ -376,28 +368,46 @@ def plan(argv: list[str], ident: str, env: Mapping[str, str]) -> Launch:
     gets them from the server's own environment, and the gate removes the ones the job's env
     did not have before it execs the payload.
     """
-    if _current().mode != "on":
+    state = _current()
+    if state.mode != "on" or state.launcher is None:
         return Launch(argv)
     unit = unit_name(ident)
-    read_fd, write_fd = os.pipe()
+    drop = tuple(v for v in (*_GATE_ADDED_VARS, *_BUS_VARS) if v not in env)
+    frame = encode_frame([" ".join(drop), *argv])
+    launcher_env = dict(env)
+    for var in _BUS_VARS:
+        if var not in env and var in os.environ:
+            launcher_env[var] = os.environ[var]
+    fds: list[int] = []
     try:
-        os.set_inheritable(read_fd, True)
-        os.set_inheritable(write_fd, False)
-        launcher_env = dict(env)
-        for var in _BUS_VARS:
-            if var not in env and var in os.environ:
-                launcher_env[var] = os.environ[var]
-        drop = tuple(v for v in (*_GATE_ADDED_VARS, *_BUS_VARS) if v not in env)
-        wrapped = wrap_argv(argv, unit=unit, gate_fd=read_fd, drop_vars=drop)
+        script_r, script_w = os.pipe()
+        fds += [script_r, script_w]
+        payload_r, payload_w = os.pipe()
+        fds += [payload_r, payload_w]
+        script = (
+            _GATE_SCRIPT.replace("@S@", str(script_r))
+            .replace("@P@", str(payload_r))
+            .replace("@F@", str(GATE_MAX_FIELDS))
+            .replace("@L@", str(GATE_MAX_FIELD_LEN))
+        )
+        os.write(script_w, script.encode())  # far below PIPE_BUF: one atomic write
+        os.close(script_w)
+        fds.remove(script_w)
+        os.set_inheritable(script_r, True)
+        os.set_inheritable(payload_r, True)
+        wrapped = _gate_argv(state, state.launcher, unit, script_r)
     except BaseException:
-        _close_quietly(read_fd)
-        _close_quietly(write_fd)
+        for fd in fds:
+            _close_quietly(fd)
         raise
-    if wrapped is argv:  # lost a race with mark_fallback
-        _close_quietly(read_fd)
-        _close_quietly(write_fd)
-        return Launch(argv)
-    return Launch(wrapped, unit, (read_fd, write_fd), launcher_env)
+    return Launch(
+        wrapped,
+        unit,
+        launcher_env,
+        read_fds=(script_r, payload_r),
+        write_fd=payload_w,
+        frame=frame,
+    )
 
 
 def scope_registered(pid: int, unit: str) -> bool:
