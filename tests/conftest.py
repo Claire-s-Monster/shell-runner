@@ -49,6 +49,10 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     config.addinivalue_line(
         "markers",
+        "job_scope: the test controls SHELL_RUNNER_JOB_SCOPE itself (#270)",
+    )
+    config.addinivalue_line(
+        "markers",
         "real_peer_auth: use the real peer_auth.human_approver instead of the test seam (#183)",
     )
     config.addinivalue_line(
@@ -83,6 +87,19 @@ def _isolated_agent_gate(tmp_path_factory: pytest.TempPathFactory, monkeypatch):
     gitconfig = tmp_path_factory.mktemp("gitconfig") / "config"
     gitconfig.write_text("")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+
+
+@pytest.fixture(autouse=True)
+def _job_scope_off(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """Keep the suite independent of the host: no job spawns a systemd scope (#270).
+    Tests marked ``job_scope`` manage SHELL_RUNNER_JOB_SCOPE and the cache themselves."""
+    from shell_runner import job_scope
+
+    if not request.node.get_closest_marker("job_scope"):
+        monkeypatch.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
+    job_scope.reset_for_tests()
+    yield
+    job_scope.reset_for_tests()
 
 
 @pytest.fixture(autouse=True)

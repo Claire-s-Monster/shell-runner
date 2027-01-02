@@ -1,0 +1,11 @@
+# Template, installed manually to ~/.config/systemd/user/sr-detached.slice
+# followed by `systemctl --user daemon-reload` (#270).
+# Detached (detach=true) job units; the per-unit 8G MemoryMax still applies.
+[Unit]
+Description=shell-runner detached jobs
+
+[Slice]
+CPUWeight=20
+MemorySwapMax=0
+MemoryMax=12G
+TasksMax=4096

@@ -466,6 +466,186 @@ async def test_unit_suffix_normalisation(db: Persistence, monkeypatch) -> None:
     assert resp.unit_resolved == "my@inst.service"
 
 
+async def test_shutdown_drops_closed_loop_and_keeps_live_foreign_loop_entries() -> None:
+    # pending futures (not tasks): no coroutine is left unawaited and nothing warns on GC
+    closed_loop = asyncio.new_event_loop()
+    stale = closed_loop.create_future()
+    closed_loop.close()
+    foreign_loop = asyncio.new_event_loop()
+    foreign = foreign_loop.create_future()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    own = asyncio.create_task(asyncio.sleep(60))
+    own.add_done_callback(lambda _t: monitor._tasks.pop("own", None))  # as start_monitor does
+    monitor._tasks.update(stale=stale, foreign=foreign, done=done, own=own)  # type: ignore[arg-type]
+    try:
+        await asyncio.sleep(0)
+        await monitor.shutdown()
+        assert own.cancelled()
+        await asyncio.sleep(0)
+        assert monitor._tasks == {"foreign": foreign}
+        assert not foreign.done()
+    finally:
+        for key in ("stale", "foreign", "done", "own"):
+            monitor._tasks.pop(key, None)
+        foreign_loop.close()
+
+
+async def test_shutdown_keeps_entry_of_task_still_finalizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(monitor, "CANCEL_WAIT_S", 0.01)
+    release = asyncio.Event()
+
+    async def slow_finalizer() -> None:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await release.wait()  # still writing its terminal event
+            raise
+
+    task = asyncio.create_task(slow_finalizer())
+    task.add_done_callback(lambda _t: monitor._tasks.pop("slow", None))
+    monitor._tasks["slow"] = task
+    try:
+        await asyncio.sleep(0)
+        await monitor.shutdown()
+        assert monitor._tasks == {"slow": task}
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert "slow" not in monitor._tasks
+    finally:
+        monitor._tasks.pop("slow", None)
+
+
+async def test_shutdown_does_not_cancel_a_task_inside_finalize() -> None:
+    release = asyncio.Event()
+
+    async def finalizing() -> None:
+        await release.wait()  # writing its terminal state
+
+    task = asyncio.create_task(finalizing())
+    task.add_done_callback(lambda _t: monitor._tasks.pop("fin", None))
+    monitor._tasks["fin"] = task
+    monitor._finalizing.add(task)
+    try:
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(monitor.shutdown())
+        await asyncio.sleep(0.05)
+        assert not task.cancelled()
+        assert not task.done()
+        release.set()
+        await waiter
+        await task
+    finally:
+        monitor._finalizing.discard(task)
+        monitor._tasks.pop("fin", None)
+
+
+async def test_cancel_monitor_hands_a_foreign_loop_task_to_its_own_loop(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "CANCEL_WAIT_S", 30.0)
+    foreign_loop = asyncio.new_event_loop()
+    foreign = foreign_loop.create_future()  # stands in for a task of another loop
+    monitor._tasks["far"] = foreign  # type: ignore[assignment]
+    try:
+        assert await asyncio.wait_for(monitor.cancel_monitor("far"), 5) == monitor.CANCELLED
+        assert not foreign.cancelled()  # only its own loop may cancel it: queued, not run here
+    finally:
+        monitor._tasks.pop("far", None)
+        foreign_loop.close()
+
+
+async def test_cancel_monitor_does_not_interrupt_a_task_inside_finalize(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "CANCEL_WAIT_S", 0.05)
+    release = asyncio.Event()
+    cancelled: list[bool] = []
+
+    async def finalizing() -> None:
+        try:
+            await release.wait()  # writing its terminal state
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    task = asyncio.create_task(finalizing())
+    monitor._tasks["fin2"] = task
+    monitor._finalizing.add(task)
+    try:
+        await asyncio.sleep(0)
+        assert await monitor.cancel_monitor("fin2") == monitor.ALREADY_FINISHING
+        assert cancelled == []
+        assert not task.done()
+        release.set()
+        await task
+    finally:
+        monitor._finalizing.discard(task)
+        monitor._tasks.pop("fin2", None)
+
+
+async def test_cancel_monitor_drops_an_entry_whose_loop_closed_without_raising(
+    db: Persistence,
+) -> None:
+    closed_loop = asyncio.new_event_loop()
+    stale = closed_loop.create_future()
+    closed_loop.close()
+    monitor._tasks["gone"] = stale  # type: ignore[assignment]
+    monitor._finalizing.add(stale)  # type: ignore[arg-type]
+    try:
+        assert await monitor.cancel_monitor("gone") == monitor.NO_TASK
+        assert "gone" not in monitor._tasks
+        assert stale not in monitor._finalizing
+    finally:
+        monitor._tasks.pop("gone", None)
+        monitor._finalizing.discard(stale)  # type: ignore[arg-type]
+
+
+async def test_cancel_monitor_survives_the_owner_loop_closing_meanwhile(db: Persistence) -> None:
+    class _RacyLoop:
+        def is_closed(self) -> bool:
+            return False  # not yet closed when checked ...
+
+        def call_soon_threadsafe(self, *args: object) -> None:
+            raise RuntimeError("Event loop is closed")  # ... closed by the time it is used
+
+    class _RacyTask:
+        def done(self) -> bool:
+            return False
+
+        def get_loop(self) -> _RacyLoop:
+            return _RacyLoop()
+
+        def cancel(self) -> None:
+            raise AssertionError("must not be called from a foreign thread")
+
+    racy = _RacyTask()
+    monitor._tasks["racy"] = racy  # type: ignore[assignment]
+    try:
+        assert await monitor.cancel_monitor("racy") == monitor.NO_TASK
+        assert "racy" not in monitor._tasks
+    finally:
+        monitor._tasks.pop("racy", None)
+
+
+async def test_shutdown_purges_stale_tasks_from_the_finalizing_set() -> None:
+    closed_loop = asyncio.new_event_loop()
+    stale = closed_loop.create_future()
+    closed_loop.close()
+    monitor._tasks["stale2"] = stale  # type: ignore[assignment]
+    monitor._finalizing.add(stale)  # type: ignore[arg-type]
+    try:
+        await monitor.shutdown()
+        assert "stale2" not in monitor._tasks
+        assert stale not in monitor._finalizing  # no strong reference is left behind
+    finally:
+        monitor._tasks.pop("stale2", None)
+        monitor._finalizing.discard(stale)  # type: ignore[arg-type]
+
+
 async def test_bad_regex_is_error(db: Persistence, tmp_path: Path) -> None:
     resp = await start(db, log_path=str(tmp_path / "logs" / "a.log"), patterns=["("], until="x")
     assert resp.status == "error"
@@ -747,6 +927,114 @@ async def test_reconcile_orphans_kills_pidless_running_jobs(
     assert real is not None
     assert real["status"] == "running"
     assert monitor.reconcile_orphans(db) == 0
+
+
+# --------------------------------------------------------------------------
+# PR #271 round 9: idempotent cancellation, unstarted monitors, finalizer-owned status
+# --------------------------------------------------------------------------
+
+
+def _call_decision(db: Persistence, telemetry_id: str) -> str:
+    with db._write_conn() as conn:
+        row = conn.execute("SELECT decision FROM shell_calls WHERE id = ?", (telemetry_id,))
+        return str(row.fetchone()["decision"])
+
+
+async def test_a_second_cancellation_does_not_cut_the_drain_wait_short() -> None:
+    """M6a: a repeated kill or a shutdown while the drain is in flight must not let the terminal
+    event and the file close race the log worker."""
+    import threading
+
+    release = threading.Event()
+    mon = monitor._Monitor.__new__(monitor._Monitor)
+    mon._drain_log = lambda: release.wait(5) and False  # type: ignore[method-assign]
+    task = asyncio.create_task(mon._drain_async())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    task.cancel()  # the second request, while the first one drains
+    await asyncio.sleep(0.1)
+    assert not task.done()  # still waiting for the in-flight read
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_repeated_cancel_requests_are_one_cancellation() -> None:
+    cancels: list[bool] = []
+
+    async def wait_forever() -> None:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancels.append(True)
+            await asyncio.sleep(0.05)  # draining
+            raise
+
+    task = asyncio.create_task(wait_forever())
+    await asyncio.sleep(0)
+    monitor._cancel_once(task)
+    await asyncio.sleep(0.01)
+    monitor._cancel_once(task)  # a second kill while the first one drains: no second cancel
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancels == [True]
+
+
+async def test_shutdown_before_the_first_step_finalizes_the_rows(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M7a: a monitor cancelled before its coroutine ever ran still gets its terminal event,
+    its job row and its audit row closed."""
+    fake_systemctl(monkeypatch, props())
+    resp = await start(db, unit="forever")
+    assert resp.job_id is not None
+    task = monitor._tasks[resp.job_id]
+    await monitor.shutdown()  # no await since the start: the task has not run its first step
+    assert task.cancelled()
+    job = db.get_job(resp.job_id)
+    assert job is not None
+    assert job["status"] == "killed"
+    assert terminal(monitor.read_events(resp.events_path or ""))["state"] == "killed"
+    assert _call_decision(db, job["telemetry_id"]) == "executed"
+    assert resp.job_id not in monitor._tasks
+
+
+async def test_kill_before_the_first_step_is_finalized_by_the_callback_not_the_caller(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_systemctl(monkeypatch, props())
+    resp = await start(db, unit="forever")
+    assert resp.job_id is not None
+    assert await monitor.cancel_monitor(resp.job_id) == monitor.CANCELLED
+    job = db.get_job(resp.job_id)
+    assert job is not None
+    assert job["status"] == "killed"
+    assert _call_decision(db, job["telemetry_id"]) == "executed"
+
+
+async def test_kill_of_a_finalizing_monitor_leaves_the_row_to_its_finalizer(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M5a: the finalizer commits its own outcome; shell_kill neither cancels it nor writes
+    'killed' over it, and reports that nothing was killed."""
+    fake_systemctl(monkeypatch, props())
+    resp = await start(db, unit="forever")
+    assert resp.job_id is not None
+    await asyncio.sleep(0.05)
+    task = monitor._tasks[resp.job_id]
+    monitor._finalizing.add(task)
+    try:
+        result = await server_module.shell_kill_route(ShellKillRequest(job_id=resp.job_id))
+        assert result.killed is False
+        assert "finishing" in (result.reason or "")
+        assert not task.cancelled()
+        job = db.get_job(resp.job_id)
+        assert job is not None
+        assert job["status"] == "running"
+    finally:
+        monitor._finalizing.discard(task)
+        await monitor.cancel_monitor(resp.job_id)
 
 
 def test_read_events_caps_to_most_recent(tmp_path: Path) -> None:

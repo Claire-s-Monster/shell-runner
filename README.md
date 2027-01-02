@@ -552,6 +552,62 @@ pixi run -e dev pytest tests/integration/test_unit_systemd_smoke.py -v -m system
 It is selected by the `systemd` pytest marker, deselected by default, and skips
 itself if no user manager is reachable.
 
+## Job cgroups (#270)
+
+Jobs no longer share the server's cgroup, so job memory pressure cannot throttle the
+server's event loop. Layout:
+
+```
+user@1000.service
+├── app.slice/shell-runner.service      server only (MemoryLow/High/Max in override.conf)
+└── sr.slice                            CPUWeight=50
+    ├── sr-jobs.slice                   MemoryHigh=3G, MemoryMax=4G
+    │   └── run-*.scope                 one per inline/background job
+    └── sr-detached.slice               MemoryMax=12G
+        └── sr-job-<id>.service         detach=true units (own 8G MemoryMax)
+```
+
+Inline and background jobs are spawned as `systemd-run --user --scope --quiet --collect
+--slice=sr-jobs.slice -- <argv>`. The scope is registered and the command is exec'd in place
+(same PID), so pipes, pgid and the server's sandbox are unchanged. Classification, audit and
+telemetry still see the original command; only the spawned argv is wrapped. Detached units get
+`--slice=sr-detached.slice`.
+
+Environment variables:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHELL_RUNNER_JOB_SCOPE` | `1` | `0` disables the scope wrapper |
+| `SHELL_RUNNER_JOB_SLICE` | `sr-jobs.slice` | slice for inline/background scopes |
+| `SHELL_RUNNER_DETACHED_SLICE` | `sr-detached.slice` | slice for detached units |
+
+Invalid slice names fall back to the default with a warning.
+
+Fallback mode: if scopes are wanted but `systemd-run` or the user bus is missing, the mode is
+`fallback`: one warning is logged and jobs run unwrapped in the server cgroup. At first use a
+bounded (5 s) probe scope (`/bin/true`) must succeed. At runtime the mode changes only when
+`systemd-run` vanishes (retried once unwrapped, since nothing ran) or a scope fails to register
+and a trusted probe (at most once per 60 s) fails too; job output never decides the mode. `shell_health` reports `job_scope: {mode: on|fallback|off, job_slice,
+detached_slice}`.
+
+Deploy: `scripts/install-systemd.sh` installs the service, its drop-ins and the three slice
+templates (`sr.slice`, `sr-jobs.slice`, `sr-detached.slice`) and reloads the user daemon; then
+`systemctl --user restart shell-runner`.
+
+Lifecycle and safety: each scope is named `sr-run-<id>.scope` (description `shell-runner job
+<id>`, never the command) and is bound to the server (`BindsTo=`/`After=` its service, found from
+`/proc/self/cgroup` or `SHELL_RUNNER_SERVER_UNIT`; omitted with a warning when neither yields a
+user-manager `.service`), so stopping the server stops its jobs; jobs left `running` by a previous
+server are marked `killed` at startup. Inside the scope a gate waits for the server's go-ahead,
+sent only after the scope is registered and the approval guards re-passed. On timeout or kill the
+whole scope is SIGKILLed, and the final pipe drain is bounded (5 s). `systemd-run` and
+`systemctl` are taken only from root-owned, non-writable `/usr/bin` or `/bin`. The scope sets
+`INVOCATION_ID`, which the gate removes again.
+
+Limits: no `IOWeight` (the `io` controller is not delegated to the user manager); host-wide
+memory protection needs a root drop-in on `user@1000.service`; `MemoryLow` on the server is
+best effort; each scoped job adds about 150-200 ms of latency.
+
 ## Sandbox (ProtectSystem=strict)
 
 Detached job units and the service itself run with `ProtectSystem=strict`: the

@@ -49,6 +49,7 @@ from . import (
     decide_path,
     decide_server,
     executor,
+    job_scope,
     monitor,
     offload,
     path_guard,
@@ -106,6 +107,7 @@ from .models import (
     GetPendingRequest,
     GetPendingResponse,
     HealthResponse,
+    JobScopeHealth,
     ObserveRequest,
     ObserveResponse,
     PendingPromptDetail,
@@ -1095,6 +1097,10 @@ async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         orphaned = await asyncio.to_thread(monitor.reconcile_orphans, db)
         if orphaned:
             logger.info("Marked %d orphaned monitor job(s) killed (server_restarted)", orphaned)
+        await asyncio.to_thread(job_scope.mode)  # run the blocking scope probe off the event loop
+        stale = await asyncio.to_thread(executor.reconcile_process_jobs, db)
+        if stale:
+            logger.info("Marked %d orphaned background job(s) killed (server_restarted)", stale)
         await _reconcile_units()  # detached units survive restarts; settle any that finished
         await asyncio.to_thread(_gc_script_store)  # copies of rules revoked while it was down
 
@@ -1154,6 +1160,34 @@ def _inline_budget_divert_note(*, budget: int, job_id: str, timeout_s: int) -> s
         f"as job {job_id} — poll shell_status(job_id) for output. Its own timeout_s="
         f"{timeout_s} still applies."
     )
+
+
+async def _close_unstarted_row(
+    pending: asyncio.Future[None],
+    telemetry_id: str,
+    t0: float,
+    decision_path: list[str] | None,
+) -> None:
+    """Close the shell_calls row of a call that never reached a watcher: wait until its audit
+    insert (`pending`, possibly still in flight after a cancellation) settled, then finalize it
+    as failed. Shielded; a no-op when the row is missing or something closed it already."""
+    with contextlib.suppress(BaseException):
+        await asyncio.shield(pending)
+    with contextlib.suppress(Exception):
+        await asyncio.shield(
+            asyncio.to_thread(
+                db.finalize_call,
+                telemetry_id,
+                decision="failed",
+                exit_code=None,
+                stdout_bytes=0,
+                stderr_bytes=0,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                decision_path=decision_path,
+                only_if_running=True,
+                append_path=None if decision_path is not None else ("start_failed",),
+            )
+        )
 
 
 async def _prewrite_inline_budget_telemetry(
@@ -1274,6 +1308,9 @@ async def _run_with_inline_budget(
     shell_calls row committed for telemetry_id before calling this function
     (see _prewrite_inline_budget_telemetry) — execute_background() below
     creates a jobs row with an immediate FK on shell_calls(id).
+
+    A true inline run cancelled meanwhile (the client went away) cancels its launch: the
+    worker thread may still be running, but it never releases the payload afterwards.
     """
     budget = inline_budget_s()
     if budget <= 0 or req.timeout_s <= budget:
@@ -1283,16 +1320,22 @@ async def _run_with_inline_budget(
         if epoch_guard is not None:
             guard_kwargs["epoch_guard"] = epoch_guard
         guard_kwargs.update(seal_kwargs or {})
-        return (
-            await asyncio.to_thread(
-                execute,
-                command=req.command,
-                cwd=req.cwd,
-                timeout_s=req.timeout_s,
-                **guard_kwargs,
-            ),
-            None,
-        )
+        gate = job_scope.ReleaseGate()
+        try:
+            return (
+                await asyncio.to_thread(
+                    execute,
+                    command=req.command,
+                    cwd=req.cwd,
+                    timeout_s=req.timeout_s,
+                    cancel=gate,
+                    **guard_kwargs,
+                ),
+                None,
+            )
+        except asyncio.CancelledError:
+            gate.cancel()
+            raise
     job_id = await execute_background(
         command=req.command,
         cwd=req.cwd,
@@ -1598,6 +1641,7 @@ async def _execute_approved_command(
     ):
         return await _reprompt_script_changed(req, recheck_cls, t0, prompt)
 
+    grant_rule = await _grant_rule_of(prompt)
     return await _dispatch_approved(
         req,
         _DispatchContext(
@@ -1612,6 +1656,7 @@ async def _execute_approved_command(
             flagged=int(recheck_cls.flagged),
             flag_notes=recheck_cls.flag_notes,
             approval_id=prompt["id"],
+            grant_rule=grant_rule,
             script_stats=consumed_stats or None,
             script_paths=consumed_paths or None,
         ),
@@ -1619,6 +1664,19 @@ async def _execute_approved_command(
         catalog_writer,
         t0,
         approval_consumed=True,
+    )
+
+
+async def _grant_rule_of(prompt: dict) -> ApprovalRuleMatch | None:
+    """The persistent script rule a consumed approve_script prompt created (None: the grant
+    was approve_once, no rule behind it). The epoch is read before the rule is looked up, so a
+    revocation in between is seen by the final check at the gate release."""
+    epoch = await asyncio.to_thread(db.rule_epoch)
+    created = await asyncio.to_thread(db.script_approval_of_prompt, prompt["id"])
+    if created is None:
+        return None
+    return ApprovalRuleMatch(
+        "script", int(created["id"]), prompt["normalized_template"], "honoured", epoch
     )
 
 
@@ -1641,6 +1699,9 @@ class _DispatchContext:
     flagged: int
     approval_id: str | None = None  # consumed pending_prompts row, restored on a cap refusal
     approval_rule: ApprovalRuleMatch | None = None  # template/verb rule that promoted it (#104)
+    # the script rule an approve_script prompt created (its consumed grant's first run), with the
+    # epoch read before it was looked up: guarded at the gate release like approval_rule
+    grant_rule: ApprovalRuleMatch | None = None
     # approve_script (#153): descriptor stats of the pinned files, re-checked after the spawn
     script_stats: script_pin.StatMap | None = None
     script_paths: dict[str, str] | None = None  # the pinned {realpath: sha256}, re-hashed too
@@ -1750,27 +1811,45 @@ def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[
     writable after the last check stops the run (issue #157)."""
     rule = ctx.approval_rule
     if rule is None or rule.epoch is None:
+        # the first run of a consumed approve_script grant: the rule that grant created is
+        # guarded like a reusable one (None: approve_once, nothing persistent behind it)
+        rule = ctx.grant_rule
+    if rule is None or rule.epoch is None:
         return None
     seen = [rule.epoch]  # the newest epoch at which this rule was known to be active
 
-    def guard() -> bool:
+    def precheck() -> bool:
+        # the environment check (spawn PATH included) does filesystem and NSS lookups without a
+        # bound: it runs before the revocation barrier, never inside it (#270)
+        return not (
+            rule.kind == "script"
+            and command is not None
+            and script_pin.env_altering_reason(command) is not None
+        )
+
+    def active(conn: Any) -> bool:
+        if conn is None:
+            return db.rule_still_active(rule.kind, rule.rule_id)
+        return db.rule_still_active(rule.kind, rule.rule_id, conn)
+
+    def guard(conn: Any = None) -> bool:
+        # `conn`: the revocation barrier's own connection (no second one under its lock)
         # issue #155: an older instance's deny of a script rule's source prompt leaves the
         # epoch alone, so a script rule is checked on every call.
         if rule.kind == "script":
-            if command is not None and script_pin.env_altering_reason(command) is not None:
-                return False
-            return db.rule_still_active(rule.kind, rule.rule_id)
-        current = db.rule_epoch()
+            return active(conn)
+        current = db.rule_epoch() if conn is None else db.rule_epoch(conn)
         if current == seen[0]:
             return True
         # Some rule was revoked: only block if it was this one (rules are never updated in
         # place, so the row id alone identifies it).
-        if not db.rule_still_active(rule.kind, rule.rule_id):
+        if not active(conn):
             return False
         seen[0] = current
         return True
 
-    return guard
+    # the final check before a gated payload starts runs under the db write lock (#270)
+    return executor.RevocationGuard(guard, db.revocation_barrier, precheck, db.rule_epoch)
 
 
 async def _rematch_rule(req: ExecuteRequest, rule: ApprovalRuleMatch) -> ApprovalRuleMatch | None:
@@ -1930,13 +2009,16 @@ async def _dispatch_approved(
                 if ctx.approval_id is not None:
                     await asyncio.to_thread(db.restore_approval, ctx.approval_id)
                 raise _detach_cap_error(cap)
-            await _record(
-                telemetry_id,
-                _written_row("running", None, [*ctx.decision_path, "detached"]),
-                wait=True,
+            insert = asyncio.ensure_future(
+                _record(
+                    telemetry_id,
+                    _written_row("running", None, [*ctx.decision_path, "detached"]),
+                    wait=True,
+                )
             )
-            await _upsert_catalog()
             try:
+                await asyncio.shield(insert)
+                await _upsert_catalog()
                 await execute_detached(
                     db,
                     job_id,
@@ -1947,17 +2029,13 @@ async def _dispatch_approved(
                     agent_id=req.agent_id,
                 )
             except BaseException:
-                # The unit never started: do not leave the pre-written row 'running'.
-                await asyncio.to_thread(
-                    db.finalize_call,
+                # The unit never started (or was stopped): do not leave the pre-written row
+                # 'running', whichever step failed or was cancelled.
+                await _close_unstarted_row(
+                    insert,
                     telemetry_id,
-                    decision="failed",
-                    exit_code=None,
-                    stdout_bytes=0,
-                    stderr_bytes=0,
-                    duration_ms=int((time.monotonic() - t0) * 1000),
-                    decision_path=[*ctx.decision_path, "detached", "start_failed"],
-                    only_if_running=True,
+                    t0,
+                    [*ctx.decision_path, "detached", "start_failed"],
                 )
                 raise
         return ExecuteResponse(
@@ -1985,23 +2063,32 @@ async def _dispatch_approved(
         return refused
     if req.run_in_background or req.output_mode == "file":
         telemetry_id = str(uuid.uuid4())
-        await _record(
-            telemetry_id,
-            _written_row("running", None, [*ctx.decision_path, "background"]),
-            wait=True,
+        insert = asyncio.ensure_future(
+            _record(
+                telemetry_id,
+                _written_row("running", None, [*ctx.decision_path, "background"]),
+                wait=True,
+            )
         )
-        await _upsert_catalog()
-        job_id = await execute_background(
-            command=req.command,
-            cwd=req.cwd,
-            timeout_s=req.timeout_s,
-            telemetry_id=telemetry_id,
-            agent_id=req.agent_id,
-            persistence=db,
-            pin_guard=_pin_guard(ctx, sealed_path=sealed_path),
-            epoch_guard=_epoch_guard(ctx, req.command),
-            **seal_kwargs,
-        )
+        try:
+            await asyncio.shield(insert)
+            await _upsert_catalog()
+            job_id = await execute_background(
+                command=req.command,
+                cwd=req.cwd,
+                timeout_s=req.timeout_s,
+                telemetry_id=telemetry_id,
+                agent_id=req.agent_id,
+                persistence=db,
+                pin_guard=_pin_guard(ctx, sealed_path=sealed_path),
+                epoch_guard=_epoch_guard(ctx, req.command),
+                **seal_kwargs,
+            )
+        except BaseException:
+            # the row is owned from its first write: a cancellation between the insert and the
+            # spawn must not leave it running with no watcher (no-op if a cleanup closed it)
+            await _close_unstarted_row(insert, telemetry_id, t0, None)
+            raise
         return ExecuteResponse(
             decision="running",
             tier=ctx.final_tier,
@@ -2019,27 +2106,39 @@ async def _dispatch_approved(
     telemetry_id = str(uuid.uuid4())
     budget = inline_budget_s()
     over_budget = budget > 0 and req.timeout_s > budget
+    prewrite: asyncio.Future[None] | None = None
     if over_budget:
         # issue #46 — must run before _run_with_inline_budget can reach
         # execute_background(); see _prewrite_inline_budget_telemetry docstring.
-        await _prewrite_inline_budget_telemetry(
-            req=req,
-            telemetry_id=telemetry_id,
-            telemetry_writer=telemetry_writer,
-            catalog_writer=catalog_writer,
-            normalized_template=ctx.template,
-            command_tier=ctx.command_tier,
-            final_tier=ctx.final_tier,
-            catalog_tier=ctx.final_tier,
-            matched_rule_pattern=ctx.matched_rule_pattern,
-            matched_rule_category=ctx.matched_rule_category,
-            decision_path=[*ctx.decision_path, "background", "inline_budget_divert"],
-            duration_ms=int((time.monotonic() - t0) * 1000),
-            protected_path_match=ctx.protected_path_match,
-            flagged=ctx.flagged,
-            approval_rule=ctx.approval_rule,
+        prewrite = asyncio.ensure_future(
+            _prewrite_inline_budget_telemetry(
+                req=req,
+                telemetry_id=telemetry_id,
+                telemetry_writer=telemetry_writer,
+                catalog_writer=catalog_writer,
+                normalized_template=ctx.template,
+                command_tier=ctx.command_tier,
+                final_tier=ctx.final_tier,
+                catalog_tier=ctx.final_tier,
+                matched_rule_pattern=ctx.matched_rule_pattern,
+                matched_rule_category=ctx.matched_rule_category,
+                decision_path=[*ctx.decision_path, "background", "inline_budget_divert"],
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                protected_path_match=ctx.protected_path_match,
+                flagged=ctx.flagged,
+                approval_rule=ctx.approval_rule,
+            )
         )
+        try:
+            await asyncio.shield(prewrite)
+        except BaseException:
+            # cancelled or failed with the audit insert possibly still pending: close it
+            # once it landed (its catalog upsert may still fail after the row was written)
+            await _close_unstarted_row(prewrite, telemetry_id, t0, None)
+            raise
 
+    # execute_background (the only step of an over-budget call that precedes a watcher) closes
+    # the pre-written row itself when its start fails or is cancelled
     exec_result, diverted_job_id = await _run_with_inline_budget(
         req=req,
         telemetry_id=telemetry_id,
@@ -4536,7 +4635,11 @@ async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
     if job["kind"] == "monitor":
         # shell_monitor job: an asyncio task, not a process. The task writes its own
         # terminal "killed" event; with no live task (e.g. after a restart) just mark it.
-        if not await monitor.cancel_monitor(body.job_id, db):
+        outcome = await monitor.cancel_monitor(body.job_id)
+        if outcome == monitor.ALREADY_FINISHING:
+            # the watcher owns the row and is committing its own outcome: no kill to report
+            return ShellKillResponse(killed=False, reason="monitor already finishing")
+        if outcome == monitor.NO_TASK:
             await asyncio.to_thread(
                 db.update_job_status,
                 body.job_id,
@@ -4551,33 +4654,62 @@ async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
     # The row was confirmed "running" above with no await since, and the first
     # signal below is sent before kill_job_process first yields, so job["pid"]
     # still belongs to this job (no recycled pid/pgid of a finished job).
-    # issue #46 — record who killed it: the job id goes into an in-memory,
-    # process-local registry (jobs are owned by the process that spawned them,
-    # so there is deliberately no cross-process mechanism), then we signal, and
-    # only afterwards write "killed" conditionally on the row still being
-    # non-terminal. _watch() (executor.py) records "killed" too, instead of a
-    # failed/exit-code status, if it sees the exit first; the first write wins.
-    # Nothing is persisted before the signal, so a crash or signal failure
-    # leaves a truthful "running" row and needs no rollback.
-    executor.mark_kill_requested(body.job_id)
+    # issue #46 — record who killed it: once an ENDING signal was delivered (the executor calls
+    # back right after the first signal landed, with no await in between) the job id goes into
+    # an in-memory, process-local registry (jobs are owned by the process that spawned them,
+    # so there is deliberately no cross-process mechanism), and only afterwards "killed" is
+    # written conditionally on the row still being non-terminal. _watch() (executor.py)
+    # records "killed" too, instead of a failed/exit-code status, if it sees the exit first; the
+    # first write wins. A signal that is not an ending one (SIGCONT, SIGUSR1, ...) marks
+    # nothing: if it still ends the process, the watcher records the real outcome. Nothing is
+    # persisted before the signal, so a crash or signal failure leaves a truthful "running" row
+    # and needs no rollback.
+    ending = executor.is_ending_signal(sig)
+    marked = False
+
+    def delivered() -> None:
+        nonlocal marked
+        if ending:
+            executor.mark_kill_requested(body.job_id)
+            marked = True
+
     try:
         try:
-            escalated = await executor.kill_job_process(job["pid"], sig)
+            escalated = await executor.kill_job_process(
+                body.job_id, job["pid"], sig, on_delivered=delivered
+            )
+        except executor.JobIdentityError as exc:
+            # the process behind the job could not be identified: nothing was signalled, so
+            # the row stays running (neither a confirmed exit nor a kill)
+            logger.warning("shell_kill of job %s not attempted: %s", body.job_id, exc)
+            return ShellKillResponse(killed=False, reason=f"job identity not verifiable: {exc}")
         except ProcessLookupError:
-            await _record_killed(body.job_id, job["status"])
-            return ShellKillResponse(killed=True, reason="process already gone, status updated")
+            # nothing was delivered: that is no kill, the watcher records how the job ended
+            return ShellKillResponse(
+                killed=False, sig=body.sig, reason="process already gone; signal not delivered"
+            )
         except asyncio.CancelledError:
             # The group was already SIGKILLed on cancellation (see
             # executor._wait_group_gone_async); record it from a worker thread
             # without awaiting (the registry is cleared below, so _watch() would
             # otherwise record a failed/exit-code status).
-            asyncio.get_running_loop().run_in_executor(
-                None, _record_killed_best_effort, body.job_id, job["status"]
-            )
+            if marked:
+                asyncio.get_running_loop().run_in_executor(
+                    None, _record_killed_best_effort, body.job_id, job["status"]
+                )
             raise
+        if not ending:
+            # e.g. SIGSTOP/SIGCONT: delivered, the job's own outcome (it may still end from
+            # it) is recorded by its watcher, never as a kill
+            return ShellKillResponse(
+                killed=False,
+                sig=body.sig,
+                reason="signal delivered; not an ending signal, the job's outcome is its own",
+            )
         await _record_killed(body.job_id, job["status"])
     finally:
-        executor.clear_kill_requested(body.job_id)
+        if marked:
+            executor.clear_kill_requested(body.job_id)
     logger.info(
         "shell_kill terminated job %s (pid %d) with %s (escalated=%s)",
         body.job_id,
@@ -4614,6 +4746,7 @@ async def health_route() -> HealthResponse:
         event_loop_lag_ms=offload.event_loop_lag_ms(),
         classify_inflight=inflight,
         classify_queued=offload.classify_queued(),
+        job_scope=JobScopeHealth.model_validate(job_scope.health()),
     )
 
 

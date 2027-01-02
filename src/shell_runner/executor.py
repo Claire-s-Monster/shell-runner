@@ -31,9 +31,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from . import script_store
+from . import job_scope, script_store
 from .models import MAX_TIMEOUT_S
 from .unit_runner import (
     UNPARSEABLE_RESULT,
@@ -48,6 +48,8 @@ from .unit_runner import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
+    from typing import IO
 
     from .persistence import Persistence
 
@@ -465,6 +467,140 @@ def _guard_stop_message(
     if pin_guard is not None and not pin_guard():
         return PIN_CHANGED_MESSAGE
     return None
+
+
+class RevocationGuard:
+    """An epoch guard whose final check can be serialized against revocation commits.
+
+    barrier() (Persistence.revocation_barrier) holds the database write lock: while it is held
+    no revocation, from this process or another one on the same database, can commit.
+
+    The check is split: `precheck` (filesystem / NSS lookups, unbounded) runs before the
+    barrier; `check` (the cheap database revocation check) is all that runs inside it.
+
+    `epoch` (the revocation counter, any rule or trusted-PATH-dir revocation bumps it) is read
+    before the precheck and compared again under the barrier: if it moved, the precheck may
+    be stale (a PATH-trust revocation commits no script-rule change), so it is redone.
+
+    The barrier yields the connection that holds the write lock (or None); the checks run
+    inside it take that connection, so they open no second one while the lock is held.
+    """
+
+    def __init__(
+        self,
+        check: Callable[..., bool],
+        barrier: Callable[[], AbstractContextManager[Any]],
+        precheck: Callable[[], bool] | None = None,
+        epoch: Callable[..., int] | None = None,
+    ) -> None:
+        self._check = check
+        self._precheck = precheck
+        self._epoch = epoch
+        self.barrier = barrier
+
+    def epoch(self, conn: Any = None) -> int | None:
+        """The revocation epoch (None: the guard has no counter and is never retried). `conn`:
+        the barrier's connection, when called inside it."""
+        if self._epoch is None:
+            return None
+        return self._epoch() if conn is None else self._epoch(conn)
+
+    def precheck(self) -> bool:
+        """The part of the guard that may touch the filesystem or NSS: never call it with the
+        barrier held."""
+        return self._precheck is None or self._precheck()
+
+    def locked_check(self, conn: Any = None) -> bool:
+        """The cheap database check, the only part that may run inside the barrier (`conn`:
+        the barrier's connection)."""
+        return self._check() if conn is None else self._check(conn)
+
+    def __call__(self) -> bool:
+        return self.precheck() and self._check()
+
+
+_FINAL_CHECK_ATTEMPTS = 3  # precheck rounds when the revocation epoch keeps moving
+
+
+class _EpochMoved:
+    """A revocation committed between the precheck and the barrier: redo the precheck."""
+
+
+_EPOCH_MOVED = _EpochMoved()
+
+
+def _final_check(
+    epoch_guard: RevocationGuard, action: Callable[[], None] | None = None
+) -> str | None:
+    """The guard's pre-check, then its database check and `action` under the barrier
+    (blocking: off the event loop). Returns the stop message (None: allowed, action ran).
+
+    The epoch is read before the precheck and verified under the barrier; when it moved, the
+    barrier is left, the precheck rerun, and the round retried (bounded: then the run is
+    refused as revoked). Any failure fails closed, unless `action` already ran (the barrier
+    only failed to end). `action` must not spawn anything: it runs under the database lock.
+    """
+    for _ in range(_FINAL_CHECK_ATTEMPTS):
+        try:
+            seen = epoch_guard.epoch()
+            if not epoch_guard.precheck():
+                return RULE_REVOKED_MESSAGE
+        except Exception:
+            logger.exception("rule epoch guard failed; stopping the run (fail closed)")
+            return GUARD_ERROR_MESSAGE
+        outcome = _locked_check(epoch_guard, action, seen)
+        if not isinstance(outcome, _EpochMoved):
+            return outcome
+    logger.warning("revocation epoch kept moving; stopping the run (fail closed)")
+    return RULE_REVOKED_MESSAGE
+
+
+def _locked_check(
+    epoch_guard: RevocationGuard, action: Callable[[], None] | None, seen: int | None
+) -> str | None | _EpochMoved:
+    """One barrier round of _final_check."""
+    done = False
+    try:
+        with epoch_guard.barrier() as conn:
+            if seen is not None and epoch_guard.epoch(conn) != seen:
+                return _EPOCH_MOVED
+            if not epoch_guard.locked_check(conn):
+                return RULE_REVOKED_MESSAGE
+            if action is not None:
+                action()
+                done = True
+    except Exception:
+        if done:  # the payload was handed over; only ending the barrier failed
+            logger.exception("revocation barrier failed after the release")
+            return None
+        logger.exception("revocation barrier failed; stopping the run (fail closed)")
+        return GUARD_ERROR_MESSAGE
+    return None
+
+
+def _release_guarded(
+    launch: job_scope.Launch, epoch_guard: Callable[[], bool] | None
+) -> str | None:
+    """The final epoch check and the gate release as one step (blocking: off the event loop).
+
+    Under the guard's revocation barrier a revocation either committed before the check (the
+    run is refused, the payload never starts) or commits after the payload was handed over.
+    The frame minus its terminator is written before the barrier, so the db write lock is
+    held only for the check and a 1-byte write. Returns the stop message (None: released).
+    A guard without a barrier cannot be serialized against revocations: a gated payload is
+    never released on its word (fail closed).
+    """
+    launch.prewrite()  # a stalled gate times out here, outside the lock (abandoned: exits 126)
+    if isinstance(epoch_guard, RevocationGuard):
+        return _final_check(epoch_guard, launch.release)
+    if epoch_guard is None:
+        launch.release()
+        return None
+    message = _guard_stop_message(None, epoch_guard)
+    if message is None:
+        logger.error("epoch guard has no revocation barrier; stopping the run (fail closed)")
+        return GUARD_ERROR_MESSAGE
+    return message
 
 
 OUTPUT_HEAD_BYTES = 4096
@@ -1128,7 +1264,7 @@ def _child_pgid(pid: int) -> int | None:
     return None if pid == os.getpgrp() else pid
 
 
-def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
+def _terminate_group_sync(proc: subprocess.Popen[bytes], unit: str | None = None) -> None:
     """SIGTERM the process group led by proc, then SIGKILL it if still alive
     after TERMINATE_GRACE_S.
 
@@ -1138,8 +1274,17 @@ def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
     reaps the child; polling with os.kill(pid, 0) instead would report a
     reaped-but-not-yet-collected zombie as "still alive" for the whole grace
     window. Callers still call communicate() afterwards to drain any
-    buffered pipe output.
+    buffered pipe output. A scoped job's whole scope (`unit`, the launch's own) is SIGKILLed
+    afterwards (bounded), so descendants in other process groups cannot outlive it.
     """
+    try:
+        _terminate_pgid_sync(proc)
+    finally:
+        if unit is not None:
+            job_scope.kill_scope(unit)
+
+
+def _terminate_pgid_sync(proc: subprocess.Popen[bytes]) -> None:
     pgid = _child_pgid(proc.pid)  # == pid; valid even once the leader is reaped
     deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
@@ -1157,13 +1302,22 @@ def _terminate_group_sync(proc: subprocess.Popen[bytes]) -> None:
         time.sleep(_GROUP_POLL_S)
 
 
-async def _terminate_group_async(proc: asyncio.subprocess.Process) -> None:
+async def _terminate_group_async(proc: asyncio.subprocess.Process, unit: str | None = None) -> None:
     """Async counterpart of _terminate_group_sync for the background job path.
 
     SIGTERM the process group led by proc, wait (bounded by TERMINATE_GRACE_S)
     for the whole group to exit, then SIGKILL it if any member remains.
-    Callers must still await proc.wait() afterwards to finish reaping.
+    Callers must still await proc.wait() afterwards to finish reaping. A scoped job's whole
+    scope (`unit`, the launch's own) is SIGKILLed afterwards (bounded), so descendants in
+    other groups cannot outlive it.
     """
+    try:
+        await _terminate_pgid_proc_async(proc)
+    finally:
+        await _kill_scope_of(unit)
+
+
+async def _terminate_pgid_proc_async(proc: asyncio.subprocess.Process) -> None:
     pgid = _child_pgid(proc.pid)  # == pid; valid even once the leader is reaped
     deadline = time.monotonic() + TERMINATE_GRACE_S
     _signal_group(proc.pid, signal.SIGTERM)
@@ -1181,7 +1335,13 @@ async def _terminate_group_async(proc: asyncio.subprocess.Process) -> None:
     await _wait_group_gone_async(pgid, deadline, log_denied=True)
 
 
-async def _wait_group_gone_async(pgid: int, deadline: float, *, log_denied: bool = False) -> bool:
+async def _wait_group_gone_async(
+    pgid: int,
+    deadline: float,
+    *,
+    log_denied: bool = False,
+    still_job: Callable[[], bool] | None = None,
+) -> bool:
     """Poll until group pgid is empty; SIGKILL it at the deadline.
 
     Returns True if escalation to SIGKILL happened. Polling stops at the first
@@ -1190,39 +1350,138 @@ async def _wait_group_gone_async(pgid: int, deadline: float, *, log_denied: bool
     waiting, the group is SIGKILLed synchronously before the cancellation
     propagates, so a TERM-ignoring member cannot outlive the cancelled request.
     A PermissionError from the SIGKILL propagates unless log_denied is set.
+
+    still_job: re-verifies, with no await before the killpg, that the group is still the
+    job's (the pid may have been reused during the awaits); False: nothing is signalled.
     """
     try:
         while _group_alive(pgid):
             if time.monotonic() >= deadline:
+                if still_job is not None and not still_job():
+                    return False
                 _sigkill_group(pgid, log_denied=log_denied)
                 return True
             await asyncio.sleep(_GROUP_POLL_S)
     except asyncio.CancelledError:
-        _sigkill_group(pgid, log_denied=True)
+        if still_job is None or still_job():
+            _sigkill_group(pgid, log_denied=True)
         raise
     return False
 
 
-async def _terminate_pgid_async(pgid: int, first_sig: int) -> bool:
+async def _terminate_pgid_async(
+    pgid: int,
+    first_sig: int,
+    still_job: Callable[[], bool] | None = None,
+    on_delivered: Callable[[], None] | None = None,
+) -> bool:
     """Signal group pgid with first_sig, wait up to TERMINATE_GRACE_S for it to
     empty, then SIGKILL any survivor. Returns True if it had to escalate.
 
     The first signal is sent before any await. PermissionError (first signal or
-    SIGKILL) propagates to the caller instead of being reported as success.
+    SIGKILL) propagates to the caller instead of being reported as success. `still_job`
+    (see _wait_group_gone_async) is consulted right before the SIGKILL escalation;
+    `on_delivered` runs right after the first signal landed (no await in between).
     """
     deadline = time.monotonic() + TERMINATE_GRACE_S
     try:
         os.killpg(pgid, first_sig)
     except ProcessLookupError:
         return False
-    return await _wait_group_gone_async(pgid, deadline)
+    if on_delivered is not None:
+        on_delivered()
+    return await _wait_group_gone_async(pgid, deadline, still_job=still_job)
 
 
 _TERMINATING_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT})
 
 
-async def kill_job_process(pid: int, sig: int) -> bool:
-    """Deliver sig to the process group of background job pid (shell_kill).
+def is_ending_signal(sig: int) -> bool:
+    """True if delivering sig ends the job (SIGKILL, or a terminating signal that is escalated
+    to SIGKILL); SIGSTOP, SIGCONT and the like leave it alive."""
+    return sig == signal.SIGKILL or sig in _TERMINATING_SIGNALS
+
+
+class JobIdentityError(OSError):
+    """The process behind a job could not be identified: nothing is signalled."""
+
+
+@dataclass(frozen=True)
+class JobIdentity:
+    """What identifies the process of one running background job: its pid, its /proc start time
+    (clock ticks since boot, taken right after the spawn: boot-relative, so immune to wall-clock
+    steps; None if /proc could not be read) and its scope unit."""
+
+    pid: int
+    ticks: int | None
+    unit: str | None
+
+
+# job id -> identity of the running background jobs (process-local, removed when the job ends).
+# Keyed by job id, never by pid: a pid reused by a newer job must not inherit the identity (or
+# the scope) of the job that had it before.
+_job_identities: dict[str, JobIdentity] = {}
+
+
+def _proc_start_ticks(pid: int) -> int:
+    """Field 22 of /proc/<pid>/stat (OSError: unreadable or gone; ValueError: malformed)."""
+    stat_text = Path(f"/proc/{pid}/stat").read_text()
+    return int(stat_text.rpartition(")")[2].split()[19])
+
+
+def _register_job(job_id: str, pid: int, unit: str | None) -> None:
+    """Remember the identity of a just spawned job; unreadable /proc: no ticks (then nothing
+    signals the job by pid, see kill_job_process)."""
+    try:
+        ticks: int | None = _proc_start_ticks(pid)
+    except (OSError, ValueError, IndexError):
+        ticks = None
+    _job_identities[job_id] = JobIdentity(pid, ticks, unit)
+
+
+def _forget_job(job_id: str) -> None:
+    """Drop the identity of a job that ended."""
+    _job_identities.pop(job_id, None)
+
+
+def _same_process(ident: JobIdentity) -> bool:
+    """True if pid `ident.pid` is (or, with no /proc entry, was) the job's process: its /proc
+    start ticks equal the ones recorded at spawn. No /proc entry: the leader is gone (True; the
+    group, if survivors remain, is still the job's). Raises JobIdentityError when the ticks
+    were never recorded or /proc exists but cannot be read or parsed: an unverifiable identity
+    is never treated as a match (nor as a confirmed exit)."""
+    if ident.ticks is None:
+        raise JobIdentityError(f"no start time was recorded for pid {ident.pid}")
+    try:
+        return _proc_start_ticks(ident.pid) == ident.ticks
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, ValueError, IndexError) as exc:
+        raise JobIdentityError(f"cannot verify the identity of pid {ident.pid}: {exc}") from exc
+
+
+def _still_the_job(ident: JobIdentity) -> bool:
+    """_same_process for a killpg that must not happen unless the group is provably the job's:
+    an unverifiable identity counts as "no" (nothing is signalled)."""
+    try:
+        return _same_process(ident)
+    except JobIdentityError:
+        logger.warning("job pid %d could not be verified; not signalling its group", ident.pid)
+        return False
+
+
+async def kill_job_process(
+    job_id: str, pid: int, sig: int, on_delivered: Callable[[], None] | None = None
+) -> bool:
+    """Deliver sig to the process group of background job `job_id` (shell_kill).
+
+    The job's identity (pid, /proc start ticks, scope) is the one recorded under its job id at
+    spawn. With none recorded for this id and pid, or with ticks that are missing, unreadable
+    or malformed, JobIdentityError (an OSError) is raised and nothing is signalled: that is
+    neither a confirmed exit nor a kill. A reused pid is never signalled (ProcessLookupError).
+    The leader is signalled through a pidfd opened before the identity check; a group kill
+    (a pidfd cannot target a group) re-verifies the ticks right before every killpg, escalation
+    included.
 
     Returns True if a terminating signal was ignored by some group member and
     the group had to be SIGKILLed after TERMINATE_GRACE_S. Non-terminating
@@ -1233,15 +1492,78 @@ async def kill_job_process(pid: int, sig: int) -> bool:
     ProcessLookupError if the group is gone and PermissionError if the signal
     (or the SIGKILL escalation) is denied. The first signal is sent before any
     await, so the caller can read the job row and signal with no await between.
+    `on_delivered` is called right after the first signal was delivered, with no await in
+    between: a watcher that sees the job exit afterwards can tell the signal was sent.
     """
-    pgid = _child_pgid(pid)
-    if pgid is None:
-        os.kill(pid, sig)
+    ident = _job_identities.get(job_id)  # captured now: the watcher may pop it during the awaits
+    if ident is None or ident.pid != pid:
+        raise JobIdentityError(f"no process identity is recorded for job {job_id} (pid {pid})")
+    pidfd = _pidfd_open(pid)  # opened before the identity check, so it refers to that process
+    try:
+        unit = ident.unit
+        pgid = _child_pgid(pid)
+        # the identity check and the leader probe sit right before the first signal: no await
+        if not _same_process(ident) or _pidfd_reaped(pidfd):
+            raise ProcessLookupError(pid)
+        if pgid is None:
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, sig)
+            else:
+                os.kill(pid, sig)
+            if on_delivered is not None:
+                on_delivered()
+            return False
+        if sig not in _TERMINATING_SIGNALS:
+            try:
+                os.killpg(pgid, sig)
+                if on_delivered is not None:
+                    on_delivered()
+            finally:
+                if sig == signal.SIGKILL:
+                    await _kill_scope_of(unit)
+            return False
+        try:
+            return await _terminate_pgid_async(
+                pgid, sig, lambda: _still_the_job(ident), on_delivered
+            )
+        finally:
+            await _kill_scope_of(unit)
+    finally:
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+
+
+def _pidfd_open(pid: int) -> int | None:
+    """A pidfd of `pid` (None: no such process, or no pidfd support)."""
+    opener = getattr(os, "pidfd_open", None)
+    if opener is None:
+        return None
+    try:
+        return int(opener(pid))
+    except OSError:
+        return None
+
+
+def _pidfd_reaped(pidfd: int | None) -> bool:
+    """True if the process behind the pidfd no longer exists (reaped: its pid may be reused).
+    A signal-0 probe through the pidfd, so it cannot hit a process that reused the number."""
+    if pidfd is None:
         return False
-    if sig not in _TERMINATING_SIGNALS:
-        os.killpg(pgid, sig)
+    try:
+        signal.pidfd_send_signal(pidfd, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
         return False
-    return await _terminate_pgid_async(pgid, sig)
+    return False
+
+
+async def _kill_scope_of(unit: str | None) -> None:
+    """Kill the scope captured before the kill (never looked up again: the pid may have been
+    reused). Shielded: a cancellation must not drop a cleanup still waiting for a worker."""
+    if unit is not None:
+        await asyncio.shield(asyncio.ensure_future(asyncio.to_thread(job_scope.kill_scope, unit)))
 
 
 # Job ids for which shell_kill has been requested and not yet finished. In-memory
@@ -1249,15 +1571,23 @@ async def kill_job_process(pid: int, sig: int) -> bool:
 # by the process that runs them, so _watch() and the shell_kill route share this
 # set; there is deliberately no cross-process mechanism. _watch() records
 # "killed" instead of a failed/exit-code status for these jobs.
-_kill_requested: set[str] = set()
+#
+# A count per job id, one per pending request: concurrent requests (a second ending signal,
+# or any other) never clear each other's attribution; the entry goes when the last request
+# that marked it has finished.
+_kill_requested: dict[str, int] = {}
 
 
 def mark_kill_requested(job_id: str) -> None:
-    _kill_requested.add(job_id)
+    _kill_requested[job_id] = _kill_requested.get(job_id, 0) + 1
 
 
 def clear_kill_requested(job_id: str) -> None:
-    _kill_requested.discard(job_id)
+    left = _kill_requested.get(job_id, 0) - 1
+    if left > 0:
+        _kill_requested[job_id] = left
+    else:
+        _kill_requested.pop(job_id, None)
 
 
 def _group_alive(pgid: int) -> bool:
@@ -1310,9 +1640,13 @@ def execute(
     epoch_guard: Callable[[], bool] | None = None,
     seal: SealPlan | None = None,
     on_pin_trip: Callable[[], None] | None = None,
+    cancel: job_scope.ReleaseGate | None = None,
 ) -> ExecutionResult:
     """Run command (see _execute); a stored-copy run holds its store entry until it ends, so
-    the store GC cannot delete what the running interpreter and its children still read."""
+    the store GC cannot delete what the running interpreter and its children still read.
+
+    cancel: the request's release arbiter; once its cancel() ran (the request was cancelled
+    while this worker thread runs), the payload is never released."""
     entry_hold = script_store.hold(seal.store_path) if seal is not None else None
     try:
         return _execute(
@@ -1326,6 +1660,7 @@ def execute(
             epoch_guard=epoch_guard,
             seal=seal,
             on_pin_trip=on_pin_trip,
+            cancel=cancel,
         )
     finally:
         if entry_hold is not None:
@@ -1344,6 +1679,7 @@ def _execute(
     epoch_guard: Callable[[], bool] | None,
     seal: SealPlan | None,
     on_pin_trip: Callable[[], None] | None,
+    cancel: job_scope.ReleaseGate | None = None,
 ) -> ExecutionResult:
     """Run command via /bin/bash with cwd jail, env stripping, timeout, output truncation.
 
@@ -1358,8 +1694,9 @@ def _execute(
     PIN_CHANGED_EXIT, on_pin_trip called); a tampered or unavailable copy (or no memfd
     sealing) refuses the run the same way without on_pin_trip.
 
-    epoch_guard (persistent-rule runs, issue #156): called before and right after the spawn
-    only; False means the approving rule was revoked. Same outcome, with a message saying so.
+    epoch_guard (persistent-rule runs, issue #156): checked before the spawn and, for the
+    final decision, at the gate release (a RevocationGuard, serialized against revocations);
+    False means the approving rule was revoked. Same outcome, with a message saying so.
     """
     resolved, cwd_error = resolve_cwd(cwd)
     if cwd_error is not None:
@@ -1433,26 +1770,46 @@ def _execute(
     sealed = False
 
     try:
-        proc = _popen_inline(spawn, str(resolved), env)
+        proc, launch = _popen_inline(spawn, str(resolved), env, cancel)
     except Exception as exc:  # noqa: BLE001
         exit_code = -2
         raw_stdout = b""
         raw_stderr = str(exc).encode()
     else:
         sealed = spawn.sealed  # a sealed child exists now
+        unit = launch.unit  # the launch's own scope, passed to every cleanup below
         try:
-            stop_message = _guard_stop_message(pin_guard, epoch_guard)
+            # the payload starts only after the scope is registered and the guards (re-)passed;
+            # every start is gated, so the release below is the last word on a revocation (a
+            # run that won the barrier is never stopped by a later guard)
+            registered = launch.unit is None or _wait_scope_sync(proc, launch.unit)
+            if not registered:
+                stop_message = _guard_stop_message(pin_guard, epoch_guard)
+            elif pin_guard is not None and not pin_guard():
+                stop_message = PIN_CHANGED_MESSAGE
+            else:  # the epoch check and the release, serialized against revocations
+                stop_message = _release_guarded(launch, epoch_guard)
             if stop_message is not None:
                 raise _PinChangedError(stop_message)
+            if not registered:
+                raise _ScopeStartError
             raw_stdout, raw_stderr = proc.communicate(timeout=min(timeout_s, MAX_TIMEOUT_S))
             exit_code = proc.returncode
         except _PinChangedError:
             pin_changed = True
-            _terminate_group_sync(proc)
-            raw_stdout, raw_stderr = proc.communicate()
-            raw_stdout = raw_stdout or b""
-            raw_stderr = raw_stderr or b""
+            launch.abandon()
+            _terminate_group_sync(proc, unit)
+            raw_stdout, raw_stderr = _drain_bounded(proc)
             exit_code = PIN_CHANGED_EXIT
+        except _ScopeStartError:
+            # the gate never opened: the command did not run
+            launch.abandon()
+            _terminate_group_sync(proc, unit)
+            _, launcher_err = _drain_bounded(proc)
+            exit_code = -2
+            raw_stdout = b""
+            raw_stderr = SCOPE_START_MESSAGE.encode() + launcher_err
+            job_scope.verify_launcher()
         except subprocess.TimeoutExpired:
             timed_out = True
             exit_code = -1
@@ -1461,22 +1818,20 @@ def _execute(
                 "terminating SIGTERM->grace->SIGKILL",
                 min(timeout_s, MAX_TIMEOUT_S),
             )
-            _terminate_group_sync(proc)
-            raw_stdout, raw_stderr = proc.communicate()
-            raw_stdout = raw_stdout or b""
-            raw_stderr = raw_stderr or b""
+            _terminate_group_sync(proc, unit)
+            raw_stdout, raw_stderr = _drain_bounded(proc)
         except Exception as exc:  # noqa: BLE001
             exit_code = -2
             raw_stdout = b""
             raw_stderr = str(exc).encode()
-            _terminate_group_sync(proc)
-            with contextlib.suppress(Exception):
-                proc.communicate()
+            _terminate_group_sync(proc, unit)
+            _drain_bounded(proc)
         except BaseException:
-            _terminate_group_sync(proc)
-            with contextlib.suppress(Exception):
-                proc.communicate()
+            _terminate_group_sync(proc, unit)
+            _drain_bounded(proc)
             raise
+        finally:
+            launch.abandon()
         if pin_guard is not None and not pin_changed and not pin_guard():
             pin_changed = True  # rewritten while it ran: what ran is not what was approved
             stop_message = PIN_CHANGED_MESSAGE
@@ -1520,21 +1875,118 @@ def _execute(
     )
 
 
-def _popen_inline(spawn: _Spawn, cwd: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
-    """Start the inline child in its own session; the parent's copy of the sealed fd is
-    closed as soon as the child exists (or the spawn failed)."""
+class _ScopeStartError(Exception):
+    """The scope was not registered (launcher exited or too slow) before the gate."""
+
+
+SCOPE_START_MESSAGE = "job scope could not be started; the command did not run\n"
+_DRAIN_TIMEOUT_S = 5.0  # final pipe drain after a kill: a stray descendant must not hang the call
+_SCOPE_POLL_S = 0.005
+
+
+def _wait_scope_sync(proc: subprocess.Popen[bytes], unit: str) -> bool:
+    """True once proc joined its scope; False if the launcher exited first or the bounded
+    startup wait (separate from the job timeout) ran out."""
+    deadline = time.monotonic() + job_scope.SCOPE_START_TIMEOUT_S
+    while not job_scope.scope_registered(proc.pid, unit):
+        if proc.poll() is not None or time.monotonic() >= deadline:
+            return False
+        time.sleep(_SCOPE_POLL_S)
+    return True
+
+
+async def _wait_scope_async(proc: asyncio.subprocess.Process, unit: str) -> bool:
+    deadline = time.monotonic() + job_scope.SCOPE_START_TIMEOUT_S
+    while not job_scope.scope_registered(proc.pid, unit):
+        if proc.returncode is not None or time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(_SCOPE_POLL_S)
+    return True
+
+
+def _drain_bounded(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    """Collect the output left after a kill, but give up after _DRAIN_TIMEOUT_S: a descendant
+    that escaped the kill and still holds the pipes open must not hang the call."""
     try:
-        return subprocess.Popen(  # noqa: S603
-            spawn.argv,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            pass_fds=spawn.pass_fds,
-        )
+        out, err = proc.communicate(timeout=_DRAIN_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        logger.warning("pipes of pid %d still open %.0fs after kill", proc.pid, _DRAIN_TIMEOUT_S)
+        out, err = exc.stdout or b"", exc.stderr or b""
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(Exception):
+                    pipe.close()
+    except Exception:  # noqa: BLE001
+        return b"", b""
+    return out or b"", err or b""
+
+
+def _popen_inline(
+    spawn: _Spawn,
+    cwd: str,
+    env: dict[str, str],
+    gate: job_scope.ReleaseGate | None = None,
+) -> tuple[subprocess.Popen[bytes], job_scope.Launch]:
+    """Start the inline child, held at its gate, in its own session; the parent's copy of the
+    sealed fd is closed as soon as the child exists (or the spawn failed). The gate execs the
+    payload in place (`systemd-run --scope` never forks either), so proc.pid and its pgid are
+    the payload's. Nothing here holds the database lock: the release is a separate step."""
+    launch = job_scope.Launch(spawn.argv)
+    try:
+        launch = job_scope.plan(spawn.argv, uuid.uuid4().hex, env, gate)
+        try:
+            proc = _popen_argv(launch.argv, spawn, cwd, launch.env or env, launch.pass_fds)
+        except FileNotFoundError as exc:
+            # Runtime fallback (#270): only a missing systemd-run binary is retried unscoped.
+            # No exec happened, so the command cannot run twice. Mode is never taken from the
+            # job's output; a launcher that fails later is checked by verify_launcher().
+            if not launch.wrapped or exc.filename != launch.argv[0]:
+                raise
+            launch.abandon()
+            job_scope.mark_fallback("systemd-run vanished")
+            launch = job_scope.plan(spawn.argv, uuid.uuid4().hex, env, gate)
+            proc = _popen_argv(launch.argv, spawn, cwd, launch.env or env, launch.pass_fds)
+        launch.spawned()
+        return proc, launch
+    except BaseException:
+        launch.abandon()
+        raise
     finally:
         spawn.close()
+
+
+def _popen_argv(
+    argv: list[str], spawn: _Spawn, cwd: str, env: dict[str, str], extra_fds: tuple[int, ...]
+) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(  # noqa: S603
+        argv,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        pass_fds=(*spawn.pass_fds, *extra_fds),
+    )
+
+
+async def _spawn_background(
+    argv: list[str],
+    spawn: _Spawn,
+    cwd: Path,
+    env: dict[str, str],
+    stdout_file: IO[bytes],
+    stderr_file: IO[bytes],
+    extra_fds: tuple[int, ...] = (),
+) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=str(cwd),
+        stdout=stdout_file,
+        stderr=stderr_file,
+        env=env,
+        start_new_session=True,
+        pass_fds=(*spawn.pass_fds, *extra_fds),
+    )
 
 
 def _job_dir_base() -> Path:
@@ -1613,35 +2065,69 @@ async def execute_detached(
         runtime_max_s,
     )
     job_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        await chosen.start(argv)
-    except BaseException:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise
 
-    try:
-        await asyncio.to_thread(
-            db.create_job,
-            job_id=job_id,
-            telemetry_id=telemetry_id,
-            raw_cmd=command,
-            cwd=cwd,
-            agent_id=agent_id,
-            timeout_s=runtime_max_s,
-            stdout_path=str(job_dir / "stdout.log"),
-            stderr_path=str(job_dir / "stderr.log"),
-            pid=None,
-            kind="unit",
-        )
-    except BaseException:
-        logger.exception("Failed to persist job row for unit job %s; stopping its unit", job_id)
+    async def start_and_record() -> None:
         try:
-            await chosen.kill(job_id)
-        except Exception:
-            logger.exception("Error stopping orphaned unit for job %s", job_id)
-        shutil.rmtree(job_dir, ignore_errors=True)
+            await chosen.start(argv)
+        except BaseException:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        try:
+            await asyncio.to_thread(
+                db.create_job,
+                job_id=job_id,
+                telemetry_id=telemetry_id,
+                raw_cmd=command,
+                cwd=cwd,
+                agent_id=agent_id,
+                timeout_s=runtime_max_s,
+                stdout_path=str(job_dir / "stdout.log"),
+                stderr_path=str(job_dir / "stderr.log"),
+                pid=None,
+                kind="unit",
+            )
+        except BaseException:
+            logger.exception("Failed to persist job row for unit job %s; stopping its unit", job_id)
+            try:
+                await chosen.kill(job_id)
+            except Exception:
+                logger.exception("Error stopping orphaned unit for job %s", job_id)
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+
+    # start and registration run in an owned task: a cancelled caller cannot leave the unit
+    # accepted by systemd while its files are deleted and no job row exists
+    task = asyncio.ensure_future(start_and_record())
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _settle_cancelled_start(db, chosen, job_id, task)
         raise
     return job_dir
+
+
+async def _settle_cancelled_start(
+    db: Persistence, backend: UnitBackend, job_id: str, task: asyncio.Future[None]
+) -> None:
+    """A detached start whose caller was cancelled: wait until the start and the job row settled
+    (never tear anything down under them), then, if the unit is up, stop it and close its row.
+    The job dir stays: its logs belong to that row."""
+    with contextlib.suppress(BaseException):
+        await asyncio.shield(task)
+    if not task.done() or task.cancelled() or task.exception() is not None:
+        return  # the start failed and cleaned up after itself, or is still settling
+    with contextlib.suppress(Exception):
+        await asyncio.shield(backend.kill(job_id))
+    with contextlib.suppress(Exception):
+        await asyncio.shield(
+            asyncio.to_thread(
+                db.update_job_status,
+                job_id,
+                status="killed",
+                finished_at=_now_iso(),
+                only_if_running=True,
+            )
+        )
 
 
 def _unit_exit_code(result: UnitResult) -> int | None:
@@ -1736,6 +2222,29 @@ def _settle_gone_unit(db: Persistence, job: dict, backend: UnitBackend) -> None:
         _finalize_from_result(db, job, result)
 
 
+def reconcile_process_jobs(db: Persistence) -> int:
+    """Startup: close out background process jobs left 'running' by a previous server process
+    (their watcher died with it) and kill any scope that is still alive (best effort)."""
+    orphans = db.kill_orphaned_process_jobs()
+    for job in orphans:
+        try:
+            if job_scope.mode() != "off":  # a scope of the previous process may still be alive
+                job_scope.stop_scope(job_scope.unit_name(job["job_id"]))
+            db.finalize_call(
+                job["telemetry_id"],
+                decision="executed",  # the command did run, even if killed / lost
+                exit_code=None,
+                stdout_bytes=_log_size_bytes(job.get("stdout_path")),
+                stderr_bytes=_log_size_bytes(job.get("stderr_path")),
+                duration_ms=_unit_duration_ms(job),
+                decision_path=None,
+                only_if_running=True,
+            )
+        except Exception:
+            logger.exception("Failed to reconcile orphaned process job %s", job["job_id"])
+    return len(orphans)
+
+
 async def reconcile_units(db: Persistence, backend: UnitBackend | None = None) -> int:
     """Settle running kind='unit' rows against systemd; returns how many were changed.
 
@@ -1765,6 +2274,84 @@ async def reconcile_units(db: Persistence, backend: UnitBackend | None = None) -
         except Exception:
             logger.exception("Failed to reconcile unit job %s", job["job_id"])
     return changed
+
+
+async def _discard_cancelled_job(
+    persistence: Persistence,
+    job_id: str,
+    launch: job_scope.Launch,
+    proc: asyncio.subprocess.Process,
+    step: asyncio.Future[Any] | None,
+    telemetry_id: str,
+    started: float,
+) -> None:
+    """A launch cancelled between the spawn and its watcher is abandoned, never released:
+    forbid the release first (a worker-thread release still queued or waiting for the barrier
+    then writes nothing), wait out the worker step (it may still be inserting the row), close
+    the gate, kill the group and close the rows a finished insert left as running (the job
+    and its prewritten shell_calls audit row: no watcher will ever finalize them)."""
+    launch.cancel()
+    if step is not None:
+        with contextlib.suppress(BaseException):
+            await asyncio.shield(step)
+    launch.abandon()
+    await asyncio.shield(_terminate_group_async(proc, launch.unit))
+    _forget_job(job_id)
+    await _finalize_cancelled_call(persistence, telemetry_id, started)
+    with contextlib.suppress(Exception):
+        await asyncio.shield(
+            asyncio.to_thread(
+                persistence.update_job_status,
+                job_id,
+                status="failed",
+                exit_code=PIN_CHANGED_EXIT,
+                finished_at=_now_iso(),
+                only_if_running=True,
+            )
+        )
+
+
+async def _finalize_cancelled_call(
+    persistence: Persistence, telemetry_id: str, started: float
+) -> None:
+    """Close the shell_calls row a cancelled launch pre-wrote as "running" (shielded: the
+    cancellation must not drop the write; a no-op if something reconciled it already)."""
+    with contextlib.suppress(Exception):
+        await asyncio.shield(
+            asyncio.to_thread(
+                persistence.finalize_call,
+                telemetry_id,
+                decision="executed",  # refused at the gate or killed: same as a refused job
+                exit_code=PIN_CHANGED_EXIT,
+                stdout_bytes=0,
+                stderr_bytes=0,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                decision_path=None,
+                only_if_running=True,
+            )
+        )
+
+
+async def _finalize_unstarted_call(
+    persistence: Persistence, telemetry_id: str, started: float
+) -> None:
+    """Close the shell_calls row of a start that failed or was cancelled before a watcher
+    owned it (shielded; a no-op when something closed it already: only_if_running)."""
+    with contextlib.suppress(Exception):
+        await asyncio.shield(
+            asyncio.to_thread(
+                persistence.finalize_call,
+                telemetry_id,
+                decision="failed",
+                exit_code=None,
+                stdout_bytes=0,
+                stderr_bytes=0,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                decision_path=None,
+                only_if_running=True,
+                append_path=("start_failed",),
+            )
+        )
 
 
 async def _pin_guard_changed(pin_guard: Callable[[], bool] | None) -> bool:
@@ -1835,6 +2422,7 @@ async def execute_background(
     store entry until its process ends (the watcher releases it); a failure before that
     releases it here, so the store GC never deletes an entry a running job still reads."""
     entry_hold = script_store.hold(seal.store_path) if seal is not None else None
+    started = time.monotonic()
     try:
         return await _execute_background(
             command=command,
@@ -1854,6 +2442,9 @@ async def execute_background(
     except BaseException:
         if entry_hold is not None:
             entry_hold.release()
+        # the audit row was pre-written as running and no watcher will ever close it: whatever
+        # stopped the start (a cancellation included) must, unless a cleanup already did
+        await _finalize_unstarted_call(persistence, telemetry_id, started)
         raise
 
 
@@ -1895,7 +2486,7 @@ async def _execute_background(
 
     # Validate cwd — same logic as foreground execute()
     resolved, cwd_error = resolve_cwd(cwd)
-    if cwd_error is not None:
+    if cwd_error is not None or resolved is None:
         raise ValueError(cwd_error)
 
     job_id = str(uuid.uuid4())
@@ -1954,17 +2545,39 @@ async def _execute_background(
     # reconciles the shell_calls row (issue #49).
     spawn_started_at = time.monotonic()
 
+    launch = job_scope.Launch(spawn.argv)
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *spawn.argv,
-            cwd=str(resolved),
-            stdout=stdout_file,
-            stderr=stderr_file,
-            env=env,
-            start_new_session=True,
-            pass_fds=spawn.pass_fds,
-        )
-    except Exception:
+        if not pin_changed:  # the no-op stand-in for a refused job needs no gate
+            launch = job_scope.plan(spawn.argv, job_id, env)
+        try:
+            proc = await _spawn_background(
+                launch.argv,
+                spawn,
+                resolved,
+                launch.env or env,
+                stdout_file,
+                stderr_file,
+                launch.pass_fds,
+            )
+        except FileNotFoundError as exc:
+            # missing systemd-run binary: nothing exec'd, so one unscoped retry is safe (#270)
+            if not launch.wrapped or exc.filename != launch.argv[0]:
+                raise
+            launch.abandon()
+            job_scope.mark_fallback("systemd-run vanished")
+            launch = job_scope.plan(spawn.argv, job_id, env)
+            proc = await _spawn_background(
+                launch.argv,
+                spawn,
+                resolved,
+                launch.env or env,
+                stdout_file,
+                stderr_file,
+                launch.pass_fds,
+            )
+        launch.spawned()
+    except BaseException:
+        launch.abandon()
         stdout_file.close()
         stderr_file.close()
         raise
@@ -1973,49 +2586,95 @@ async def _execute_background(
 
     stdout_file.close()
     stderr_file.close()
+    _register_job(job_id, proc.pid, launch.unit)
     # the audit-row markers the watcher appends when the job ends (the row is pre-written)
     end_markers = [SEALED_MARKER] if spawn.sealed else []
 
     try:
+        # the payload starts only after the scope is registered and the guards (re-)passed
+        registered = launch.unit is None or await _wait_scope_async(proc, launch.unit)
         if not pin_changed:
             stop_message = await _guard_stop_message_async(pin_guard, epoch_guard)
             if stop_message is not None:
                 pin_changed = True  # changed between the pre-spawn check and the spawn: stop it
-                await _terminate_group_async(proc)
+                launch.abandon()
+                await _terminate_group_async(proc, launch.unit)
+        if not registered and not pin_changed:
+            # the gate never opened: the command did not run
+            launch.abandon()
+            await _terminate_group_async(proc, launch.unit)
+            await asyncio.to_thread(job_scope.verify_launcher)
+            _forget_job(job_id)
+            raise RuntimeError(SCOPE_START_MESSAGE.strip())
     except asyncio.CancelledError:
         # Cancelled during the awaited re-hash: the child is not tracked yet, so kill it here.
-        await asyncio.shield(_terminate_group_async(proc))
+        launch.abandon()
+        await asyncio.shield(_terminate_group_async(proc, launch.unit))
+        _forget_job(job_id)
+        await _finalize_cancelled_call(persistence, telemetry_id, spawn_started_at)
+        raise
+    except BaseException:
+        launch.abandon()
+        _forget_job(job_id)
         raise
     if stop_message == PIN_CHANGED_MESSAGE:
         end_markers.append(PIN_CHANGED_MARKER)  # known now: the watcher may be closed unrun
 
+    step: asyncio.Future[Any] | None = None  # the worker-thread step a cancellation may orphan
     try:
-        await asyncio.to_thread(
-            persistence.create_job,
-            job_id=job_id,
-            telemetry_id=telemetry_id,
-            raw_cmd=command,
-            cwd=cwd,
-            agent_id=agent_id,
-            timeout_s=timeout_s,
-            stdout_path=str(stdout_path),
-            stderr_path=str(stderr_path),
-            pid=proc.pid,
-            kind="process",
+        step = asyncio.ensure_future(
+            asyncio.to_thread(
+                persistence.create_job,
+                job_id=job_id,
+                telemetry_id=telemetry_id,
+                raw_cmd=command,
+                cwd=cwd,
+                agent_id=agent_id,
+                timeout_s=timeout_s,
+                stdout_path=str(stdout_path),
+                stderr_path=str(stderr_path),
+                pid=proc.pid,
+                kind="process",
+            )
         )
-    except Exception:
-        logger.exception(
-            "Failed to persist job row for job %s; killing orphaned process (pid %d)",
-            job_id,
-            proc.pid,
-        )
-        await _terminate_group_async(proc)
         try:
-            await proc.wait()
+            await asyncio.shield(step)
         except Exception:
-            logger.exception("Error reaping killed process for job %s", job_id)
-        raise
+            logger.exception(
+                "Failed to persist job row for job %s; killing orphaned process (pid %d)",
+                job_id,
+                proc.pid,
+            )
+            launch.abandon()
+            await _terminate_group_async(proc, launch.unit)
+            _forget_job(job_id)
+            try:
+                await proc.wait()
+            except Exception:
+                logger.exception("Error reaping killed process for job %s", job_id)
+            raise
 
+        if not pin_changed and launch.gated:  # a refused job's no-op stand-in has no gate
+            # a revocation can land during the insert await above: re-check before the gate
+            # opens. The epoch check and the release share one worker-thread step under the
+            # revocation barrier, so no revocation can commit between them.
+            if await _pin_guard_changed(pin_guard):
+                stop_message = PIN_CHANGED_MESSAGE
+            else:
+                step = asyncio.ensure_future(
+                    asyncio.to_thread(_release_guarded, launch, epoch_guard)
+                )
+                stop_message = await asyncio.shield(step)
+            if stop_message is not None:
+                pin_changed = True  # the watcher records the terminal row (gate exits 126)
+                if stop_message == PIN_CHANGED_MESSAGE:
+                    end_markers.append(PIN_CHANGED_MARKER)
+    except asyncio.CancelledError:
+        await _discard_cancelled_job(
+            persistence, job_id, launch, proc, step, telemetry_id, spawn_started_at
+        )
+        raise
+    launch.abandon()  # released already, or refused: close whatever is left
     if track_completion:
         _job_completion[job_id] = asyncio.Event()
     if spawn.sealed:
@@ -2059,7 +2718,7 @@ async def _execute_background(
                     job_id,
                     effective_timeout,
                 )
-                await _terminate_group_async(proc)
+                await _terminate_group_async(proc, launch.unit)
                 await proc.wait()
                 if _job_is_terminal(persistence, job_id):
                     return
@@ -2079,6 +2738,7 @@ async def _execute_background(
             closing = True
             raise
         finally:
+            _forget_job(job_id)
             # Reconcile the shell_calls row pre-written as decision="running"
             # (issue #49): every dispatch through execute_background() writes
             # that row up front — jobs.telemetry_id has an immediate FK on

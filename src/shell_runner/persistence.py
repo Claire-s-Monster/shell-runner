@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -817,19 +817,44 @@ class Persistence:
             "ON CONFLICT(id) DO UPDATE SET epoch = epoch + 1"
         )
 
-    def rule_epoch(self) -> int:
-        """Current revocation epoch (issue #156); changes whenever a rule is revoked."""
-        with self._conn() as conn:
+    def rule_epoch(self, conn: sqlite3.Connection | None = None) -> int:
+        """Current revocation epoch (issue #156); changes whenever a rule is revoked. `conn`:
+        an open connection to read on (the revocation barrier's) instead of a fresh one."""
+        if conn is not None:
             row = conn.execute("SELECT epoch FROM rule_epoch WHERE id = 1").fetchone()
+        else:
+            with self._conn() as fresh:
+                row = fresh.execute("SELECT epoch FROM rule_epoch WHERE id = 1").fetchone()
         return int(row["epoch"]) if row is not None else 0
 
-    def rule_still_active(self, kind: str, rule_id: int) -> bool:
+    @contextmanager
+    def revocation_barrier(self) -> Generator[sqlite3.Connection, None, None]:
+        """Hold the database write lock for the block (BEGIN IMMEDIATE, nothing written).
+
+        Every revocation commits on a write transaction, so none can commit while the block
+        runs, from this process (the shared write lock) or another one on the same file (an
+        older instance, issue #155): a revocation check made inside stays valid until the block
+        ends (issue #270). Keep the block short and bounded. Yields the connection that holds
+        the lock: checks made inside run on it (rule_epoch / rule_still_active `conn`), with
+        no second connection or PRAGMA round while the lock is held.
+        """
+        with self._write_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            finally:
+                conn.execute("ROLLBACK")
+
+    def rule_still_active(
+        self, kind: str, rule_id: int, conn: sqlite3.Connection | None = None
+    ) -> bool:
         """Whether the rule row (``kind`` as in RuleMatch/ApprovalRuleMatch) is still in force.
 
         Rules are never updated in place (a replace deletes or revokes the row and inserts a
         new id), so this single-row check answers "was THIS rule revoked" (issue #156).
         A script rule also stops being in force when its source prompt is denied or
-        re-decided by an older instance that never revokes the row (issue #155).
+        re-decided by an older instance that never revokes the row (issue #155). `conn`: an
+        open connection to read on (the revocation barrier's).
         """
         if kind == "script":
             sql = f"SELECT 1 FROM script_approvals WHERE id = ? AND {_SCRIPT_ACTIVE_SQL}"  # noqa: S608
@@ -837,8 +862,10 @@ class Persistence:
             sql = "SELECT 1 FROM verb_approvals WHERE id = ?"
         else:  # 'template' | 'template_global'
             sql = "SELECT 1 FROM template_approvals WHERE id = ?"
-        with self._conn() as conn:
+        if conn is not None:
             return conn.execute(sql, (rule_id,)).fetchone() is not None
+        with self._conn() as fresh:
+            return fresh.execute(sql, (rule_id,)).fetchone() is not None
 
     @staticmethod
     def _purge_sentinel_verb_rules(conn: sqlite3.Connection) -> None:
@@ -1062,7 +1089,14 @@ class Persistence:
                             "write block exited with an open transaction; rolling back (db=%s)",
                             self.db_path,
                         )
-                    conn.rollback()
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        # a connection that cannot roll back must not stay cached mid-transaction
+                        # (it would keep the write lock): closing it discards the transaction
+                        logger.exception("rollback failed; discarding the write connection")
+                        with suppress(sqlite3.Error):
+                            state.close()
 
     # --- shell_calls ---
 
@@ -3149,6 +3183,24 @@ class Persistence:
             conn.execute(
                 "UPDATE jobs SET status = 'killed', finished_at = ? "
                 "WHERE status = 'running' AND kind = 'monitor'",
+                (_now_utc(),),
+            )
+        return [dict(r) for r in rows]
+
+    def kill_orphaned_process_jobs(self) -> list[dict]:
+        """Mark every 'running' background process job (kind='process') as 'killed'.
+
+        Run at startup: such a job is a child of the server whose watcher is an in-process
+        task. Its scope is bound to the server unit (or was in the service cgroup), so none
+        survives a restart and nothing is left to update its row. Returns the rows changed.
+        """
+        with self._write_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'running' AND kind = 'process'"
+            ).fetchall()
+            conn.execute(
+                "UPDATE jobs SET status = 'killed', finished_at = ? "
+                "WHERE status = 'running' AND kind = 'process'",
                 (_now_utc(),),
             )
         return [dict(r) for r in rows]

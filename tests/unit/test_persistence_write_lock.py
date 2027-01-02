@@ -113,6 +113,34 @@ def test_exception_in_transaction_rolls_back_shared_conn(tmp_path: Path) -> None
     assert _record(p, 1)
 
 
+def test_a_connection_that_cannot_roll_back_is_discarded(tmp_path: Path) -> None:
+    import sqlite3
+
+    class BrokenRollback:
+        in_transaction = True
+        closed = False
+
+        def rollback(self) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        def close(self) -> None:
+            self.closed = True
+
+    p = Persistence(tmp_path / "db.sqlite")
+    with p._write_conn():
+        pass
+    real = p._write_state.conn
+    fake = BrokenRollback()
+    p._write_state.conn = fake  # type: ignore[assignment]
+    with p._write_conn():
+        pass
+    assert fake.closed
+    assert p._write_state.conn is None  # not cached mid-transaction
+    assert _record(p, 3)  # the next write opens a fresh connection
+    assert real is not None
+    real.close()
+
+
 def test_close_then_write_reopens(tmp_path: Path) -> None:
     p = Persistence(tmp_path / "db.sqlite")
     with p._write_conn() as old:
