@@ -1784,7 +1784,7 @@ def _epoch_guard(ctx: _DispatchContext, command: str | None = None) -> Callable[
         return True
 
     # the final check before a gated payload starts runs under the db write lock (#270)
-    return executor.RevocationGuard(guard, db.revocation_barrier, precheck)
+    return executor.RevocationGuard(guard, db.revocation_barrier, precheck, db.rule_epoch)
 
 
 async def _rematch_rule(req: ExecuteRequest, rule: ApprovalRuleMatch) -> ApprovalRuleMatch | None:
@@ -4579,7 +4579,18 @@ async def shell_kill_route(body: ShellKillRequest) -> ShellKillResponse:
             escalated = await executor.kill_job_process(
                 job["pid"], sig, started_at=job.get("started_at")
             )
+        except executor.JobIdentityError as exc:
+            # /proc could not tell whether the pid is still the job's: nothing was signalled,
+            # so the row stays running (neither a confirmed exit nor a kill)
+            logger.warning("shell_kill of job %s not attempted: %s", body.job_id, exc)
+            return ShellKillResponse(killed=False, reason=f"job identity not verifiable: {exc}")
         except ProcessLookupError:
+            if not executor.is_ending_signal(sig):
+                # SIGSTOP/SIGCONT and the like at a vanished process: that is no kill; the
+                # watcher records how the job really ended
+                return ShellKillResponse(
+                    killed=False, sig=body.sig, reason="process already gone; signal not delivered"
+                )
             await _record_killed(body.job_id, job["status"])
             return ShellKillResponse(killed=True, reason="process already gone, status updated")
         except asyncio.CancelledError:

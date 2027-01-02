@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from shell_runner import executor, script_store
+from shell_runner import executor, job_scope, script_store
 
 
 @pytest.fixture(autouse=True)
@@ -120,6 +120,14 @@ async def test_cancel_during_post_spawn_guard_kills_a_child_run_from_the_store(
         return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    planned: list[list[str]] = []
+    real_plan = job_scope.plan
+
+    def plan_spy(argv: list[str], ident: str, env: Any) -> job_scope.Launch:
+        planned.append(argv)
+        return real_plan(argv, ident, env)
+
+    monkeypatch.setattr(job_scope, "plan", plan_spy)
 
     calls = 0
     in_second = threading.Event()
@@ -152,8 +160,9 @@ async def test_cancel_during_post_spawn_guard_kills_a_child_run_from_the_store(
             await asyncio.sleep(0.01)
         assert in_second.is_set()
         [(proc, args, kwargs)] = spawned
-        # it runs the sealed copy of the store entry, not `bash -c`
-        assert args[1] == f"/dev/fd/{kwargs['pass_fds'][0]}"
+        # it runs the sealed copy of the store entry, not `bash -c`: the gated payload argv
+        # (sent through the gate pipe) names the sealed fd, which the spawn passes on
+        assert planned[0][1] == f"/dev/fd/{kwargs['pass_fds'][0]}"
         pid = proc.pid
         assert _alive(pid)
 

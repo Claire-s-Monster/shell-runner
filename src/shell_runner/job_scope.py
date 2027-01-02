@@ -22,7 +22,9 @@ space separated names the gate unsets, then the payload argv.
 Wrapping happens only at spawn; classification, audit and telemetry see the original command.
 
 Modes: "on" (wrapping), "off" (SHELL_RUNNER_JOB_SCOPE=0), "fallback" (wanted, but systemd-run is
-untrusted/missing or a bounded trusted probe failed: jobs run unwrapped, with one warning).
+untrusted/missing or a bounded trusted probe failed: jobs run in the server cgroup, with one
+warning). Off and fallback jobs still start behind the same pipe gate, just without the
+``systemd-run --scope`` prefix, so the final approval check is one serialized step for every job.
 The mode is never derived from a job's own output.
 """
 
@@ -309,6 +311,11 @@ class Launch:
         self._write_fd = write_fd  # payload pipe, write end
         self._frame = frame
         self._sent = 0  # frame bytes already written (prewrite)
+        self.gated = bool(frame)  # a gate holds the payload until release()
+        # release() and abandon() are mutually exclusive: the check of _cancelled and the write
+        # happen under _lock (release runs under the revocation barrier)
+        self._lock = threading.RLock()  # prewrite() abandons a stuck gate while holding it
+        self._cancelled = False
 
     @property
     def pass_fds(self) -> tuple[int, ...]:
@@ -316,6 +323,7 @@ class Launch:
 
     @property
     def wrapped(self) -> bool:
+        """Launched through the scope launcher (systemd-run); a gated launch may be unscoped."""
         return self.unit is not None
 
     def spawned(self) -> None:
@@ -328,34 +336,48 @@ class Launch:
         """Write the frame except its final NUL (blocks up to RELEASE_TIMEOUT_S: off the event
         loop). The gate reads it but cannot act: its last read waits for the terminator, and
         EOF instead makes it exit 126. Failure abandons the launch (the gate exits 126)."""
-        fd = self._write_fd
-        if fd is None or not self._frame:
-            return
-        try:
-            _write_all(fd, self._frame[:-1], RELEASE_TIMEOUT_S, room_after=True)
-        except OSError:
-            logger.warning("job scope gate is gone or stuck; the payload did not start")
-            self.abandon()
-        else:
-            self._sent = len(self._frame) - 1
+        with self._lock:
+            fd = self._write_fd
+            if fd is None or not self._frame or self._cancelled:
+                return
+            try:
+                _write_all(fd, self._frame[:-1], RELEASE_TIMEOUT_S, room_after=True)
+            except OSError:
+                logger.warning("job scope gate is gone or stuck; the payload did not start")
+                self.abandon()
+            else:
+                self._sent = len(self._frame) - 1
 
     def release(self) -> None:
         """Hand the rest of the frame to the gate, which then execs the payload: after
         prewrite() only the 1-byte terminator (prewrite waited for pipe room, so it does not
-        block), else the whole frame, bounded by RELEASE_TIMEOUT_S."""
-        fd, self._write_fd = self._write_fd, None
-        if fd is None:
-            return
-        try:
-            _write_all(fd, self._frame[self._sent :], RELEASE_TIMEOUT_S)
-        except OSError:
-            logger.warning("job scope gate is gone or stuck; the payload did not start")
-        finally:
-            _close_quietly(fd)
+        block), else the whole frame, bounded by RELEASE_TIMEOUT_S. Nothing is written once
+        cancel() or abandon() ran."""
+        with self._lock:
+            fd, self._write_fd = self._write_fd, None
+            if fd is None:
+                return
+            try:
+                if not self._cancelled:
+                    _write_all(fd, self._frame[self._sent :], RELEASE_TIMEOUT_S)
+            except OSError:
+                logger.warning("job scope gate is gone or stuck; the payload did not start")
+            finally:
+                _close_quietly(fd)
+
+    def cancel(self) -> None:
+        """Forbid the release from now on, without waiting for a worker thread that is in
+        prewrite() or release() right now (a release that already wrote it cannot be undone)."""
+        self._cancelled = True
 
     def abandon(self) -> None:
         """Close every end without a frame: the gate exits 126 and the payload never runs."""
-        self.spawned()
+        self._cancelled = True
+        with self._lock:
+            self.spawned()
+            self._close_write_end()
+
+    def _close_write_end(self) -> None:
         fd, self._write_fd = self._write_fd, None
         if fd is not None:
             _close_quietly(fd)
@@ -367,22 +389,25 @@ def _close_quietly(fd: int) -> None:
 
 
 def plan(argv: list[str], ident: str, env: Mapping[str, str]) -> Launch:
-    """The spawn of `argv`: scope-wrapped and gated when the mode is "on", else as is.
+    """The spawn of `argv`, always behind the pipe gate: scope-wrapped when the mode is "on",
+    else (off / fallback) the same gate without the launcher, so every start is released by
+    one serialized final check and no spawn ever runs under the revocation barrier.
 
     The launcher needs the user-bus variables even when the job's allowlist excludes them: it
     gets them from the server's own environment, and the gate removes the ones the job's env
     did not have before it execs the payload.
     """
     state = _current()
-    if state.mode != "on" or state.launcher is None:
-        return Launch(argv)
-    unit = unit_name(ident)
+    launcher = state.launcher if state.mode == "on" else None
+    unit = unit_name(ident) if launcher is not None else None
     drop = tuple(v for v in (*_GATE_ADDED_VARS, *_BUS_VARS) if v not in env)
     frame = encode_frame([" ".join(drop), *argv])
-    launcher_env = dict(env)
-    for var in _BUS_VARS:
-        if var not in env and var in os.environ:
-            launcher_env[var] = os.environ[var]
+    launcher_env: dict[str, str] | None = None
+    if launcher is not None:
+        launcher_env = dict(env)
+        for var in _BUS_VARS:
+            if var not in env and var in os.environ:
+                launcher_env[var] = os.environ[var]
     fds: list[int] = []
     try:
         script_r, script_w = os.pipe()
@@ -400,7 +425,10 @@ def plan(argv: list[str], ident: str, env: Mapping[str, str]) -> Launch:
         fds.remove(script_w)
         os.set_inheritable(script_r, True)
         os.set_inheritable(payload_r, True)
-        wrapped = _gate_argv(state, state.launcher, unit, script_r)
+        if launcher is not None and unit is not None:
+            wrapped = _gate_argv(state, launcher, unit, script_r)
+        else:
+            wrapped = [_GATE_SHELL, "-c", f"source /dev/fd/{script_r}"]
     except BaseException:
         for fd in fds:
             _close_quietly(fd)

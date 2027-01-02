@@ -558,6 +558,94 @@ async def test_cancel_monitor_hands_a_foreign_loop_task_to_its_own_loop(
         foreign_loop.close()
 
 
+async def test_cancel_monitor_does_not_interrupt_a_task_inside_finalize(
+    db: Persistence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "CANCEL_WAIT_S", 0.05)
+    release = asyncio.Event()
+    cancelled: list[bool] = []
+
+    async def finalizing() -> None:
+        try:
+            await release.wait()  # writing its terminal state
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    task = asyncio.create_task(finalizing())
+    monitor._tasks["fin2"] = task
+    monitor._finalizing.add(task)
+    try:
+        await asyncio.sleep(0)
+        assert await monitor.cancel_monitor("fin2", db) is True
+        assert cancelled == []
+        assert not task.done()
+        release.set()
+        await task
+    finally:
+        monitor._finalizing.discard(task)
+        monitor._tasks.pop("fin2", None)
+
+
+async def test_cancel_monitor_drops_an_entry_whose_loop_closed_without_raising(
+    db: Persistence,
+) -> None:
+    closed_loop = asyncio.new_event_loop()
+    stale = closed_loop.create_future()
+    closed_loop.close()
+    monitor._tasks["gone"] = stale  # type: ignore[assignment]
+    monitor._finalizing.add(stale)  # type: ignore[arg-type]
+    try:
+        assert await monitor.cancel_monitor("gone", db) is False
+        assert "gone" not in monitor._tasks
+        assert stale not in monitor._finalizing
+    finally:
+        monitor._tasks.pop("gone", None)
+        monitor._finalizing.discard(stale)  # type: ignore[arg-type]
+
+
+async def test_cancel_monitor_survives_the_owner_loop_closing_meanwhile(db: Persistence) -> None:
+    class _RacyLoop:
+        def is_closed(self) -> bool:
+            return False  # not yet closed when checked ...
+
+        def call_soon_threadsafe(self, *args: object) -> None:
+            raise RuntimeError("Event loop is closed")  # ... closed by the time it is used
+
+    class _RacyTask:
+        def done(self) -> bool:
+            return False
+
+        def get_loop(self) -> _RacyLoop:
+            return _RacyLoop()
+
+        def cancel(self) -> None:
+            raise AssertionError("must not be called from a foreign thread")
+
+    racy = _RacyTask()
+    monitor._tasks["racy"] = racy  # type: ignore[assignment]
+    try:
+        assert await monitor.cancel_monitor("racy", db) is False
+        assert "racy" not in monitor._tasks
+    finally:
+        monitor._tasks.pop("racy", None)
+
+
+async def test_shutdown_purges_stale_tasks_from_the_finalizing_set() -> None:
+    closed_loop = asyncio.new_event_loop()
+    stale = closed_loop.create_future()
+    closed_loop.close()
+    monitor._tasks["stale2"] = stale  # type: ignore[assignment]
+    monitor._finalizing.add(stale)  # type: ignore[arg-type]
+    try:
+        await monitor.shutdown()
+        assert "stale2" not in monitor._tasks
+        assert stale not in monitor._finalizing  # no strong reference is left behind
+    finally:
+        monitor._tasks.pop("stale2", None)
+        monitor._finalizing.discard(stale)  # type: ignore[arg-type]
+
+
 async def test_bad_regex_is_error(db: Persistence, tmp_path: Path) -> None:
     resp = await start(db, log_path=str(tmp_path / "logs" / "a.log"), patterns=["("], until="x")
     assert resp.status == "error"
