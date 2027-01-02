@@ -817,35 +817,44 @@ class Persistence:
             "ON CONFLICT(id) DO UPDATE SET epoch = epoch + 1"
         )
 
-    def rule_epoch(self) -> int:
-        """Current revocation epoch (issue #156); changes whenever a rule is revoked."""
-        with self._conn() as conn:
+    def rule_epoch(self, conn: sqlite3.Connection | None = None) -> int:
+        """Current revocation epoch (issue #156); changes whenever a rule is revoked. `conn`:
+        an open connection to read on (the revocation barrier's) instead of a fresh one."""
+        if conn is not None:
             row = conn.execute("SELECT epoch FROM rule_epoch WHERE id = 1").fetchone()
+        else:
+            with self._conn() as fresh:
+                row = fresh.execute("SELECT epoch FROM rule_epoch WHERE id = 1").fetchone()
         return int(row["epoch"]) if row is not None else 0
 
     @contextmanager
-    def revocation_barrier(self) -> Generator[None, None, None]:
+    def revocation_barrier(self) -> Generator[sqlite3.Connection, None, None]:
         """Hold the database write lock for the block (BEGIN IMMEDIATE, nothing written).
 
         Every revocation commits on a write transaction, so none can commit while the block
         runs, from this process (the shared write lock) or another one on the same file (an
         older instance, issue #155): a revocation check made inside stays valid until the block
-        ends (issue #270). Keep the block short and bounded.
+        ends (issue #270). Keep the block short and bounded. Yields the connection that holds
+        the lock: checks made inside run on it (rule_epoch / rule_still_active `conn`), with
+        no second connection or PRAGMA round while the lock is held.
         """
         with self._write_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                yield
+                yield conn
             finally:
                 conn.execute("ROLLBACK")
 
-    def rule_still_active(self, kind: str, rule_id: int) -> bool:
+    def rule_still_active(
+        self, kind: str, rule_id: int, conn: sqlite3.Connection | None = None
+    ) -> bool:
         """Whether the rule row (``kind`` as in RuleMatch/ApprovalRuleMatch) is still in force.
 
         Rules are never updated in place (a replace deletes or revokes the row and inserts a
         new id), so this single-row check answers "was THIS rule revoked" (issue #156).
         A script rule also stops being in force when its source prompt is denied or
-        re-decided by an older instance that never revokes the row (issue #155).
+        re-decided by an older instance that never revokes the row (issue #155). `conn`: an
+        open connection to read on (the revocation barrier's).
         """
         if kind == "script":
             sql = f"SELECT 1 FROM script_approvals WHERE id = ? AND {_SCRIPT_ACTIVE_SQL}"  # noqa: S608
@@ -853,8 +862,10 @@ class Persistence:
             sql = "SELECT 1 FROM verb_approvals WHERE id = ?"
         else:  # 'template' | 'template_global'
             sql = "SELECT 1 FROM template_approvals WHERE id = ?"
-        with self._conn() as conn:
+        if conn is not None:
             return conn.execute(sql, (rule_id,)).fetchone() is not None
+        with self._conn() as fresh:
+            return fresh.execute(sql, (rule_id,)).fetchone() is not None
 
     @staticmethod
     def _purge_sentinel_verb_rules(conn: sqlite3.Connection) -> None:

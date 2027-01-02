@@ -47,8 +47,7 @@ def scope_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     monkeypatch.setattr(job_scope, "server_unit", lambda: None)
     monkeypatch.setattr(job_scope, "scope_registered", lambda pid, unit: True)
     # per-test pid bookkeeping: a watcher that never got to run cannot leak into a later test
-    monkeypatch.setattr(executor, "_scope_units", {})
-    monkeypatch.setattr(executor, "_job_start_ticks", {})
+    monkeypatch.setattr(executor, "_job_identities", {})
     return monkeypatch
 
 
@@ -681,7 +680,6 @@ def test_inline_spawns_wrapped_gated_argv_when_on(
     assert argv[-3:] == ["/bin/bash", "-c", f"source /dev/fd/{fds[0][0]}"]
     assert "echo hi" not in argv  # the command travels through the gate pipe
     assert len(fds[0]) == 2  # the gate's read ends (script, payload)
-    assert executor._scope_units == {}
 
 
 def test_inline_spawns_original_argv_when_off(
@@ -782,7 +780,7 @@ def test_unregistered_scope_never_opens_gate_and_probes(
     probes: list[str] = []
     scope_env.setattr(job_scope, "scope_registered", lambda pid, unit: False)
     scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
-    scope_env.setattr(executor, "_terminate_group_sync", lambda proc: None)
+    scope_env.setattr(executor, "_terminate_group_sync", lambda proc, unit=None: None)
     scope_env.setattr(subprocess, "Popen", lambda argv, **kw: _FakeProc(argv))
     scope_env.setattr(job_scope, "_probe", lambda launcher: probes.append(launcher) or False)
     result = executor.execute(command="touch /nope", cwd=str(tmp_path))
@@ -802,7 +800,9 @@ def test_revoked_approval_after_registration_never_releases_payload(
     scope_env.setattr(
         job_scope, "scope_registered", lambda pid, unit: order.append("registered") or True
     )
-    scope_env.setattr(executor, "_terminate_group_sync", lambda proc: order.append("killed"))
+    scope_env.setattr(
+        executor, "_terminate_group_sync", lambda proc, unit=None: order.append("killed")
+    )
     scope_env.setattr(subprocess, "Popen", lambda argv, **kw: _FakeProc(argv))
     answers = iter([True, False])  # allowed pre-spawn, revoked while the scope registers
 
@@ -838,7 +838,6 @@ def test_timeout_kills_the_whole_scope_and_drain_is_bounded(
     assert result.stdout == "partial"
     assert len(killed) == 1
     assert killed[0].startswith("sr-run-")
-    assert executor._scope_units == {}
 
 
 def test_drain_bounded_closes_pipes_when_a_descendant_holds_them() -> None:
@@ -851,16 +850,23 @@ def test_drain_bounded_closes_pipes_when_a_descendant_holds_them() -> None:
     proc.stderr.close.assert_called_once()
 
 
-async def _no_escalation(pgid: int, sig: int) -> bool:
+async def _no_escalation(pgid: int, sig: int, *_: Any) -> bool:
     return False
+
+
+def _identity(scope_env: pytest.MonkeyPatch, job_id: str, pid: int, ticks: int | None = 7) -> None:
+    """Record a job identity as the spawn would, and let /proc report the same start ticks."""
+    unit = f"sr-run-{job_id}.scope"
+    scope_env.setitem(executor._job_identities, job_id, executor.JobIdentity(pid, ticks, unit))
+    scope_env.setattr(executor, "_proc_start_ticks", lambda p: 7)
 
 
 async def test_shell_kill_also_kills_the_scope(scope_env: pytest.MonkeyPatch) -> None:
     killed: list[str] = []
     scope_env.setattr(job_scope, "kill_scope", killed.append)
     scope_env.setattr(executor, "_terminate_pgid_async", _no_escalation)
-    scope_env.setitem(executor._scope_units, 4242, "sr-run-job.scope")
-    assert await executor.kill_job_process(4242, 15) is False
+    _identity(scope_env, "job", 4242)
+    assert await executor.kill_job_process("job", 4242, 15) is False
     assert killed == ["sr-run-job.scope"]
 
 
@@ -1070,7 +1076,9 @@ def _revoke(db: Persistence) -> None:
 
 def _guard(db: Persistence) -> executor.RevocationGuard:
     epoch = db.rule_epoch()
-    return executor.RevocationGuard(lambda: db.rule_epoch() == epoch, db.revocation_barrier)
+    return executor.RevocationGuard(
+        lambda conn=None: db.rule_epoch(conn) == epoch, db.revocation_barrier, None, db.rule_epoch
+    )
 
 
 class _RacingRelease:
@@ -1104,7 +1112,7 @@ def test_inline_revocation_committed_before_final_guard_is_refused(
 ) -> None:
     released: list[bool] = []
     scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
-    scope_env.setattr(executor, "_terminate_group_sync", lambda proc: None)
+    scope_env.setattr(executor, "_terminate_group_sync", lambda proc, unit=None: None)
     scope_env.setattr(subprocess, "Popen", lambda argv, **kw: _FakeProc(argv))
     # committed while the scope registers, i.e. right before the final guard
     scope_env.setattr(job_scope, "scope_registered", lambda pid, unit: _revoke(rule_db) or True)
@@ -1298,7 +1306,7 @@ def test_inline_unscoped_start_is_refused_at_the_gate_when_revoked(
     scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
     released: list[bool] = []
     scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
-    scope_env.setattr(executor, "_terminate_group_sync", lambda proc: None)
+    scope_env.setattr(executor, "_terminate_group_sync", lambda proc, unit=None: None)
     scope_env.setattr(subprocess, "Popen", lambda argv, **kw: _FakeProc(argv))
     answers = iter([True, False])  # allowed at entry, revoked at the final check
     guard = executor.RevocationGuard(lambda: next(answers), _HeldFlag())
@@ -1313,7 +1321,7 @@ def test_inline_plain_guard_is_never_the_only_check_when_unscoped(
     scope_env.setenv("SHELL_RUNNER_JOB_SCOPE", "0")
     released: list[bool] = []
     scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
-    scope_env.setattr(executor, "_terminate_group_sync", lambda proc: None)
+    scope_env.setattr(executor, "_terminate_group_sync", lambda proc, unit=None: None)
     scope_env.setattr(subprocess, "Popen", lambda argv, **kw: _FakeProc(argv))
     result = executor.execute(command="echo hi", cwd=str(tmp_path), epoch_guard=lambda: True)
     assert result.stderr.startswith(executor.GUARD_ERROR_MESSAGE)
@@ -1388,7 +1396,7 @@ async def test_background_cancel_during_row_insert_abandons_and_closes_the_row(
     await _cancel_while_blocked(persistence, tmp_path)
     assert released == []
     assert persistence.update_job_status.call_args.kwargs["status"] == "failed"
-    assert executor._scope_units == {}
+    assert executor._job_identities == {}
     # MEDIUM 5: no watcher will ever run, so the prewritten shell_calls row is closed here
     assert persistence.finalize_call.call_args.args[0] == "t"
     assert persistence.finalize_call.call_args.kwargs["only_if_running"] is True
@@ -1407,7 +1415,7 @@ async def test_background_cancel_during_final_guard_abandons_and_never_releases(
     await _cancel_while_blocked(persistence, tmp_path)
     assert released == []
     assert persistence.update_job_status.call_args.kwargs["status"] == "failed"
-    assert executor._scope_units == {}
+    assert executor._job_identities == {}
     assert persistence.finalize_call.call_args.args[0] == "t"
 
 
@@ -1460,15 +1468,16 @@ async def test_background_cancel_during_release_never_opens_the_gate(
 async def test_shell_kill_of_a_reused_pid_signals_nothing(
     scope_env: pytest.MonkeyPatch,
 ) -> None:
-    from datetime import UTC, datetime
-
     signalled: list[Any] = []
     scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
     scope_env.setattr(os, "kill", lambda *a: signalled.append(a))
-    with pytest.raises(ProcessLookupError):  # this process began long after that row time
-        await executor.kill_job_process(os.getpid(), 15, started_at="2000-01-01T00:00:00+00:00")
+    # this process began long after the start time recorded for the job that had the pid
+    scope_env.setitem(
+        executor._job_identities, "old", executor.JobIdentity(os.getpid(), 1, "sr-run-old.scope")
+    )
+    with pytest.raises(ProcessLookupError):
+        await executor.kill_job_process("old", os.getpid(), 15)
     assert signalled == []
-    assert not executor.process_started_after(os.getpid(), datetime.now(UTC).isoformat())
 
 
 async def test_a_cancelled_kill_still_runs_the_queued_scope_cleanup(
@@ -1519,7 +1528,7 @@ async def test_shell_kill_records_killed_only_for_ending_signals(
     job = {"status": "running", "kind": "process", "pid": 4242, "started_at": None}
     scope_env.setattr(server, "db", types.SimpleNamespace(get_job=lambda job_id: job))
 
-    async def fake_kill(pid: int, signum: int, started_at: str | None = None) -> bool:
+    async def fake_kill(job_id: str, pid: int, signum: int, on_delivered: Any = None) -> bool:
         return False
 
     recorded: list[str] = []
@@ -1669,9 +1678,10 @@ async def test_a_cancelled_group_termination_still_runs_the_queued_scope_cleanup
     done = threading.Event()
     scope_env.setattr(job_scope, "kill_scope", lambda unit: done.set())
     scope_env.setattr(executor, "_terminate_pgid_proc_async", no_op)
-    scope_env.setitem(executor._scope_units, 4243, "sr-run-term.scope")
     busy = loop.run_in_executor(None, hold.wait)  # the only worker is taken: the kill queues
-    task = asyncio.create_task(executor._terminate_group_async(types.SimpleNamespace(pid=4243)))
+    task = asyncio.create_task(
+        executor._terminate_group_async(types.SimpleNamespace(pid=4243), "sr-run-term.scope")
+    )
     await asyncio.sleep(0.05)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1682,20 +1692,19 @@ async def test_a_cancelled_group_termination_still_runs_the_queued_scope_cleanup
     pool.shutdown()
 
 
-@pytest.mark.parametrize(
-    ("sig", "ends"), [("SIGSTOP", False), ("SIGCONT", False), ("SIGTERM", True), ("SIGKILL", True)]
-)
-async def test_shell_kill_of_a_vanished_process_records_killed_only_for_ending_signals(
-    scope_env: pytest.MonkeyPatch, sig: str, ends: bool
+@pytest.mark.parametrize("sig", ["SIGSTOP", "SIGCONT", "SIGTERM", "SIGKILL"])
+async def test_shell_kill_of_a_vanished_process_records_nothing(
+    scope_env: pytest.MonkeyPatch, sig: str
 ) -> None:
-    """M-d: a non-ending signal at a process that is already gone is no kill."""
+    """M-d / M4a: no signal was delivered to a process that is already gone, so nothing is
+    recorded as a kill, an ending signal included (its watcher records how the job ended)."""
     from shell_runner import server
     from shell_runner.models import ShellKillRequest
 
-    job = {"status": "running", "kind": "process", "pid": 4242, "started_at": None}
+    job = {"status": "running", "kind": "process", "pid": 4242}
     scope_env.setattr(server, "db", types.SimpleNamespace(get_job=lambda job_id: job))
 
-    async def gone(pid: int, signum: int, started_at: str | None = None) -> bool:
+    async def gone(job_id: str, pid: int, signum: int, on_delivered: Any = None) -> bool:
         raise ProcessLookupError(pid)
 
     recorded: list[str] = []
@@ -1706,8 +1715,10 @@ async def test_shell_kill_of_a_vanished_process_records_killed_only_for_ending_s
     scope_env.setattr(executor, "kill_job_process", gone)
     scope_env.setattr(server, "_record_killed", fake_record)
     resp = await server.shell_kill_route(ShellKillRequest(job_id="j", sig=sig))
-    assert resp.killed is ends
-    assert recorded == (["j"] if ends else [])
+    assert resp.killed is False
+    assert "not delivered" in (resp.reason or "")
+    assert recorded == []
+    assert "j" not in executor._kill_requested
 
 
 async def test_shell_kill_with_an_unverifiable_identity_records_nothing(
@@ -1716,10 +1727,10 @@ async def test_shell_kill_with_an_unverifiable_identity_records_nothing(
     from shell_runner import server
     from shell_runner.models import ShellKillRequest
 
-    job = {"status": "running", "kind": "process", "pid": 4242, "started_at": None}
+    job = {"status": "running", "kind": "process", "pid": 4242}
     scope_env.setattr(server, "db", types.SimpleNamespace(get_job=lambda job_id: job))
 
-    async def unreadable(pid: int, signum: int, started_at: str | None = None) -> bool:
+    async def unreadable(job_id: str, pid: int, signum: int, on_delivered: Any = None) -> bool:
         raise executor.JobIdentityError("cannot verify")
 
     recorded: list[str] = []
@@ -1735,20 +1746,19 @@ async def test_shell_kill_with_an_unverifiable_identity_records_nothing(
     assert recorded == []
 
 
-async def test_a_wall_clock_step_does_not_make_a_live_job_unkillable() -> None:
-    """MEDIUM 3: the identity is the boot-relative start tick recorded at spawn, so a row time
-    far in the past (as after a forward clock step) no longer marks the pid as reused."""
+async def test_a_live_job_is_killed_through_its_recorded_identity(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """MEDIUM 3: the identity is the boot-relative start tick recorded at spawn under the job
+    id, independent of any wall-clock time."""
     proc = await asyncio.create_subprocess_exec("/bin/sleep", "30", start_new_session=True)
     try:
-        executor._record_start_ticks(proc.pid)
-        assert proc.pid in executor._job_start_ticks
-        stepped = "1970-01-02T00:00:00+00:00"  # the wall-clock heuristic would say "reused"
-        assert executor.process_started_after(proc.pid, stepped)
-        assert not executor.job_pid_reused(proc.pid, stepped)
-        await executor.kill_job_process(proc.pid, 9, started_at=stepped)
+        executor._register_job("live-1", proc.pid, None)
+        assert executor._job_identities["live-1"].ticks is not None
+        await executor.kill_job_process("live-1", proc.pid, 9)
         assert await asyncio.wait_for(proc.wait(), 5) == -9
     finally:
-        executor._forget_pid(proc.pid)
+        executor._forget_job("live-1")
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
@@ -1760,12 +1770,9 @@ async def test_a_pid_with_other_start_ticks_is_reused_and_nothing_is_signalled(
     signalled: list[Any] = []
     scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
     scope_env.setattr(os, "kill", lambda *a: signalled.append(a))
-    scope_env.setitem(executor._job_start_ticks, os.getpid(), 1)  # not this process' start
-    try:
-        with pytest.raises(ProcessLookupError):
-            await executor.kill_job_process(os.getpid(), 15)
-    finally:
-        executor._job_start_ticks.pop(os.getpid(), None)
+    _identity(scope_env, "reused", os.getpid(), ticks=1)  # /proc says 7: not that process' start
+    with pytest.raises(ProcessLookupError):
+        await executor.kill_job_process("reused", os.getpid(), 15)
     assert signalled == []
 
 
@@ -1773,24 +1780,165 @@ async def test_an_unreadable_proc_is_not_a_confirmed_exit(scope_env: pytest.Monk
     signalled: list[Any] = []
     scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
     scope_env.setattr(os, "kill", lambda *a: signalled.append(a))
-    scope_env.setitem(executor._job_start_ticks, 4244, 5)
+    _identity(scope_env, "unreadable", 4244, ticks=5)
 
     def denied(pid: int) -> int:
         raise PermissionError(13, "Permission denied")
 
     scope_env.setattr(executor, "_proc_start_ticks", denied)
     with pytest.raises(executor.JobIdentityError):
-        await executor.kill_job_process(4244, 15)
+        await executor.kill_job_process("unreadable", 4244, 15)
     assert signalled == []
-    executor._job_start_ticks.pop(4244, None)
+
+
+async def test_a_malformed_proc_stat_refuses_to_signal(scope_env: pytest.MonkeyPatch) -> None:
+    """H3a: a /proc line that cannot be parsed falls through to nothing, never to a signal."""
+    signalled: list[Any] = []
+    scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
+    scope_env.setattr(os, "kill", lambda *a: signalled.append(a))
+    _identity(scope_env, "malformed", 4245, ticks=5)
+
+    def malformed(pid: int) -> int:
+        raise ValueError("invalid literal for int()")
+
+    scope_env.setattr(executor, "_proc_start_ticks", malformed)
+    with pytest.raises(executor.JobIdentityError):
+        await executor.kill_job_process("malformed", 4245, 9)
+    assert signalled == []
+
+
+async def test_a_job_without_recorded_ticks_is_never_signalled(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """H3a / M3: no saved start ticks (the wall-clock fallback is gone): unverifiable, even
+    though /proc could be read now and the job has a scope."""
+    signalled: list[Any] = []
+    scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
+    scope_env.setattr(os, "kill", lambda *a: signalled.append(a))
+    _identity(scope_env, "noticks", os.getpid(), ticks=None)
+    with pytest.raises(executor.JobIdentityError):
+        await executor.kill_job_process("noticks", os.getpid(), 15)
+    assert signalled == []
+
+
+async def test_a_job_with_no_identity_is_never_signalled(scope_env: pytest.MonkeyPatch) -> None:
+    signalled: list[Any] = []
+    scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
+    with pytest.raises(executor.JobIdentityError):
+        await executor.kill_job_process("unknown-job", os.getpid(), 15)
+    assert signalled == []
+
+
+async def test_a_stale_job_cannot_borrow_the_identity_of_a_newer_job_with_its_pid(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """H2a: identities are keyed by job id. Job B now owns the pid; the stale running row of
+    job A (same pid) finds no identity of its own, and B's scope is not killed either."""
+    signalled: list[Any] = []
+    killed: list[str] = []
+    scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
+    scope_env.setattr(job_scope, "kill_scope", killed.append)
+    _identity(scope_env, "job-b", 4246)
+    with pytest.raises(executor.JobIdentityError):
+        await executor.kill_job_process("job-a", 4246, 9)
+    with pytest.raises(executor.JobIdentityError):  # even B's own id with another pid
+        await executor.kill_job_process("job-b", 4247, 9)
+    assert signalled == []
+    assert killed == []
 
 
 def test_a_vanished_leader_is_not_a_reused_pid() -> None:
-    executor._job_start_ticks[2**22 + 7] = 5
-    try:
-        assert not executor.job_pid_reused(2**22 + 7, None)  # no /proc entry: the group decides
-    finally:
-        executor._job_start_ticks.pop(2**22 + 7, None)
+    ident = executor.JobIdentity(2**22 + 7, 5, None)
+    assert executor._same_process(ident)  # no /proc entry: the group decides
+
+
+async def test_the_escalation_re_verifies_the_job_before_the_sigkill(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """M3a: the SIGKILL after the grace period is preceded by a fresh identity check; a group
+    number that now belongs to someone else is not killed."""
+    killed: list[int] = []
+    scope_env.setattr(executor, "_group_alive", lambda pgid: True)
+    scope_env.setattr(executor, "_sigkill_group", lambda pgid, **kw: killed.append(pgid))
+    assert not await executor._wait_group_gone_async(
+        4250, time.monotonic() - 1, still_job=lambda: False
+    )
+    assert killed == []
+    assert await executor._wait_group_gone_async(4250, time.monotonic() - 1, still_job=lambda: True)
+    assert killed == [4250]
+
+
+async def test_only_an_ending_delivery_marks_the_kill_and_it_survives_a_concurrent_request(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """M4a: attribution is counted per request: a second request finishing (SIGCONT or a
+    second kill) does not clear the first one's marker before its watcher settled."""
+    executor.mark_kill_requested("j-count")
+    executor.mark_kill_requested("j-count")
+    executor.clear_kill_requested("j-count")
+    assert "j-count" in executor._kill_requested
+    executor.clear_kill_requested("j-count")
+    assert "j-count" not in executor._kill_requested
+
+
+@pytest.mark.parametrize("sig", ["SIGCONT", "SIGUSR1"])
+async def test_a_delivered_non_ending_signal_marks_no_kill(
+    scope_env: pytest.MonkeyPatch, sig: str
+) -> None:
+    """L2 / M4a: SIGCONT or SIGUSR1 marks nothing: if the signal still ends the process its
+    watcher records the natural outcome, and the reply says delivered, not killed."""
+    from shell_runner import server
+    from shell_runner.models import ShellKillRequest
+
+    job = {"status": "running", "kind": "process", "pid": 4242}
+    scope_env.setattr(server, "db", types.SimpleNamespace(get_job=lambda job_id: job))
+    seen_marks: list[bool] = []
+
+    async def deliver(job_id: str, pid: int, signum: int, on_delivered: Any = None) -> bool:
+        assert on_delivered is not None
+        on_delivered()
+        seen_marks.append("j-l2" in executor._kill_requested)
+        return False
+
+    recorded: list[str] = []
+
+    async def fake_record(job_id: str, expected: str) -> None:
+        recorded.append(job_id)
+
+    scope_env.setattr(executor, "kill_job_process", deliver)
+    scope_env.setattr(server, "_record_killed", fake_record)
+    resp = await server.shell_kill_route(ShellKillRequest(job_id="j-l2", sig=sig))
+    assert resp.killed is False
+    assert "delivered" in (resp.reason or "")
+    assert seen_marks == [False]
+    assert recorded == []
+
+
+async def test_an_ending_signal_is_marked_only_once_delivered(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    from shell_runner import server
+    from shell_runner.models import ShellKillRequest
+
+    job = {"status": "running", "kind": "process", "pid": 4242}
+    scope_env.setattr(server, "db", types.SimpleNamespace(get_job=lambda job_id: job))
+    marks: list[bool] = []
+
+    async def deliver(job_id: str, pid: int, signum: int, on_delivered: Any = None) -> bool:
+        marks.append("j-m4" in executor._kill_requested)  # before the delivery: not marked
+        on_delivered()
+        marks.append("j-m4" in executor._kill_requested)
+        return False
+
+    async def fake_record(job_id: str, expected: str) -> None:
+        marks.append("j-m4" in executor._kill_requested)  # still attributed while recording
+
+    scope_env.setattr(executor, "kill_job_process", deliver)
+    scope_env.setattr(server, "_record_killed", fake_record)
+    resp = await server.shell_kill_route(ShellKillRequest(job_id="j-m4", sig="SIGKILL"))
+    assert resp.killed is True
+    assert marks == [False, True, True]
+    assert "j-m4" not in executor._kill_requested
 
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="no pidfd support")
@@ -1811,9 +1959,278 @@ async def test_the_pidfd_probe_detects_a_reaped_leader_before_the_signal(
     signalled: list[Any] = []
     scope_env.setattr(os, "killpg", lambda *a: signalled.append(a))
     scope_env.setattr(executor, "_pidfd_reaped", lambda pidfd: True)
+    _identity(scope_env, "pf", os.getpid())
     with pytest.raises(ProcessLookupError):
-        await executor.kill_job_process(os.getpid(), 15)  # it has a pidfd, the probe says reaped
+        await executor.kill_job_process("pf", os.getpid(), 15)  # it has a pidfd, probe: reaped
     assert signalled == []
+
+
+# ---- PR #271 round 9 ------------------------------------------------------------------------
+
+
+def _drain_payload_pipe(launch: job_scope.Launch) -> bytes:
+    """What reached the gate's payload pipe so far (the child's read end is still ours here)."""
+    fd = launch.pass_fds[1]
+    os.set_blocking(fd, False)
+    try:
+        return os.read(fd, 1 << 20)
+    except BlockingIOError:
+        return b""
+
+
+def test_cancel_waits_for_a_release_in_progress_and_says_it_happened(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """P2: cancel() and the release's flag check plus write are one step. A cancel that arrives
+    while the release is between the check and the write waits for it and reports it."""
+    launch = job_scope.plan(["/usr/bin/true"], "p2a", {})
+    entered = threading.Event()
+    proceed = threading.Event()
+    real_write = job_scope._write_all
+
+    def slow_write(fd: int, data: bytes, timeout: float, **kw: Any) -> None:
+        entered.set()  # the release passed its "not cancelled?" check
+        proceed.wait(5)
+        real_write(fd, data, timeout, **kw)
+
+    scope_env.setattr(job_scope, "_write_all", slow_write)
+    result: list[bool] = []
+    worker = threading.Thread(target=launch.release)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        canceller = threading.Thread(target=lambda: result.append(launch.cancel()))
+        canceller.start()
+        canceller.join(0.2)
+        assert canceller.is_alive()  # cancel() cannot return before the write decision is final
+        proceed.set()
+        worker.join(5)
+        canceller.join(5)
+        assert result == [True]  # the payload was handed over: the caller must kill it
+        assert _drain_payload_pipe(launch).endswith(b"\0")
+    finally:
+        proceed.set()
+        launch.abandon()
+
+
+def test_a_cancel_before_the_release_writes_nothing_and_reports_it(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    launch = job_scope.plan(["/usr/bin/true"], "p2b", {})
+    try:
+        launch.prewrite()
+        sent = _drain_payload_pipe(launch)
+        assert launch.cancel() is False  # nothing released yet
+        launch.release()  # a worker that was already queued behind the barrier
+        assert _drain_payload_pipe(launch) == b""  # the terminator never reached the gate
+        assert sent
+        assert not sent.endswith(b"\0")
+    finally:
+        launch.abandon()
+
+
+def test_a_shared_gate_outlives_an_abandoned_launch(scope_env: pytest.MonkeyPatch) -> None:
+    """The unscoped retry after a vanished systemd-run plans a second launch on the same gate:
+    abandoning the first must not cancel it."""
+    gate = job_scope.ReleaseGate()
+    first = job_scope.plan(["/usr/bin/true"], "g1", {}, gate)
+    first.abandon()
+    second = job_scope.plan(["/usr/bin/true"], "g2", {}, gate)
+    try:
+        second.release()
+        assert gate.released
+        assert _drain_payload_pipe(second).endswith(b"\0")
+    finally:
+        second.abandon()
+
+
+async def test_a_cancelled_inline_request_cancels_the_launch_in_the_worker_thread(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """M2: the worker thread is not interrupted by the cancellation, but the launch it holds is
+    cancelled (through the shared gate), so it can no longer release the payload."""
+    from shell_runner import server
+
+    scope_env.setenv("SHELL_RUNNER_INLINE_BUDGET_S", "0")
+    entered = threading.Event()
+    proceed = threading.Event()
+    seen: list[bytes] = []
+
+    def fake_execute(*, command: str, cwd: str, timeout_s: int, cancel: Any, **_: Any) -> str:
+        launch = job_scope.plan(["/usr/bin/true"], "m2", {}, cancel)
+        try:
+            launch.prewrite()
+            entered.set()
+            proceed.wait(5)
+            launch.release()  # what _release_guarded does after its check
+            seen.append(_drain_payload_pipe(launch))
+        finally:
+            launch.abandon()
+        return "done"
+
+    scope_env.setattr(server, "execute", fake_execute)
+    req = types.SimpleNamespace(command="x", cwd="/tmp", timeout_s=5)
+    task = asyncio.create_task(server._run_with_inline_budget(req=req, telemetry_id="t"))
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    proceed.set()
+    for _ in range(200):
+        if seen:
+            break
+        await asyncio.sleep(0.01)
+    assert seen
+    assert not seen[0].endswith(b"\0")  # the prewritten part only: no terminator after cancel
+
+
+def _revocation_stub(*, active: bool, epoch: int = 3) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        revocation_barrier=_HeldFlag(),
+        rule_still_active=lambda kind, rule_id: active,
+        rule_epoch=lambda: epoch,
+        script_approval_of_prompt=lambda prompt_id: {"id": 9, "script_paths": "{}"},
+    )
+
+
+async def test_a_consumed_approve_script_grant_carries_its_rule_into_the_release_guard(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    """H1a: the first run of an approve_script grant is guarded by the rule that grant created,
+    checked under the barrier at the release like a reusable rule."""
+    from shell_runner import server
+
+    scope_env.setattr(server, "db", _revocation_stub(active=True))
+    scope_env.setattr(server.script_pin, "env_altering_reason", lambda cmd: None)
+    grant = await server._grant_rule_of({"id": "p1", "normalized_template": "bash ./x.sh"})
+    assert grant is not None
+    assert (grant.kind, grant.rule_id, grant.epoch) == ("script", 9, 3)
+    ctx = types.SimpleNamespace(approval_rule=None, grant_rule=grant)
+    guard = server._epoch_guard(ctx, "bash ./x.sh")
+    assert isinstance(guard, executor.RevocationGuard)  # not None: the release is serialized
+    scope_env.setattr(server, "db", _revocation_stub(active=False))  # revoked after the match
+    released: list[bool] = []
+    scope_env.setattr(job_scope.Launch, "release", lambda self: released.append(True))
+    launch = job_scope.plan(["/usr/bin/true"], "h1a", {})
+    try:
+        assert executor._release_guarded(launch, guard) == executor.RULE_REVOKED_MESSAGE
+    finally:
+        launch.abandon()
+    assert released == []
+
+
+async def test_an_approve_once_grant_has_no_rule_and_no_guard(
+    scope_env: pytest.MonkeyPatch,
+) -> None:
+    from shell_runner import server
+
+    stub = _revocation_stub(active=True)
+    stub.script_approval_of_prompt = lambda prompt_id: None  # type: ignore[assignment]
+    scope_env.setattr(server, "db", stub)
+    assert await server._grant_rule_of({"id": "p2", "normalized_template": "t"}) is None
+    ctx = types.SimpleNamespace(approval_rule=None, grant_rule=None)
+    assert server._epoch_guard(ctx, "cmd") is None
+
+
+def test_the_locked_checks_run_on_the_barriers_own_connection(
+    scope_env: pytest.MonkeyPatch, rule_db: Persistence
+) -> None:
+    """L1: no fresh SQLite connection (and PRAGMA round) is opened while the barrier holds the
+    write lock: the epoch and active-rule checks use the connection that holds it."""
+    with rule_db.revocation_barrier():  # warm the shared write connection
+        pass
+    connects: list[Any] = []
+    real_connect = sqlite3.connect
+    scope_env.setattr(
+        sqlite3, "connect", lambda *a, **k: connects.append(a) or real_connect(*a, **k)
+    )
+    seen = rule_db.rule_epoch()
+    connects.clear()
+    guard = executor.RevocationGuard(
+        lambda conn=None: (
+            rule_db.rule_still_active("verb", 1, conn) or rule_db.rule_epoch(conn) == seen
+        ),
+        rule_db.revocation_barrier,
+        None,
+        rule_db.rule_epoch,
+    )
+    assert executor._locked_check(guard, None, seen) is None
+    assert connects == []
+
+
+async def test_a_cancel_before_the_spawn_closes_the_audit_row(
+    scope_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M1 / M5: cancelled during the pre-spawn re-check, nothing is watching: the pre-written
+    shell_calls row is finalized by execute_background itself."""
+    scope_env.setenv("SHELL_RUNNER_JOB_DIR", str(tmp_path / "jobs"))
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def blocking_guard() -> bool:
+        entered.set()
+        proceed.wait(5)
+        return True
+
+    persistence = MagicMock()
+    task = asyncio.create_task(
+        executor.execute_background(
+            command="echo hi",
+            cwd=str(tmp_path),
+            telemetry_id="t-pre",
+            agent_id="a",
+            persistence=persistence,
+            pin_guard=blocking_guard,
+        )
+    )
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    proceed.set()
+    call = persistence.finalize_call
+    assert call.call_args.args[0] == "t-pre"
+    assert call.call_args.kwargs["decision"] == "failed"
+    assert call.call_args.kwargs["only_if_running"] is True
+    persistence.create_job.assert_not_called()
+
+
+async def test_the_audit_row_is_closed_only_after_its_pending_insert_landed(
+    scope_env: pytest.MonkeyPatch, rule_db: Persistence
+) -> None:
+    """M1: a cancellation during the audit insert leaves the insert in flight; the cleanup
+    waits for it, otherwise the late insert would leave the row running for good."""
+    from shell_runner import server
+
+    scope_env.setattr(server, "db", rule_db)
+
+    async def slow_insert() -> None:
+        await asyncio.sleep(0.1)
+        await asyncio.to_thread(
+            rule_db.record_call,
+            call_id="t-ins",
+            agent_id="a",
+            cwd="/tmp",
+            raw_cmd="x",
+            normalized_template="x",
+            command_tier=1,
+            final_tier=1,
+            decision="running",
+            matched_rule_pattern=None,
+            matched_rule_category=None,
+            exit_code=None,
+            stdout_bytes=0,
+            stderr_bytes=0,
+            duration_ms=0,
+            decision_path=["background"],
+            normalizer_warnings=[],
+        )
+
+    pending = asyncio.ensure_future(slow_insert())
+    await server._close_unstarted_row(pending, "t-ins", time.monotonic(), None)
+    with rule_db._write_conn() as conn:
+        row = conn.execute("SELECT decision FROM shell_calls WHERE id = ?", ("t-ins",)).fetchone()
+    assert row["decision"] == "failed"
 
 
 def test_health_reports_job_scope(scope_env: pytest.MonkeyPatch) -> None:

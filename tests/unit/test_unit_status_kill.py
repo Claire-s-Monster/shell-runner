@@ -218,9 +218,34 @@ def test_kill_cannot_target_non_unit_row_through_unit_path(
     monkeypatch.setattr(srv.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
     monkeypatch.setattr(srv.executor, "TERMINATE_GRACE_S", 0.1)  # the fake group never empties
     job_id = _job(db, tmp_path, kind="process", pid=424242)
+    # the identity this process recorded at the spawn (no such /proc entry: its group decides)
+    identity = srv.executor.JobIdentity(424242, 1, None)
+    monkeypatch.setitem(srv.executor._job_identities, job_id, identity)
     client.post("/tools/shell_kill", json={"job_id": job_id})
     assert backend.killed == []
     assert {pid for pid, _ in sent} == {424242}
+
+
+def test_kill_of_a_process_row_without_a_recorded_identity_signals_nothing(
+    client: TestClient,
+    db: Persistence,
+    backend: FakeUnitBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A running row this process never spawned (or whose identity is gone) cannot be verified:
+    no wall-clock guess, no signal, the row stays running."""
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(srv.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    monkeypatch.setattr(srv.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    job_id = _job(db, tmp_path, kind="process", pid=424243)
+    body = client.post("/tools/shell_kill", json={"job_id": job_id}).json()
+    assert body["killed"] is False
+    assert "not verifiable" in body["reason"]
+    assert sent == []
+    row = db.get_job(job_id)
+    assert row is not None
+    assert row["status"] == "running"
 
 
 def test_kill_unknown_job_never_reaches_backend(

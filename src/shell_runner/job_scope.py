@@ -291,6 +291,26 @@ def _write_all(fd: int, data: bytes, timeout: float, *, room_after: bool = False
             return
 
 
+class ReleaseGate:
+    """Arbiter between a release and a cancellation of one launch, shareable across threads
+    before the Launch exists (an inline request hands it to its executor thread).
+
+    cancel() and the release's "not cancelled?" check plus its terminator write are mutually
+    exclusive under one lock: after cancel() returned, nothing is written any more, and its
+    result says whether the payload was already handed over."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.released = False
+
+    def cancel(self) -> bool:
+        """Forbid every later release. True if the payload was already released."""
+        with self.lock:
+            self.cancelled = True
+            return self.released
+
+
 class Launch:
     """One planned spawn: the argv, its scope unit and the gate pipes (unit None: unwrapped)."""
 
@@ -303,6 +323,7 @@ class Launch:
         read_fds: tuple[int, ...] = (),
         write_fd: int | None = None,
         frame: bytes = b"",
+        gate: ReleaseGate | None = None,
     ) -> None:
         self.argv = argv
         self.unit = unit
@@ -312,10 +333,14 @@ class Launch:
         self._frame = frame
         self._sent = 0  # frame bytes already written (prewrite)
         self.gated = bool(frame)  # a gate holds the payload until release()
-        # release() and abandon() are mutually exclusive: the check of _cancelled and the write
-        # happen under _lock (release runs under the revocation barrier)
-        self._lock = threading.RLock()  # prewrite() abandons a stuck gate while holding it
-        self._cancelled = False
+        self._arbiter = gate if gate is not None else ReleaseGate()
+        # fd handling; prewrite() abandons a stuck gate while holding it. release() takes the
+        # arbiter's lock first, then this one; nothing takes them in the other order
+        self._lock = threading.RLock()
+
+    @property
+    def _cancelled(self) -> bool:
+        return self._arbiter.cancelled
 
     @property
     def pass_fds(self) -> tuple[int, ...]:
@@ -352,27 +377,31 @@ class Launch:
         """Hand the rest of the frame to the gate, which then execs the payload: after
         prewrite() only the 1-byte terminator (prewrite waited for pipe room, so it does not
         block), else the whole frame, bounded by RELEASE_TIMEOUT_S. Nothing is written once
-        cancel() or abandon() ran."""
-        with self._lock:
+        cancel() or abandon() ran. The flag check and the write are one step against cancel()."""
+        with self._arbiter.lock, self._lock:
             fd, self._write_fd = self._write_fd, None
             if fd is None:
                 return
             try:
-                if not self._cancelled:
+                if not self._arbiter.cancelled:
                     _write_all(fd, self._frame[self._sent :], RELEASE_TIMEOUT_S)
+                    self._arbiter.released = True
             except OSError:
                 logger.warning("job scope gate is gone or stuck; the payload did not start")
             finally:
                 _close_quietly(fd)
 
-    def cancel(self) -> None:
+    def cancel(self) -> bool:
         """Forbid the release from now on, without waiting for a worker thread that is in
-        prewrite() or release() right now (a release that already wrote it cannot be undone)."""
-        self._cancelled = True
+        prewrite() (it does not hold the arbiter). Atomic against release(): returns True if
+        the release already handed the payload over (it cannot be undone), else False and
+        nothing is ever written."""
+        return self._arbiter.cancel()
 
     def abandon(self) -> None:
-        """Close every end without a frame: the gate exits 126 and the payload never runs."""
-        self._cancelled = True
+        """Close every end without a frame: the gate exits 126 and the payload never runs (a
+        release() after this finds no pipe; the shared arbiter is left alone, a retry launch
+        may use it)."""
         with self._lock:
             self.spawned()
             self._close_write_end()
@@ -388,7 +417,9 @@ def _close_quietly(fd: int) -> None:
         os.close(fd)
 
 
-def plan(argv: list[str], ident: str, env: Mapping[str, str]) -> Launch:
+def plan(
+    argv: list[str], ident: str, env: Mapping[str, str], gate: ReleaseGate | None = None
+) -> Launch:
     """The spawn of `argv`, always behind the pipe gate: scope-wrapped when the mode is "on",
     else (off / fallback) the same gate without the launcher, so every start is released by
     one serialized final check and no spawn ever runs under the revocation barrier.
@@ -440,6 +471,7 @@ def plan(argv: list[str], ident: str, env: Mapping[str, str]) -> Launch:
         read_fds=(script_r, payload_r),
         write_fd=payload_w,
         frame=frame,
+        gate=gate,
     )
 
 

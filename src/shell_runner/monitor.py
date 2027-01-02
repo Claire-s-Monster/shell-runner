@@ -12,6 +12,7 @@ The terminal event is ALWAYS the last line written, and the job row never stays
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
@@ -378,6 +379,7 @@ class _Monitor:
         self._last_growth = self._clock()
         self._first_open = True
         self._start_offset = self._initial_offset()
+        self.began = False  # set once the supervising task ran its first step
 
     def _initial_offset(self) -> int:
         """Where to begin reading a log that already exists at submission (its end,
@@ -545,12 +547,15 @@ class _Monitor:
 
         Only this monitor's single task ever touches its state, and it awaits each
         drain, so there is no concurrent access. On cancellation the in-flight read
-        is allowed to finish so the terminal event is still the last one written."""
+        is allowed to finish so the terminal event is still the last one written: a second
+        cancellation (a repeated kill, a shutdown) during that wait does not cut it short."""
         fut = asyncio.ensure_future(asyncio.to_thread(self._drain_log))
         try:
             return await asyncio.shield(fut)
         except asyncio.CancelledError:
-            await asyncio.wait({fut})
+            while not fut.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait({fut})
             raise
 
     async def _conclude_unit(self, term: _Terminal) -> _Terminal:
@@ -656,6 +661,7 @@ async def _supervise(
     mon: _Monitor,
     paths: tuple[Path, Path],
 ) -> None:
+    mon.began = True  # from here this coroutine owns the terminal state (see _settle_unstarted)
     started = time.monotonic()
     try:
         terminal = await mon.run()
@@ -681,6 +687,50 @@ async def _supervise(
         )
     finally:
         _finalizing.discard(me)  # type: ignore[arg-type]
+
+
+def _settle_unstarted(
+    task: asyncio.Future[None],
+    db: Persistence,
+    *,
+    job_id: str,
+    telemetry_id: str,
+    mon: _Monitor,
+    paths: tuple[Path, Path],
+    created: float,
+) -> None:
+    """Done-callback of a monitor task: one cancelled before its first step (a shutdown or a
+    shell_kill right after the start) never ran _supervise, so nothing else would write its
+    terminal event or close its job and audit rows. Synchronous: a callback cannot await."""
+    if mon.began or not task.cancelled():
+        return
+    terminal = _Terminal("killed", "killed")
+    try:
+        mon.emit_terminal(terminal)
+    except Exception:
+        logger.exception("Failed to write terminal event for monitor %s", job_id)
+    finally:
+        mon.close()
+    try:
+        db.update_job_status(
+            job_id,
+            status=terminal.state,
+            exit_code=None,
+            finished_at=_now_iso(),
+            only_if_running=True,
+        )
+        db.finalize_call(
+            telemetry_id,
+            decision="executed",
+            exit_code=None,
+            stdout_bytes=_file_size(paths[0]),
+            stderr_bytes=_file_size(paths[1]),
+            duration_ms=int((time.monotonic() - created) * 1000),
+            decision_path=None,
+            only_if_running=True,
+        )
+    except Exception:
+        logger.exception("Failed to close the rows of monitor %s cancelled before it ran", job_id)
 
 
 # ---------------------------------------------------------------------------
@@ -744,13 +794,18 @@ async def start_monitor(req: ShellMonitorRequest, db: Persistence) -> ShellMonit
     )
 
     mon = _Monitor(spec, config, events_path)
+    paths = (events_path, diag_path)
     task = asyncio.create_task(
-        _supervise(
-            db, job_id=job_id, telemetry_id=telemetry_id, mon=mon, paths=(events_path, diag_path)
-        ),
+        _supervise(db, job_id=job_id, telemetry_id=telemetry_id, mon=mon, paths=paths),
         name=f"monitor-{job_id}",
     )
     _tasks[job_id] = task
+    created = time.monotonic()
+    task.add_done_callback(
+        lambda t: _settle_unstarted(
+            t, db, job_id=job_id, telemetry_id=telemetry_id, mon=mon, paths=paths, created=created
+        )
+    )
     task.add_done_callback(lambda _t: _tasks.pop(job_id, None))
     logger.info("shell_monitor started job %s: %s (agent_id=%s)", job_id, cmd, req.agent_id)
     return ShellMonitorResponse(
@@ -769,37 +824,48 @@ def _drop_task(job_id: str, task: asyncio.Task[None]) -> None:
     _finalizing.discard(task)
 
 
-async def cancel_monitor(job_id: str, db: Persistence) -> bool:
-    """Cancel a live monitor (shell_kill). False if no task is registered for *job_id*.
+CANCELLED = "cancelled"  # cancel_monitor: the live task was told to stop and records "killed"
+ALREADY_FINISHING = "finishing"  # ... it is committing its own outcome: nothing was cancelled
+NO_TASK = "absent"  # ... no live task is registered: the caller closes the row itself
 
-    The task itself writes the terminal "killed" event and status; the update
-    below only covers a task cancelled before it ever got to run.
+
+def _cancel_once(task: asyncio.Future[None]) -> None:
+    """Cancel a task unless a cancellation is already pending on it: a repeated kill or a
+    shutdown while it drains must not interrupt the drain's own wait."""
+    cancelling = getattr(task, "cancelling", None)
+    if cancelling is not None and cancelling() > 0:
+        return
+    task.cancel()
+
+
+async def cancel_monitor(job_id: str) -> str:
+    """Cancel a live monitor (shell_kill): CANCELLED, ALREADY_FINISHING or NO_TASK.
+
+    The task owns the job row and its terminal event, and only it writes them (the outcome
+    and the row always agree); _settle_unstarted covers a task cancelled before its first
+    step. ALREADY_FINISHING: the task is committing its own outcome on its loop, which this
+    call never interrupts nor races. Idempotent: a repeated call while the first
+    cancellation drains changes nothing.
     """
     task = _tasks.get(job_id)
     if task is None:
-        return False
+        return NO_TASK
     if task.done() or task.get_loop().is_closed():
         _drop_task(job_id, task)  # stale: nothing can run it any more
-        return False
+        return NO_TASK
+    if task in _finalizing:  # writing its terminal state: never interrupt (or overwrite) that
+        return ALREADY_FINISHING
     if task.get_loop() is asyncio.get_running_loop():
-        if task not in _finalizing:  # else it is writing its terminal state: never interrupt that
-            task.cancel()
+        _cancel_once(task)
         await asyncio.wait({task}, timeout=CANCEL_WAIT_S)
-    elif task not in _finalizing:
+    else:
         # another loop owns the task: only it may touch it, and it cannot be awaited here
         try:
-            task.get_loop().call_soon_threadsafe(task.cancel)
+            task.get_loop().call_soon_threadsafe(_cancel_once, task)
         except RuntimeError:  # the owner loop closed meanwhile
             _drop_task(job_id, task)
-            return False
-    await asyncio.to_thread(
-        db.update_job_status,
-        job_id,
-        status="killed",
-        finished_at=_now_iso(),
-        only_if_running=True,
-    )
-    return True
+            return NO_TASK
+    return CANCELLED
 
 
 def _append_restart_terminal(stdout_path: str | None) -> None:
@@ -837,7 +903,7 @@ async def shutdown() -> None:
     tasks = [t for t in list(_tasks.values()) if t.get_loop() is loop]
     for task in tasks:
         if task not in _finalizing:  # already writing its terminal state: let it finish
-            task.cancel()
+            _cancel_once(task)
     if tasks:
         await asyncio.wait(tasks, timeout=CANCEL_WAIT_S)
 

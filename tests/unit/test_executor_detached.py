@@ -5,6 +5,7 @@ A FakeUnitBackend stands in for systemd; nothing here spawns systemd-run.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import uuid
 from collections.abc import Iterator
@@ -222,6 +223,44 @@ async def test_persist_failure_kills_started_unit_and_cleans_up(
 
     assert backend.killed == [job_id]
     assert not (job_dir_base / job_id).exists()
+
+
+class SlowStartBackend(FakeUnitBackend):
+    """systemd accepted the unit; the reply reaches the caller only when `go` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.accepted = asyncio.Event()
+        self.go = asyncio.Event()
+
+    async def start(self, argv: list[str]) -> None:
+        self.started.append(argv)
+        self.accepted.set()
+        await self.go.wait()
+
+
+async def test_cancelled_start_after_systemd_accepted_keeps_logs_and_settles_the_unit(
+    db: Persistence, tmp_path: Path, job_dir_base: Path
+) -> None:
+    """M8a: the caller is cancelled once systemd accepted the unit. The start and the job row
+    settle first; then the unit is stopped and its row closed, and the log dir stays (it
+    belongs to that row): no live service without a row, no row without its logs."""
+    backend = SlowStartBackend()
+    job_id = str(uuid.uuid4())
+    task = asyncio.create_task(_run(db, backend, cwd=str(tmp_path), job_id=job_id))
+    await asyncio.wait_for(backend.accepted.wait(), 5)
+    task.cancel()
+    await asyncio.sleep(0.05)  # the cancellation reached the caller; the start is still pending
+    assert not task.done()  # the cleanup waits for the owned start instead of tearing it down
+    assert (job_dir_base / job_id).exists()
+    backend.go.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert backend.killed == [job_id]  # the unit is stopped ...
+    assert (job_dir_base / job_id).exists()  # ... its logs stay ...
+    row = db.get_job(job_id)
+    assert row is not None  # ... and it has a row, closed as killed
+    assert row["status"] == "killed"
 
 
 async def test_default_backend_is_module_seam(
